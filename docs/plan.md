@@ -102,6 +102,8 @@ let d: &dyn Display = &pt;          // trait 对象：(数据指针, vtable)
     - 通过 `&T` 读到的 `&mut U` 字段，类型会降级成 `&U`
     - **但拷贝出来的值不受限制**：比如 `let mut c = r.items;`（`items: Vec<i32>`）以后，`c.push(1)` 会改到原来的容器，因为集合是引用语义。spec 和文档里要写明这一点
   - **不保证别人没有在写**：允许 `&T` 和 `&mut T` 同时指向同一个对象，不做别名检查
+  - **没有内部可变性**（没有 `Cell`、`RefCell`，锁也不带数据，见 1.14 第 5 条）：`&self` 方法不能改标量字段，要改状态的方法收 `&mut self`；共享可变状态就是多个线程持有同一个 `&mut T`（同 Go 共享指针）。集合字段是唯一的例外：上一条说的拷出句柄后的修改会作用到原容器，所以 `&self` 方法也能往集合字段里增删。也就是说，`&self` 只表示"不通过这条路径直接写"，不表示对象不变
+  - **可变的全局状态**：直接写 `static mut X: T = init();`（静态变量的初始值可以是任意代码，在 `main` 之前执行），用和它放在一起的锁保护；要等第一次使用才初始化（代价大或可能失败）时，写成 `static mut X: LazyLock<T> = LazyLock::new(init);`，用 `LazyLock::force_mut(&mut X)` 拿到 `&mut T`（只初始化一次，多线程安全）。运行中才确定、只设一次的值用 `OnceLock`
 - **在堆上分配**：直接写 `&Node { .. }` 或 `&mut Node { .. }`（相当于 Go 的 `&T{}`）。没有 `Box`、`Rc`、`Arc`、`Cell`、`RefCell`、`Pin`，它们在 Rust 里只是为了在没有 GC 的情况下管理所有权。从 Rust 迁移时这样改：
   - `Box<T>` / `Box<dyn Trait>` → `&mut T` / `&dyn Trait`
   - `Rc<RefCell<T>>` → `&mut T`
