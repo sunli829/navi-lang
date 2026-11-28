@@ -357,6 +357,185 @@ impl Builder {
         self.assign(dest, Rvalue::Use(copy(s)));
     }
 
+    /// Lowers w.write_fmt(`...`) for a Formatter (fmtr) or a fmt::Write
+    /// type t with the default write_fmt: the holes are evaluated first (as
+    /// for Arguments), then each piece is written in turn, a literal with
+    /// write_str and a hole with its trait's fmt on a Formatter over the
+    /// writer; the first error is the result (fmt::write's).
+    pub fn template_write(
+        &mut self,
+        parts: &Vec<&TemplatePart>,
+        pos: Pos,
+        recv: Operand,
+        t: &Type,
+        fmtr: bool,
+        dest: Place,
+    ) {
+        let fmtr_def = self.info.lang_def("Formatter").unwrap();
+        let spec_ty = self.p.std_type(&["fmt", "Spec"]);
+        let disp_fmt = self.info.trait_item("Display", "fmt").unwrap();
+        let res_ty = self.info.fn_sig_of(disp_fmt).ret;
+        let str_ty = self.ctx().str_;
+        let ref_str = self.ctx().reference(false, str_ty);
+        let unit = self.ctx().unit;
+        let isize_ = self.ctx().int(types::ISIZE);
+        let usize_ = self.ctx().usize_();
+        let bool_ = self.ctx().bool_;
+        let char_ = self.ctx().char_;
+        let u8_ = self.ctx().int(types::U8);
+        let fmtr_new = self.p.inherent_fn(fmtr_def, "new");
+        let dyn_ref = self.info.fn_sig_of(fmtr_new).params[0];
+        let ai = self.info.adts[&res_ty.d().id];
+        let mut ok_idx = 0;
+        let mut i = 0;
+        while i < ai.variants.len() {
+            if ai.variants[i].def.name == "Ok" {
+                ok_idx = i;
+            }
+            i += 1;
+        }
+        let rt = self.ctx().reference(true, t);
+        let r = self.temp(rt);
+        self.assign(r.clone(), Rvalue::Use(recv));
+        // The holes' values, before anything is written.
+        let mut vals: Vec<Place> = Vec::new();
+        for part in parts.iter() {
+            if let Some(px) = part.x {
+                let v = self.temp(self.type_of(px));
+                self.expr_into(px, v.clone());
+                vals.push(v);
+            }
+        }
+        // What the holes' Formatters write to.
+        let w = self.temp(dyn_ref);
+        if fmtr {
+            let fi = self.info.adts[&fmtr_def.id];
+            let mut oi = 0;
+            let mut k = 0;
+            while k < fi.fields.len() {
+                if fi.fields[k].name == "out" {
+                    oi = k;
+                }
+                k += 1;
+            }
+            self.assign(w.clone(), Rvalue::Use(copy(r.clone().deref().field(oi))));
+        } else {
+            self.assign(
+                w.clone(),
+                Rvalue::MakeDyn {
+                    x: copy(r.clone()),
+                    concrete: t,
+                    to: dyn_ref,
+                },
+            );
+        }
+        let write_str = if fmtr {
+            self.fn_const(self.p.inherent_fn(fmtr_def, "write_str"), Vec::new())
+        } else {
+            let m = self.info.trait_item("FmtWrite", "write_str").unwrap();
+            self.trait_fn(m, t, Vec::new())
+        };
+        let done = self.new_block();
+        let mut vi = 0;
+        for part in parts.iter() {
+            let res = self.temp(res_ty);
+            match part.x {
+                None => {
+                    let text = decode_escapes(part.text.as_str());
+                    if text.len() == 0 {
+                        continue;
+                    }
+                    let c = cnst(C_STR, Some(ref_str));
+                    c.bytes = text;
+                    let mut args = Vec::new();
+                    args.push(copy(r.clone()));
+                    args.push(const_op(c));
+                    self.call(write_str.clone(), args, res.clone(), pos);
+                }
+                Some(px) => {
+                    let vt = self.type_of(px);
+                    let v = vals[vi].clone();
+                    vi += 1;
+                    let sp = parse_spec(part.spec.as_str());
+                    let mut spec_ops = Vec::new();
+                    spec_ops.push(int_const(C_CHAR, sp.fill as i64, char_));
+                    spec_ops.push(int_const(C_INT, sp.align, u8_));
+                    spec_ops.push(int_const(C_INT, sp.width, usize_));
+                    spec_ops.push(int_const(C_BOOL, if sp.has_width { 1 } else { 0 }, bool_));
+                    spec_ops.push(int_const(C_INT, sp.prec, usize_));
+                    spec_ops.push(int_const(C_BOOL, if sp.has_prec { 1 } else { 0 }, bool_));
+                    spec_ops.push(int_const(C_BOOL, if sp.alternate { 1 } else { 0 }, bool_));
+                    spec_ops.push(int_const(C_BOOL, if sp.sign_plus { 1 } else { 0 }, bool_));
+                    spec_ops.push(int_const(C_BOOL, if sp.zero { 1 } else { 0 }, bool_));
+                    let spec = self.temp(spec_ty);
+                    self.assign(spec.clone(), aggregate(AGG_ADT, spec_ty, 0, spec_ops));
+                    let rspec_ty = self.ctx().reference(false, spec_ty);
+                    let rspec = self.temp(rspec_ty);
+                    self.assign(
+                        rspec.clone(),
+                        Rvalue::Ref {
+                            is_mut: false,
+                            place: spec,
+                        },
+                    );
+                    let fmtr_ty = self.ctx().adt(fmtr_def, Vec::new());
+                    let f = self.temp(fmtr_ty);
+                    let mut nargs = Vec::new();
+                    nargs.push(copy(w.clone()));
+                    nargs.push(copy(rspec));
+                    self.call(self.fn_const(fmtr_new, Vec::new()), nargs, f.clone(), pos);
+                    let rv_ty = self.ctx().reference(false, vt);
+                    let rv = self.temp(rv_ty);
+                    self.assign(
+                        rv.clone(),
+                        Rvalue::Ref {
+                            is_mut: false,
+                            place: v,
+                        },
+                    );
+                    let rf_ty = self.ctx().reference(true, fmtr_ty);
+                    let rf = self.temp(rf_ty);
+                    self.assign(
+                        rf.clone(),
+                        Rvalue::Ref {
+                            is_mut: true,
+                            place: f,
+                        },
+                    );
+                    let m = self.info.trait_item(sp.trait_name.as_str(), "fmt").unwrap();
+                    let mut fargs = Vec::new();
+                    fargs.push(copy(rv));
+                    fargs.push(copy(rf));
+                    self.call(self.trait_fn(m, vt, Vec::new()), fargs, res.clone(), pos);
+                }
+            }
+            // An error ends the writing: it is the result.
+            let d = self.temp(isize_);
+            self.assign(d.clone(), Rvalue::Discr(res.clone()));
+            let ok = self.new_block();
+            let err = self.new_block();
+            let mut cvals = Vec::new();
+            cvals.push(ok_idx as i64);
+            let mut targets = Vec::new();
+            targets.push(ok);
+            self.terminate(Term::Switch {
+                x: copy(d),
+                ty: isize_,
+                vals: cvals,
+                targets,
+                els: err,
+            });
+            self.cur = err as i64;
+            self.assign(dest.clone(), Rvalue::Use(copy(res)));
+            self.terminate(Term::Goto(done));
+            self.cur = ok as i64;
+        }
+        let mut uops = Vec::new();
+        uops.push(const_op(cnst(C_UNIT, Some(unit))));
+        self.assign(dest, aggregate(AGG_ADT, res_ty, ok_idx, uops));
+        self.goto_block(done);
+    }
+
     /// Builds |f| <T as Trait>::fmt(&*cell, f) for a template hole.
     fn fmt_closure(
         &mut self,
