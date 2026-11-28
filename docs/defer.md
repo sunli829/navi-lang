@@ -114,3 +114,13 @@ impl Cache {
 4. D3：有 `defer` 的函数可以内联。
 
 每一步单独验证、单独提交。
+
+## 6. 进度
+
+| 步骤 | 状态 |
+|---|---|
+| D1 按块生效 | 完成：MIR 的 `PopDefer`（块尾、`break`、`continue` 处取下最后一条记录再执行），`tests/run/defer_blocks.navi` |
+| D1 栈上的记录 | 完成：记录放在帧里的槽，指针字在栈图里；一个 `defer` 的额外开销 13 ns → 4 ns（`_navi_rundefers` 的间接调用占大半，可在正常出口直接调用），`tests/run/defer_records.navi` |
+| L1 Go 式的锁 | 未开始 |
+| D2 `defer { .. }` 不装箱 | 未开始 |
+| D3 有 defer 的函数可以内联 | 未开始 |

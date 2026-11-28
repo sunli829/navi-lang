@@ -1924,6 +1924,7 @@ impl Gen {
             ssa_alloc: crate::ssa::regalloc::empty(),
             ssa_slots: 0,
             ptr_slots: Vec::new(),
+            defer_slots: Vec::new(),
             ssa_masks: Vec::new(),
             ssa_var0: false,
             ssa_defers: false,
@@ -2028,6 +2029,8 @@ pub struct FnGen {
     ssa_alloc: &mut crate::ssa::regalloc::Alloc,
     ssa_slots: i64,
     ptr_slots: Vec<i64>,
+    /// Each defer's record in the frame: (its SSA value, offset from FP).
+    defer_slots: Vec<(u32, i64)>,
     ssa_masks: Vec<u16>,
     ssa_var0: bool,
     ssa_defers: bool,
@@ -3648,16 +3651,29 @@ impl FnGen {
 
     // --- Defer ---------------------------------------------------------------
 
-    /// Allocates a record [next, code, ctx, argsize, retsize, loc, args...]
-    /// and links it into the frame's defer list.
-    fn push_defer(&mut self, fn_op: &Operand, args: &Vec<Operand>) {
-        let m = self.m;
+    // Whether a defer's callee is a trait method called through a vtable
+    // (its first argument the receiver).
+    fn defer_virtual(&mut self, fn_op: &Operand) -> bool {
+        if fn_op.kind == mir::OP_CONST && fn_op.cnst.unwrap().kind == mir::C_FN {
+            let (t, _) = self.g.p.site_target(self.inst, fn_op.cnst.unwrap());
+            return t.kind == codegen::T_VIRTUAL;
+        }
+        false
+    }
+
+    // A defer's record sizes: (virtual, the arguments' bytes, the result's
+    // bytes); None for a callee that cannot be deferred (reported if
+    // report).
+    fn defer_shape(
+        &mut self,
+        fn_op: &Operand,
+        args: &Vec<Operand>,
+        report: bool,
+    ) -> Option<(bool, i64, i64)> {
         let mut is_virtual = false;
-        let mut tgt: Option<&mut Target> = None;
         let mut ret_ty: Option<&Type> = None;
         if fn_op.kind == mir::OP_CONST && fn_op.cnst.unwrap().kind == mir::C_FN {
             let (t, _) = self.g.p.site_target(self.inst, fn_op.cnst.unwrap());
-            tgt = Some(t);
             match t.kind {
                 codegen::T_VIRTUAL => {
                     is_virtual = true;
@@ -3676,10 +3692,12 @@ impl FnGen {
                     ret_ty = Some(self.g.concrete(i, rt));
                 }
                 _ => {
-                    self.g.errorf(
-                        `${self.f.name}: cannot defer intrinsic ${t.intrinsic}`.to_string(),
-                    );
-                    return;
+                    if report {
+                        self.g.errorf(
+                            `${self.f.name}: cannot defer intrinsic ${t.intrinsic}`.to_string(),
+                        );
+                    }
+                    return None;
                 }
             }
         } else {
@@ -3707,9 +3725,23 @@ impl FnGen {
                 ret_size = rs;
             }
         }
-        ret_size = round8(ret_size);
-        self.call_alloc(48 + arg_size, false);
-        m.load(8, BASE, FP, self.res_off);
+        Some((is_virtual, arg_size, round8(ret_size)))
+    }
+
+    /// Fills the record [next, code, ctx, argsize, retsize, loc, args...] in
+    /// the frame at slot and links it into the frame's defer list.
+    fn push_defer(&mut self, fn_op: &Operand, args: &Vec<Operand>, slot: i64) {
+        let m = self.m;
+        let (is_virtual, arg_size, ret_size) = match self.defer_shape(fn_op, args, true) {
+            Some(x) => x,
+            None => return,
+        };
+        let mut tgt: Option<&mut Target> = None;
+        if fn_op.kind == mir::OP_CONST && fn_op.cnst.unwrap().kind == mir::C_FN {
+            let (t, _) = self.g.p.site_target(self.inst, fn_op.cnst.unwrap());
+            tgt = Some(t);
+        }
+        m.addr_of(BASE, FP, slot);
         // Code and context.
         if is_virtual {
             let t = tgt.unwrap();
@@ -3737,7 +3769,7 @@ impl FnGen {
         }
         m.store(8, V1, BASE, 40);
         let mut off = 48i64;
-        i = 0;
+        let mut i = 0;
         while i < args.len() {
             if i == 0 && is_virtual {
                 off += 8;
@@ -3749,10 +3781,7 @@ impl FnGen {
             off += round8(self.size(at));
             i += 1;
         }
-        // (As a closure's environment: stored without a barrier.)
-        m.mov(RA, BASE);
-        self.write_barrier(48 + arg_size);
-        m.load(8, BASE, FP, self.res_off);
+        m.addr_of(BASE, FP, slot);
         m.load(8, V1, FP, SLOT_DEFERS);
         m.store(8, V1, BASE, 0);
         m.store(8, BASE, FP, SLOT_DEFERS);
@@ -4353,6 +4382,48 @@ impl FnGen {
             i += 1;
         }
         cur = (cur + 7) / 8 * 8;
+        // Each defer's record (docs/defer.md): a slot of the frame, in the
+        // defer list from the defer until its block ends. The words that
+        // point (the next record, the context, the arguments' pointers) are
+        // in the map: the collector and a stack move see them.
+        for b in sf.blocks.iter() {
+            for v in b.values.iter() {
+                if v.op != crate::ssa::OP_DEFER {
+                    continue;
+                }
+                if let crate::ssa::Aux::Stmt(st) = &v.aux {
+                    if let Stmt::PushDefer { fn_op, args } = *st {
+                        if let Some((_, arg_size, _)) = self.defer_shape(fn_op, args, false) {
+                            cur += 48 + arg_size;
+                            let off = -cur;
+                            self.defer_slots.push((v.id, off));
+                            self.ptr_slots.push(off);
+                            self.ptr_slots.push(off + 16);
+                            let virt = self.defer_virtual(fn_op);
+                            let mut ao = 48i64;
+                            let mut k = 0;
+                            while k < args.len() {
+                                if k == 0 && virt {
+                                    self.ptr_slots.push(off + ao);
+                                    ao += 8;
+                                    k += 1;
+                                    continue;
+                                }
+                                let at = self.operand_type(&args[k]);
+                                if at.kind != types::K_NEVER {
+                                    let l = self.g.lay_of(at);
+                                    for p in l.ptrs.iter() {
+                                        self.ptr_slots.push(off + ao + *p);
+                                    }
+                                }
+                                ao += round8(self.size(at));
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for r in al.used_callee.iter() {
             cur += 8;
             self.saved.push((*r, -cur));
@@ -5613,7 +5684,13 @@ impl FnGen {
                     self.ssa_bridged(v, &fo, &mut ai, &mut off)
                 };
                 let bargs = self.ssa_bridged(v, args, &mut ai, &mut off);
-                self.push_defer(&bfn[0], &bargs);
+                let mut slot = 0i64;
+                for d in self.defer_slots.iter() {
+                    if d.0 == v.id {
+                        slot = d.1;
+                    }
+                }
+                self.push_defer(&bfn[0], &bargs, slot);
             }
             crate::ssa::OP_FREM => {
                 let f64_ = v.ty == crate::ssa::T_F64;
