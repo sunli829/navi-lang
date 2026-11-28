@@ -277,13 +277,14 @@ let x = 5;                  // 不可变绑定
 let mut y: i64 = 0;         // 可变绑定
 let (a, b) = pair;          // 解构
 let x = x * 2;              // 允许遮蔽（shadowing）
-defer file.close();         // 函数返回时执行（按 LIFO 顺序；panic 时也会执行）
+defer file.close();         // 所在的块结束时执行（按 LIFO 顺序；panic 时也会执行）
 defer { log("exit"); }
 ```
 
 - 语句以 `;` 结束；`if`、`match`、`loop`、`for`、`while` 和块作为语句时可以不写分号
-- `defer` 绑定在**函数**上（同 Go），不是绑定在块上
-- `defer expr.method(args)` 的接收者和参数**在执行 `defer` 语句时就求值**，函数返回时才调用（同 Go）；`defer { .. }` 块里的代码则全部推迟到返回时才执行
+- `defer` 绑定在**块**上（同 Swift、Zig；Go 的绑定在函数上）：在它所在的块结束时执行，离开块的所有方式都算——走到块尾、`return`、`break`、`continue`、`?`、panic 展开。块包括函数体、`{ .. }`、`if`/`else` 和 `match` 的分支、循环体
+- 同一个块里的 `defer` 按 LIFO 顺序执行，离开多层块时先执行内层的；循环体里的 `defer` 在每一轮结束时执行，不会在函数里累积
+- `defer expr.method(args)` 的接收者和参数**在执行 `defer` 语句时就求值**，块结束时才调用（同 Go）；`defer { .. }` 块里的代码则全部推迟到那时才执行
 
 ### 1.9 模式匹配
 
