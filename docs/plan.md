@@ -160,6 +160,7 @@ extern "C" fn callback(x: i32) -> i32 { x }
 
 - **可见性**：同 Rust，`pub`、`pub(crate)`、`pub(super)`；不写就是对当前模块及其子模块可见
 - `const fn`：只允许纯计算，不能分配 GC 对象、不能做 IO；求值有步数上限
+- `static` 的初始值可以是任意代码（同 Go 的包级变量）：在 `main` 之前、运行时启动之后，在主绿色线程上按依赖顺序执行，所以可以读命令行参数和环境变量、启动线程、等待锁和 channel
 
 ### 1.5 impl 与 trait
 

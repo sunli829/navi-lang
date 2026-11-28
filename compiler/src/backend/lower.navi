@@ -586,6 +586,32 @@ pub fn crate_init_sym(name: &str) -> String {
     `_navi_init_${name}`.to_string()
 }
 
+/// The function that initializes a crate's runtime statics (std::rt's),
+/// which the entry point calls before the scheduler starts.
+pub fn crate_init_rt_sym(name: &str) -> String {
+    `_navi_initrt_${name}`.to_string()
+}
+
+/// Whether static d is the runtime's (in std::rt): initialized before the
+/// scheduler starts, the others on the main green thread.
+fn early_static(d: &Def) -> bool {
+    if !d.krate.is_std {
+        return false;
+    }
+    let mut p = d.parent;
+    while let Some(x) = p {
+        if x.kind == crate::resolve::DEF_MOD && x.name == "rt" {
+            if let Some(r) = x.parent {
+                if r.parent.is_none() {
+                    return true;
+                }
+            }
+        }
+        p = x.parent;
+    }
+    false
+}
+
 /// The function that initializes static sym (a crate compiled alone).
 pub fn static_init_sym(sym: &str) -> String {
     `${sym}.i`.to_string()
@@ -1611,8 +1637,9 @@ impl Gen {
         }
     }
 
-    /// Writes the C entry point: record the stack top, initialize the
-    /// statics, call main, return 0.
+    /// Writes the C entry point: record the stack top, set the arguments,
+    /// start the scheduler, initialize the statics on the main green thread,
+    /// call main, exit 0.
     fn gen_main(&mut self) {
         let m = self.m;
         m.begin();
@@ -1640,8 +1667,7 @@ impl Gen {
         m.adr_sym(I1, &"_navi_stack_top".to_string());
         m.store(8, FP, I1, 0);
         let main_loc = self.loc_at("<main>", 0, 0);
-        // Keep argc and argv for std::rt::native::set_args (called after the
-        // statics are initialized).
+        // Keep argc and argv for std::rt::native::set_args.
         if !wasm {
             m.entry_args();
             m.load(8, V1, SP, 0);
@@ -1651,13 +1677,16 @@ impl Gen {
             m.adr_sym(I1, &"_navi_argv".to_string());
             m.store(8, V1, I1, 0);
         }
-        // The statics of crates compiled separately first (they come before
-        // this one: std's runtime among them), then this one's.
+        // The runtime's statics (std::rt's) first: the scheduler and the
+        // collector use them.
         for name in self.p.ext_inits.iter() {
             m.adr_sym(LOC, &main_loc);
-            m.call(&crate_init_sym(name.as_str()));
+            m.call(&crate_init_rt_sym(name.as_str()));
         }
         for d in self.p.statics.iter() {
+            if !early_static(*d) {
+                continue;
+            }
             let inst = match self.p.static_init.get(&d.id) {
                 Some(i) => *i,
                 None => continue,
@@ -1690,6 +1719,28 @@ impl Gen {
         m.store(8, I2, I1, 0);
         m.mov(SP, V1);
         m.add_imm(SP, -frame);
+        // The other statics, on the main green thread (as Go's package
+        // initializers: the arguments are set and the scheduler runs, so
+        // they may read the arguments, start threads and wait). Those of
+        // crates compiled separately first (they come before this one), then
+        // this one's.
+        for name in self.p.ext_inits.iter() {
+            m.adr_sym(LOC, &main_loc);
+            m.call(&crate_init_sym(name.as_str()));
+        }
+        for d in self.p.statics.iter() {
+            if early_static(*d) {
+                continue;
+            }
+            let inst = match self.p.static_init.get(&d.id) {
+                Some(i) => *i,
+                None => continue,
+            };
+            m.adr_sym(RET, &self.statics[&d.id]);
+            m.adr_sym(LOC, &main_loc);
+            m.adr_sym(CTX, &inst.dict);
+            m.call(&inst.grp().sym);
+        }
         m.addr_of(RET, SP, 0);
         m.adr_sym(LOC, &main_loc);
         m.adr_sym(CTX, &main.dict);
@@ -1831,11 +1882,13 @@ impl Gen {
         let m = self.m;
         let loc = self.loc_at("<init>", 0, 0);
         let mut calls: Vec<String> = Vec::new();
+        let mut early: Vec<String> = Vec::new();
         for d in self.p.statics.iter() {
             let inst = match self.p.static_init.get(&d.id) {
                 Some(i) => *i,
                 None => continue,
             };
+            let is_early = early_static(*d);
             m.begin();
             m.prologue(32);
             m.adr_sym(RET, &self.statics[&d.id]);
@@ -1845,7 +1898,11 @@ impl Gen {
             m.ret();
             let si = static_init_sym(self.statics[&d.id].as_str());
             self.emit_func(si.as_str(), false);
-            calls.push(si);
+            if is_early {
+                early.push(si);
+            } else {
+                calls.push(si);
+            }
         }
         m.begin();
         m.prologue(32);
@@ -1858,6 +1915,14 @@ impl Gen {
         }
         m.ret();
         let sym = crate_init_sym(self.p.library.as_str());
+        self.emit_func(sym.as_str(), true);
+        m.begin();
+        m.prologue(32);
+        for si in early.iter() {
+            m.call(si);
+        }
+        m.ret();
+        let sym = crate_init_rt_sym(self.p.library.as_str());
         self.emit_func(sym.as_str(), true);
     }
 
