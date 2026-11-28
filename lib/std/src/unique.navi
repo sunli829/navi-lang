@@ -58,14 +58,22 @@ pub struct Handle<T> {
 
 // The table: (the type's descriptor, the value's hash) to weak references
 // to the values (of that type) with that hash.
-static mut TABLE: Option<&Mutex<HashMap<(usize, u64), Vec<Weak<u8>>>>> = None;
+struct Table {
+    mu: Mutex,
+    map: HashMap<(usize, u64), Vec<Weak<u8>>>,
+}
+
+static mut TABLE: Option<&mut Table> = None;
 static mut INIT: usize = 0;
 
-fn table() -> &Mutex<HashMap<(usize, u64), Vec<Weak<u8>>>> {
+fn table() -> &mut Table {
     // (Made once: the first G to get here, the others wait.)
     if crate::rt::sched::word_load(&mut INIT as *mut usize) != 2 {
         if crate::rt::sched::word_cas(&mut INIT as *mut usize, 0, 1) {
-            TABLE = Some(&Mutex::new(HashMap::new()));
+            TABLE = Some(&mut Table {
+                mu: Mutex::new(),
+                map: HashMap::new(),
+            });
             crate::rt::sched::word_store(&mut INIT as *mut usize, 2);
         } else {
             while crate::rt::sched::word_load(&mut INIT as *mut usize) != 2 {
@@ -101,34 +109,44 @@ where
         let mut h = DefaultHasher::new();
         value.hash(&mut h);
         let key = (ty, h.finish());
-        let t = table();
-        let m = t.lock();
-        if let Some(list) = m.get(&key) {
-            for w in list.iter() {
-                if let Some(p) = w.upgrade() {
-                    let r = unsafe { &*(p as *const u8 as *const T) };
-                    if *r == value {
-                        t.unlock();
-                        return Handle { v: r };
-                    }
+        let (r, fresh) = intern(&value, key);
+        if fresh {
+            // Once the value is collected, its entry goes.
+            gc::add_cleanup(r, |k: (usize, u64)| prune(k), key);
+        }
+        Handle { v: r }
+    }
+}
+
+// The canonical value equal to value, and whether it is new (a copy stored
+// under key).
+// (Its defer at the function's top: as the release navi is built by runs
+// it, see docs/defer.md.)
+fn intern<T: Eq + Clone>(value: &T, key: (usize, u64)) -> (&T, bool) {
+    let t = table();
+    t.mu.lock();
+    defer t.mu.unlock();
+    if let Some(list) = t.map.get(&key) {
+        for w in list.iter() {
+            if let Some(p) = w.upgrade() {
+                let found = unsafe { &*(p as *const u8 as *const T) };
+                if *found == *value {
+                    return (found, false);
                 }
             }
         }
-        let r: &T = &value.clone();
-        let w = Weak::new(r).erase();
-        match m.get_mut(&key) {
-            Some(list) => list.push(w),
-            None => {
-                let mut list = Vec::new();
-                list.push(w);
-                m.insert(key, list);
-            }
-        }
-        t.unlock();
-        // Once the value is collected, its entry goes.
-        gc::add_cleanup(r, |k: (usize, u64)| prune(k), key);
-        Handle { v: r }
     }
+    let r: &T = &value.clone();
+    let w = Weak::new(r).erase();
+    match t.map.get_mut(&key) {
+        Some(list) => list.push(w),
+        None => {
+            let mut list = Vec::new();
+            list.push(w);
+            t.map.insert(key, list);
+        }
+    }
+    (r, true)
 }
 
 impl<T> Handle<T> {
@@ -150,16 +168,16 @@ impl<T> Handle<T> {
 // Drops the references to collected values under key.
 fn prune(key: (usize, u64)) {
     let t = table();
-    let m = t.lock();
+    t.mu.lock();
+    defer t.mu.unlock();
     let mut empty = false;
-    if let Some(list) = m.get_mut(&key) {
+    if let Some(list) = t.map.get_mut(&key) {
         list.retain(|w: &Weak<u8>| w.upgrade().is_some());
         empty = list.len() == 0;
     }
     if empty {
-        m.remove(&key);
+        t.map.remove(&key);
     }
-    t.unlock();
 }
 
 impl<T> Clone for Handle<T> {

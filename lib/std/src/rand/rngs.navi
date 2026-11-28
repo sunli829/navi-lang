@@ -12,7 +12,7 @@
 use crate::{
     fmt::{self, Debug, Formatter},
     rand::core::{ChaChaCore, CryptoRng, OsError, RngCore, SeedableRng, TryRngCore, Xoshiro256},
-    sync::{LazyLock, Mutex},
+    sync::Mutex,
 };
 
 // --- ThreadRng ---------------------------------------------------------------
@@ -46,60 +46,79 @@ struct ThreadState {
 
 const RESEED_AFTER: i64 = 65536;
 
-fn new_thread_state() -> Mutex<ThreadState> {
+// The shared state and the lock that guards it.
+struct Shared {
+    mu: Mutex,
+    st: ThreadState,
+}
+
+fn new_shared() -> &mut Shared {
     let mut seed = [0u8; 32];
     match crate::rand::os::fill(&mut seed[..]) {
         Ok(()) => {}
         Err(e) => panic(`could not initialize ThreadRng: ${e}`),
     }
-    Mutex::new(ThreadState {
-        core: ChaChaCore::new(&seed, 12),
-        left: RESEED_AFTER,
-    })
+    &mut Shared {
+        mu: Mutex::new(),
+        st: ThreadState {
+            core: ChaChaCore::new(&seed, 12),
+            left: RESEED_AFTER,
+        },
+    }
 }
 
-static THREAD_RNG: LazyLock<Mutex<ThreadState>> = LazyLock::new(new_thread_state);
+static mut THREAD_RNG: Option<&mut Shared> = None;
+static mut THREAD_RNG_INIT: usize = 0;
+
+fn shared() -> &mut Shared {
+    // (Made once: the first thread to get here, the others wait.)
+    let w = &mut THREAD_RNG_INIT as *mut usize;
+    if crate::rt::sched::word_load(w) != 2 {
+        if crate::rt::sched::word_cas(w, 0, 1) {
+            THREAD_RNG = Some(new_shared());
+            crate::rt::sched::word_store(w, 2);
+        } else {
+            while crate::rt::sched::word_load(w) != 2 {
+                crate::thread::yield_now();
+            }
+        }
+    }
+    THREAD_RNG.unwrap()
+}
 
 // The shared state, locked; n bytes are about to be taken.
-fn lock_thread_rng(n: i64) -> &mut ThreadState {
-    let m: &Mutex<ThreadState> = &*THREAD_RNG;
-    let s = m.lock();
-    s.left -= n;
-    if s.left < 0 {
+fn lock_thread_rng(n: i64) -> &mut Shared {
+    let sh = shared();
+    sh.mu.lock();
+    sh.st.left -= n;
+    if sh.st.left < 0 {
         // A failed reseed keeps the old key (as rand's ReseedingRng).
         let mut seed = [0u8; 32];
         if crate::rand::os::fill(&mut seed[..]).is_ok() {
-            s.core = ChaChaCore::new(&seed, 12);
+            sh.st.core = ChaChaCore::new(&seed, 12);
         }
-        s.left = RESEED_AFTER - n;
+        sh.st.left = RESEED_AFTER - n;
     }
-    s
-}
-
-fn unlock_thread_rng() {
-    let m: &Mutex<ThreadState> = &*THREAD_RNG;
-    m.unlock();
+    sh
 }
 
 impl RngCore for ThreadRng {
     fn next_u32(&mut self) -> u32 {
-        let s = lock_thread_rng(4);
-        let v = s.core.next_u32();
-        unlock_thread_rng();
-        v
+        let sh = lock_thread_rng(4);
+        defer sh.mu.unlock();
+        sh.st.core.next_u32()
     }
 
     fn next_u64(&mut self) -> u64 {
-        let s = lock_thread_rng(8);
-        let v = s.core.next_u64();
-        unlock_thread_rng();
-        v
+        let sh = lock_thread_rng(8);
+        defer sh.mu.unlock();
+        sh.st.core.next_u64()
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        let s = lock_thread_rng(dest.len() as i64);
-        s.core.fill_bytes(dest);
-        unlock_thread_rng();
+        let sh = lock_thread_rng(dest.len() as i64);
+        defer sh.mu.unlock();
+        sh.st.core.fill_bytes(dest);
     }
 }
 

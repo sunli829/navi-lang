@@ -115,12 +115,14 @@ impl Cache {
 
 每一步单独验证、单独提交。
 
+在下一个 release 成为自举用的版本之前，std 和编译器只在函数体的最外层写 `defer`：stage1 由上一个 release 构建，它的 `defer` 仍在函数结束时执行，写在内层块里的会推迟释放（循环里还可能死锁）；最外层的两种语义相同。
+
 ## 6. 进度
 
 | 步骤 | 状态 |
 |---|---|
 | D1 按块生效 | 完成：MIR 的 `PopDefer`（块尾、`break`、`continue` 处取下最后一条记录再执行），`tests/run/defer_blocks.navi` |
 | D1 栈上的记录 | 完成：记录放在帧里的槽，指针字在栈图里；一个 `defer` 的额外开销 13 ns → 4 ns（`_navi_rundefers` 的间接调用占大半，可在正常出口直接调用），`tests/run/defer_records.navi` |
-| L1 Go 式的锁 | 未开始 |
+| L1 Go 式的锁 | 完成：`Mutex`、`RwLock`、`Condvar` 同 Go；std（env、tls、http、h2、regex、rand、log、unique、fmt）、编译器、测试迁移，`h2::client::on_headers` 的 11 个 `unlock()` 合成一个 `defer`；共享的锁和数据放进堆上的结构体（`http::client`、`regex` 的 `Pool`，克隆共享） |
 | D2 `defer { .. }` 不装箱 | 未开始 |
 | D3 有 defer 的函数可以内联 | 未开始 |

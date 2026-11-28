@@ -1,8 +1,8 @@
 //! RwLock, Condvar, Once, OnceLock, LazyLock and Barrier (as Rust's
-//! std::sync). Waiting parks the green thread, not its OS thread. As with
-//! Mutex there are no guards (no Drop): read/write return the data and
-//! read_unlock/write_unlock end the access, or with_read/with_write run a
-//! function holding the lock (see spec/std-diff.md).
+//! std::sync). Waiting parks the green thread, not its OS thread. As Mutex,
+//! RwLock and Condvar are Go's: no data, no guards (no Drop), each lock
+//! paired with its unlock by hand, usually with defer (see
+//! spec/std-diff.md).
 
 use crate::{
     rt::sched::{self, WaitList},
@@ -19,68 +19,68 @@ fn qp(q: &WaitList) -> *mut WaitList {
 
 // --- RwLock ------------------------------------------------------------------
 
-/// A reader-writer lock.
+/// A reader-writer lock (Go's `sync.RWMutex`).
 ///
-/// This type of lock allows a number of readers or at most one writer at any
-/// point in time. The write portion of this lock typically allows modification
-/// of the underlying data (exclusive access) and the read portion of this lock
-/// typically allows for read-only access (shared access).
-///
-/// Writers go first: once a writer waits for the lock, new readers wait too
-/// until it has had its turn (as with Go's `RWMutex`), so a stream of readers
-/// cannot starve writers. A thread that already holds a read lock and calls
-/// [`RwLock::read`] again can therefore deadlock if a writer is waiting.
-///
-/// As with [`Mutex`] there are no guards (navi has no Drop): [`RwLock::read`]
-/// and [`RwLock::write`] return the data, and [`RwLock::read_unlock`] and
-/// [`RwLock::write_unlock`] end the access; or [`RwLock::with_read`] and
-/// [`RwLock::with_write`] run a function holding the lock. There is no
-/// poisoning. Waiting parks the green thread, not its OS thread. Share the lock
-/// between threads as a `&RwLock<T>` (Rust's `Arc<RwLock<T>>`).
+/// Any number of readers ([`RwLock::read_lock`]) or one writer
+/// ([`RwLock::lock`]) hold it at a time; a writer waiting keeps new readers
+/// out, so that writers are not starved. Unlike Rust's, it holds no data and
+/// returns no guard (there is no Drop): the data it protects sits next to it,
+/// and each lock is paired with its unlock, usually with `defer`. There is no
+/// lock poisoning. Waiting parks the green thread, not its OS thread.
 ///
 /// # Examples
 ///
 /// ```
-/// use std::sync::RwLock;
+/// use std::{collections::HashMap, sync::RwLock};
 ///
-/// let lock = RwLock::new(5);
+/// struct Config {
+///     lk: RwLock,
+///     values: HashMap<String, i32>,
+/// }
 ///
-/// // many reader locks can be held at once
-/// let r1 = lock.read();
-/// let r2 = lock.read();
-/// assert_eq(*r1, 5);
-/// assert_eq(*r2, 5);
-/// lock.read_unlock();
-/// lock.read_unlock();
+/// impl Config {
+///     fn get(&self, k: &str) -> Option<i32> {
+///         self.lk.read_lock();
+///         defer self.lk.read_unlock();
+///         self.values.get(&k.to_string()).copied()
+///     }
 ///
-/// // only one write lock may be held, however
-/// let w = lock.write();
-/// *w += 1;
-/// assert_eq(*w, 6);
-/// lock.write_unlock();
+///     fn set(&mut self, k: &str, v: i32) {
+///         self.lk.lock();
+///         defer self.lk.unlock();
+///         self.values.insert(k.to_string(), v);
+///     }
+/// }
+///
+/// let c = &mut Config {
+///     lk: RwLock::new(),
+///     values: HashMap::new(),
+/// };
+/// c.set("depth", 3);
+/// assert_eq(c.get("depth"), Some(3));
 /// ```
-pub struct RwLock<T> {
+pub struct RwLock {
     lk: usize,
     readers: usize,
     writer: bool,
     waiting_writers: usize,
     rq: WaitList,
     wq: WaitList,
-    data: T,
 }
 
-impl<T> RwLock<T> {
-    /// Creates a new instance of an `RwLock<T>` which is unlocked.
+impl RwLock {
+    /// Creates a new reader-writer lock, unlocked.
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::RwLock;
     ///
-    /// let lock = RwLock::new(5);
-    /// assert_eq(lock.with_read(|v| *v), 5);
+    /// let lock = RwLock::new();
+    /// assert(lock.try_lock());
+    /// lock.unlock();
     /// ```
-    pub fn new(t: T) -> RwLock<T> {
+    pub fn new() -> RwLock {
         RwLock {
             lk: 0,
             readers: 0,
@@ -88,38 +88,28 @@ impl<T> RwLock<T> {
             waiting_writers: 0,
             rq: sched::new_wait_list(),
             wq: sched::new_wait_list(),
-            data: t,
         }
     }
 
-    fn me(&self) -> &mut RwLock<T> {
-        unsafe { &mut *(self as *const RwLock<T> as *mut RwLock<T>) }
+    fn me(&self) -> &mut RwLock {
+        unsafe { &mut *(self as *const RwLock as *mut RwLock) }
     }
 
-    /// Locks this `RwLock` with shared read access, blocking the current thread
-    /// until it can be acquired, and returns the data.
-    ///
-    /// The calling thread waits while a writer holds the lock or waits for it.
-    /// Other readers may hold the lock at the same time. The returned reference
-    /// may be used until [`RwLock::read_unlock`] is called.
+    /// Locks for reading, blocking while a writer holds the lock or waits for
+    /// it. Release it with [`RwLock::read_unlock`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::{sync::RwLock, thread};
+    /// use std::sync::RwLock;
     ///
-    /// let lock = &RwLock::new(1);
-    /// let n = lock.read();
-    /// assert_eq(*n, 1);
-    /// let other = thread::spawn(|| {
-    ///     let v = *lock.read();
-    ///     lock.read_unlock();
-    ///     v
-    /// });
-    /// assert_eq(other.join().unwrap(), 1);
+    /// let lock = RwLock::new();
+    /// lock.read_lock();
+    /// lock.read_lock(); // readers share it
+    /// lock.read_unlock();
     /// lock.read_unlock();
     /// ```
-    pub fn read(&self) -> &T {
+    pub fn read_lock(&self) {
         let s = self.me();
         sched::obj_lock(lkp(&s.lk));
         while s.writer || s.waiting_writers > 0 {
@@ -127,31 +117,24 @@ impl<T> RwLock<T> {
         }
         s.readers += 1;
         sched::obj_unlock(lkp(&s.lk));
-        &self.data
     }
 
-    /// Attempts to acquire this `RwLock` with shared read access, without
-    /// blocking.
-    ///
-    /// Returns the data if the lock was taken (the caller must then call
-    /// [`RwLock::read_unlock`]), or `None` if a writer holds the lock or waits
-    /// for it.
+    /// Attempts to lock for reading without blocking: `true` if it did (the
+    /// caller must [`read_unlock`](RwLock::read_unlock)).
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::RwLock;
     ///
-    /// let lock = RwLock::new(1);
-    /// let n = lock.try_read().unwrap();
-    /// assert_eq(*n, 1);
+    /// let lock = RwLock::new();
+    /// lock.lock();
+    /// assert(!lock.try_read_lock());
+    /// lock.unlock();
+    /// assert(lock.try_read_lock());
     /// lock.read_unlock();
-    ///
-    /// lock.write();
-    /// assert(lock.try_read().is_none());
-    /// lock.write_unlock();
     /// ```
-    pub fn try_read(&self) -> Option<&T> {
+    pub fn try_read_lock(&self) -> bool {
         let s = self.me();
         sched::obj_lock(lkp(&s.lk));
         let ok = !s.writer && s.waiting_writers == 0;
@@ -159,25 +142,22 @@ impl<T> RwLock<T> {
             s.readers += 1;
         }
         sched::obj_unlock(lkp(&s.lk));
-        if ok { Some(&self.data) } else { None }
+        ok
     }
 
-    /// Releases a shared read access taken by [`RwLock::read`] or
-    /// [`RwLock::try_read`].
-    ///
-    /// When the last reader leaves, a waiting writer is woken.
+    /// Releases a read lock taken by [`RwLock::read_lock`] or
+    /// [`RwLock::try_read_lock`].
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::RwLock;
     ///
-    /// let lock = RwLock::new(0);
-    /// lock.read();
-    /// assert(lock.try_write().is_none());
+    /// let lock = RwLock::new();
+    /// lock.read_lock();
     /// lock.read_unlock();
-    /// assert(lock.try_write().is_some());
-    /// lock.write_unlock();
+    /// assert(lock.try_lock());
+    /// lock.unlock();
     /// ```
     pub fn read_unlock(&self) {
         let s = self.me();
@@ -189,26 +169,20 @@ impl<T> RwLock<T> {
         sched::obj_unlock(lkp(&s.lk));
     }
 
-    /// Locks this `RwLock` with exclusive write access, blocking the current
-    /// thread until it can be acquired, and returns the data.
-    ///
-    /// The calling thread waits while readers or another writer hold the lock;
-    /// meanwhile no new reader gets in. The returned reference may be used
-    /// until [`RwLock::write_unlock`] is called.
+    /// Locks for writing, blocking while readers or another writer hold the
+    /// lock. Release it with [`RwLock::unlock`].
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::RwLock;
     ///
-    /// let lock = RwLock::new(1);
-    /// let n = lock.write();
-    /// *n = 2;
-    /// assert(lock.try_read().is_none());
-    /// lock.write_unlock();
-    /// assert_eq(lock.with_read(|v| *v), 2);
+    /// let lock = RwLock::new();
+    /// lock.lock();
+    /// assert(!lock.try_read_lock());
+    /// lock.unlock();
     /// ```
-    pub fn write(&self) -> &mut T {
+    pub fn lock(&self) {
         let s = self.me();
         sched::obj_lock(lkp(&s.lk));
         s.waiting_writers += 1;
@@ -218,32 +192,24 @@ impl<T> RwLock<T> {
         s.waiting_writers -= 1;
         s.writer = true;
         sched::obj_unlock(lkp(&s.lk));
-        &mut s.data
     }
 
-    /// Attempts to lock this `RwLock` with exclusive write access, without
-    /// blocking.
-    ///
-    /// Returns the data if the lock was taken (the caller must then call
-    /// [`RwLock::write_unlock`]), or `None` if readers or another writer hold
-    /// it.
+    /// Attempts to lock for writing without blocking: `true` if it did (the
+    /// caller must [`unlock`](RwLock::unlock)).
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::RwLock;
     ///
-    /// let lock = RwLock::new(1);
-    /// lock.read();
-    /// assert(lock.try_write().is_none());
+    /// let lock = RwLock::new();
+    /// lock.read_lock();
+    /// assert(!lock.try_lock());
     /// lock.read_unlock();
-    ///
-    /// let n = lock.try_write().unwrap();
-    /// *n += 1;
-    /// lock.write_unlock();
-    /// assert_eq(lock.into_inner(), 2);
+    /// assert(lock.try_lock());
+    /// lock.unlock();
     /// ```
-    pub fn try_write(&self) -> Option<&mut T> {
+    pub fn try_lock(&self) -> bool {
         let s = self.me();
         sched::obj_lock(lkp(&s.lk));
         let ok = !s.writer && s.readers == 0;
@@ -251,26 +217,25 @@ impl<T> RwLock<T> {
             s.writer = true;
         }
         sched::obj_unlock(lkp(&s.lk));
-        if ok { Some(&mut s.data) } else { None }
+        ok
     }
 
-    /// Releases the exclusive write access taken by [`RwLock::write`] or
-    /// [`RwLock::try_write`].
-    ///
-    /// Wakes one waiting writer if there is one, else all waiting readers.
+    /// Releases the write lock taken by [`RwLock::lock`] or
+    /// [`RwLock::try_lock`], waking a waiting writer, or else the waiting
+    /// readers.
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::RwLock;
     ///
-    /// let lock = RwLock::new(String::new());
-    /// lock.write().push_str("hi");
-    /// lock.write_unlock();
-    /// assert_eq(*lock.read(), "hi");
+    /// let lock = RwLock::new();
+    /// lock.lock();
+    /// lock.unlock();
+    /// assert(lock.try_read_lock());
     /// lock.read_unlock();
     /// ```
-    pub fn write_unlock(&self) {
+    pub fn unlock(&self) {
         let s = self.me();
         sched::obj_lock(lkp(&s.lk));
         s.writer = false;
@@ -281,94 +246,23 @@ impl<T> RwLock<T> {
         }
         sched::obj_unlock(lkp(&s.lk));
     }
+}
 
-    /// Runs `f` on the data with shared read access, and returns what it
-    /// returns.
-    ///
-    /// This is the guard-free way to read: the read lock is taken before `f`
-    /// runs and released after it returns.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::RwLock;
-    ///
-    /// let lock = RwLock::new(Vec::from([1, 2, 3]));
-    /// let sum: i32 = lock.with_read(|v| v.iter().sum());
-    /// assert_eq(sum, 6);
-    /// ```
-    pub fn with_read<R>(&self, f: fn(&T) -> R) -> R {
-        let d = self.read();
-        let r = f(d);
-        self.read_unlock();
-        r
+impl Default for RwLock {
+    fn default() -> RwLock {
+        RwLock::new()
     }
+}
 
-    /// Runs `f` on the data with exclusive write access, and returns what it
-    /// returns.
-    ///
-    /// This is the guard-free way to write: the write lock is taken before `f`
-    /// runs and released after it returns.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{sync::RwLock, thread};
-    ///
-    /// let lock = &RwLock::new(0);
-    /// let mut handles = Vec::new();
-    /// for _ in 0..4 {
-    ///     handles.push(thread::spawn(|| lock.with_write(|n| *n += 1)));
-    /// }
-    /// for h in handles {
-    ///     h.join().unwrap();
-    /// }
-    /// assert_eq(lock.with_read(|n| *n), 4);
-    /// ```
-    pub fn with_write<R>(&self, f: fn(&mut T) -> R) -> R {
-        let d = self.write();
-        let r = f(d);
-        self.write_unlock();
-        r
-    }
-
-    /// Returns a mutable reference to the underlying data.
-    ///
-    /// Since this call borrows the `RwLock` mutably, no locking needs to take
-    /// place.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::RwLock;
-    ///
-    /// let mut lock = RwLock::new(0);
-    /// *lock.get_mut() = 10;
-    /// assert_eq(*lock.read(), 10);
-    /// lock.read_unlock();
-    /// ```
-    pub fn get_mut(&mut self) -> &mut T {
-        &mut self.data
-    }
-
-    /// Consumes this `RwLock`, returning the underlying data.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::RwLock;
-    ///
-    /// let lock = RwLock::new(String::from("hello"));
-    /// assert_eq(lock.into_inner(), "hello");
-    /// ```
-    pub fn into_inner(self) -> T {
-        self.data
+impl crate::fmt::Debug for RwLock {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("RwLock { .. }")
     }
 }
 
 // --- Condvar -----------------------------------------------------------------
 
-/// A condition variable.
+/// A condition variable (Go's `sync.Cond`).
 ///
 /// Condition variables represent the ability to block a thread such that it
 /// consumes no CPU time while waiting for an event to occur. A condition
@@ -378,7 +272,7 @@ impl<T> RwLock<T> {
 /// it again before returning. Another thread changes the data under the mutex
 /// and calls [`Condvar::notify_one`] or [`Condvar::notify_all`].
 ///
-/// Unlike Rust's, the methods take the `&Mutex<T>` (which the caller must hold)
+/// Unlike Rust's, the methods take the [`Mutex`] (which the caller must hold)
 /// instead of a guard. Waiting parks the green thread, not its OS thread.
 ///
 /// # Examples
@@ -389,22 +283,32 @@ impl<T> RwLock<T> {
 ///     thread,
 /// };
 ///
-/// let started = &Mutex::new(false);
-/// let cvar = &Condvar::new();
+/// struct State {
+///     mu: Mutex,
+///     cv: Condvar,
+///     started: bool,
+/// }
+///
+/// let st = &mut State {
+///     mu: Mutex::new(),
+///     cv: Condvar::new(),
+///     started: false,
+/// };
 ///
 /// thread::spawn(|| {
-///     *started.lock() = true;
-///     started.unlock();
+///     st.mu.lock();
+///     st.started = true;
+///     st.mu.unlock();
 ///     // We notify the condvar that the value has changed.
-///     cvar.notify_one();
+///     st.cv.notify_one();
 /// });
 ///
 /// // Wait for the thread to start up.
-/// let s = started.lock();
-/// while !*s {
-///     cvar.wait(started);
+/// st.mu.lock();
+/// while !st.started {
+///     st.cv.wait(&st.mu);
 /// }
-/// started.unlock();
+/// st.mu.unlock();
 /// ```
 pub struct Condvar {
     lk: usize,
@@ -450,24 +354,28 @@ impl Condvar {
     ///     thread,
     /// };
     ///
-    /// let queue = &Mutex::new(Vec::new());
+    /// let mu = &Mutex::new();
     /// let cvar = &Condvar::new();
+    /// let queue: Vec<i32> = Vec::new();
     ///
     /// let consumer = thread::spawn(|| {
-    ///     let q = queue.lock();
+    ///     let mut q = queue;
+    ///     mu.lock();
+    ///     defer mu.unlock();
     ///     while q.is_empty() {
-    ///         cvar.wait(queue);
+    ///         cvar.wait(mu);
     ///     }
-    ///     let v = q.remove(0);
-    ///     queue.unlock();
-    ///     v
+    ///     q.remove(0)
     /// });
     ///
-    /// queue.with_lock(|q| q.push(7));
+    /// mu.lock();
+    /// let mut q = queue;
+    /// q.push(7);
+    /// mu.unlock();
     /// cvar.notify_one();
     /// assert_eq(consumer.join().unwrap(), 7);
     /// ```
-    pub fn wait<T>(&self, m: &Mutex<T>) {
+    pub fn wait(&self, m: &Mutex) {
         // Registered before m is released: a notification after that
         // finds this G.
         sched::obj_lock(lkp(&self.lk));
@@ -483,8 +391,7 @@ impl Condvar {
     /// As [`Condvar::wait`], it releases `m` (which the caller must hold) while
     /// it waits and locks it again before returning. The returned
     /// [`WaitTimeoutResult`] tells whether the time ran out without a
-    /// notification. Rust's returns the guard too; here the mutex is simply
-    /// held again.
+    /// notification.
     ///
     /// # Examples
     ///
@@ -494,7 +401,7 @@ impl Condvar {
     ///     time::Duration,
     /// };
     ///
-    /// let m = Mutex::new(0);
+    /// let m = Mutex::new();
     /// let cvar = Condvar::new();
     ///
     /// m.lock();
@@ -503,7 +410,7 @@ impl Condvar {
     /// assert(r.timed_out());
     /// m.unlock();
     /// ```
-    pub fn wait_timeout<T>(&self, m: &Mutex<T>, dur: crate::time::Duration) -> WaitTimeoutResult {
+    pub fn wait_timeout(&self, m: &Mutex, dur: crate::time::Duration) -> WaitTimeoutResult {
         sched::obj_lock(lkp(&self.lk));
         m.unlock();
         let timed_out = sched::wait_ns(qp(&self.q), lkp(&self.lk), dur.as_nanos() as u64);
@@ -512,12 +419,12 @@ impl Condvar {
         WaitTimeoutResult { timed_out }
     }
 
-    /// Blocks the current thread while `condition` returns `true` for the data
-    /// `m` protects.
+    /// Blocks the current thread while `condition` returns `true`.
     ///
     /// The caller must hold `m`. This is [`Condvar::wait`] in a loop:
-    /// `condition` is called on the data (with the mutex held) first and after
-    /// every wakeup, and this returns once it returns `false`, with `m` held.
+    /// `condition` (which looks at the data `m` protects) is called with the
+    /// mutex held, first and after every wakeup, and this returns once it
+    /// returns `false`, with `m` held.
     ///
     /// # Examples
     ///
@@ -527,22 +434,32 @@ impl Condvar {
     ///     thread,
     /// };
     ///
-    /// let pending = &Mutex::new(true);
-    /// let cvar = &Condvar::new();
+    /// struct Job {
+    ///     mu: Mutex,
+    ///     cv: Condvar,
+    ///     pending: bool,
+    /// }
+    ///
+    /// let job = &mut Job {
+    ///     mu: Mutex::new(),
+    ///     cv: Condvar::new(),
+    ///     pending: true,
+    /// };
     ///
     /// thread::spawn(|| {
-    ///     *pending.lock() = false;
-    ///     pending.unlock();
-    ///     cvar.notify_one();
+    ///     job.mu.lock();
+    ///     job.pending = false;
+    ///     job.mu.unlock();
+    ///     job.cv.notify_one();
     /// });
     ///
-    /// pending.lock();
-    /// // Wait as long as the value inside the mutex is `true`.
-    /// cvar.wait_while(pending, |p: &mut bool| *p);
-    /// pending.unlock();
+    /// job.mu.lock();
+    /// // Wait as long as the job is pending.
+    /// job.cv.wait_while(&job.mu, || job.pending);
+    /// job.mu.unlock();
     /// ```
-    pub fn wait_while<T>(&self, m: &Mutex<T>, condition: fn(&mut T) -> bool) {
-        while condition(m.data_mut()) {
+    pub fn wait_while(&self, m: &Mutex, condition: fn() -> bool) {
+        while condition() {
             self.wait(m);
         }
     }
@@ -560,18 +477,29 @@ impl Condvar {
     ///     thread,
     /// };
     ///
-    /// let ready = &Mutex::new(false);
-    /// let cvar = &Condvar::new();
+    /// struct Flag {
+    ///     mu: Mutex,
+    ///     cv: Condvar,
+    ///     ready: bool,
+    /// }
+    ///
+    /// let f = &mut Flag {
+    ///     mu: Mutex::new(),
+    ///     cv: Condvar::new(),
+    ///     ready: false,
+    /// };
     ///
     /// let waiter = thread::spawn(|| {
-    ///     ready.lock();
-    ///     cvar.wait_while(ready, |r: &mut bool| !*r);
-    ///     ready.unlock();
+    ///     f.mu.lock();
+    ///     f.cv.wait_while(&f.mu, || !f.ready);
+    ///     f.mu.unlock();
     ///     "woken"
     /// });
     ///
-    /// ready.with_lock(|r| *r = true);
-    /// cvar.notify_one();
+    /// f.mu.lock();
+    /// f.ready = true;
+    /// f.mu.unlock();
+    /// f.cv.notify_one();
     /// assert_eq(waiter.join().unwrap(), "woken");
     /// ```
     pub fn notify_one(&self) {
@@ -593,20 +521,31 @@ impl Condvar {
     ///     thread,
     /// };
     ///
-    /// let go = &Mutex::new(false);
-    /// let cvar = &Condvar::new();
+    /// struct Gate {
+    ///     mu: Mutex,
+    ///     cv: Condvar,
+    ///     open: bool,
+    /// }
+    ///
+    /// let g = &mut Gate {
+    ///     mu: Mutex::new(),
+    ///     cv: Condvar::new(),
+    ///     open: false,
+    /// };
     ///
     /// let mut handles = Vec::new();
     /// for _ in 0..3 {
     ///     handles.push(thread::spawn(|| {
-    ///         go.lock();
-    ///         cvar.wait_while(go, |g: &mut bool| !*g);
-    ///         go.unlock();
+    ///         g.mu.lock();
+    ///         g.cv.wait_while(&g.mu, || !g.open);
+    ///         g.mu.unlock();
     ///     }));
     /// }
     ///
-    /// go.with_lock(|g| *g = true);
-    /// cvar.notify_all();
+    /// g.mu.lock();
+    /// g.open = true;
+    /// g.mu.unlock();
+    /// g.cv.notify_all();
     /// for h in handles {
     ///     h.join().unwrap();
     /// }
@@ -637,7 +576,7 @@ impl Default for Condvar {
 ///     time::Duration,
 /// };
 ///
-/// let m = Mutex::new(());
+/// let m = Mutex::new();
 /// let cvar = Condvar::new();
 /// m.lock();
 /// let result = cvar.wait_timeout(&m, Duration::from_millis(1));
@@ -660,20 +599,30 @@ impl WaitTimeoutResult {
     ///     time::Duration,
     /// };
     ///
-    /// let done = &Mutex::new(false);
-    /// let cvar = &Condvar::new();
+    /// struct Done {
+    ///     mu: Mutex,
+    ///     cv: Condvar,
+    ///     done: bool,
+    /// }
     ///
-    /// let d = done.lock();
+    /// let d = &mut Done {
+    ///     mu: Mutex::new(),
+    ///     cv: Condvar::new(),
+    ///     done: false,
+    /// };
+    ///
+    /// d.mu.lock();
     /// thread::spawn(|| {
-    ///     *done.lock() = true;
-    ///     done.unlock();
-    ///     cvar.notify_one();
+    ///     d.mu.lock();
+    ///     d.done = true;
+    ///     d.mu.unlock();
+    ///     d.cv.notify_one();
     /// });
     /// // Wait until notified (or for an hour at most).
-    /// let r = cvar.wait_timeout(done, Duration::from_secs(3600));
+    /// let r = d.cv.wait_timeout(&d.mu, Duration::from_secs(3600));
     /// assert(!r.timed_out());
-    /// assert(*d);
-    /// done.unlock();
+    /// assert(d.done);
+    /// d.mu.unlock();
     /// ```
     pub fn timed_out(&self) -> bool {
         self.timed_out
@@ -1208,19 +1157,27 @@ impl Barrier {
     /// };
     ///
     /// let barrier = &Barrier::new(2);
-    /// let log = &Mutex::new(Vec::new());
+    /// let mu = &Mutex::new();
+    /// let log: Vec<&str> = Vec::new();
     /// let other = thread::spawn(|| {
-    ///     log.with_lock(|l| l.push("other: before"));
+    ///     let mut l = log;
+    ///     mu.lock();
+    ///     l.push("other: before");
+    ///     mu.unlock();
     ///     barrier.wait();
     ///     barrier.wait();
-    ///     log.with_lock(|l| l.push("other: after"));
+    ///     mu.lock();
+    ///     l.push("other: after");
+    ///     mu.unlock();
     /// });
     /// barrier.wait();
     /// // Both threads are between the two waits: "other: after" is not there yet.
-    /// assert_eq(log.with_lock(|l| l.len()), 1);
+    /// mu.lock();
+    /// assert_eq(log.len(), 1);
+    /// mu.unlock();
     /// barrier.wait();
     /// other.join().unwrap();
-    /// assert_eq(log.with_lock(|l| l.len()), 2);
+    /// assert_eq(log.len(), 2);
     /// ```
     pub fn wait(&self) -> BarrierWaitResult {
         let s = unsafe { &mut *(self as *const Barrier as *mut Barrier) };

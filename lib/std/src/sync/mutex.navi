@@ -1,47 +1,60 @@
-//! Mutual exclusion. Without Drop there is no guard: lock() and unlock()
-//! are paired by hand (with defer), or with_lock runs a function holding
-//! the lock (see spec/std-diff.md).
+//! Mutual exclusion, as Go's `sync.Mutex`: the lock protects no data of its
+//! own; lock() and unlock() are paired by hand, usually with defer (see
+//! spec/std-diff.md).
 
-/// A mutual exclusion primitive useful for protecting shared data.
+/// A mutual exclusion lock (Go's `sync.Mutex`).
 ///
-/// This mutex will block threads waiting for the lock to become available.
-/// The mutex can be created via [`Mutex::new`], and the data it protects is
-/// only accessed while holding the lock: [`Mutex::lock`] returns the data,
-/// [`Mutex::unlock`] releases it, and [`Mutex::with_lock`] runs a function
-/// holding the lock.
+/// At most one thread holds it: [`Mutex::lock`] waits until it is free and
+/// takes it, [`Mutex::unlock`] releases it. Unlike Rust's, navi's `Mutex`
+/// holds no data and returns no guard (there is no Drop): the data it
+/// protects sits next to it, usually in the same struct, and every `lock` is
+/// paired with an `unlock`, usually with `defer` (which runs as its block
+/// ends). There is no lock poisoning. Waiting parks the green thread, not its
+/// OS thread.
 ///
-/// Unlike Rust's, navi's `Mutex` has no guard (there is no Drop): every
-/// `lock` must be paired with an `unlock`, usually with `defer`. There is no
-/// lock poisoning either. Waiting parks the green thread, not its OS thread.
-/// To share a mutex between threads, share a `&Mutex<T>` (Rust's
-/// `Arc<Mutex<T>>`).
+/// A mutex is not copied: put it in a struct reached through a reference
+/// (`&mut T`, shared between threads as Go shares a pointer), or share a
+/// `&Mutex`.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::{sync::Mutex, thread};
 ///
-/// let counter = &Mutex::new(0);
+/// struct Counter {
+///     mu: Mutex,
+///     n: i32,
+/// }
+///
+/// impl Counter {
+///     fn add(&mut self) {
+///         self.mu.lock();
+///         defer self.mu.unlock();
+///         self.n += 1;
+///     }
+/// }
+///
+/// let c = &mut Counter {
+///     mu: Mutex::new(),
+///     n: 0,
+/// };
 /// let mut handles = Vec::new();
 /// for _ in 0..10 {
-///     handles.push(thread::spawn(|| {
-///         counter.with_lock(|n| *n += 1);
-///     }));
+///     handles.push(thread::spawn(|| c.add()));
 /// }
 /// for h in handles {
 ///     h.join().unwrap();
 /// }
-/// assert_eq(counter.with_lock(|n| *n), 10);
+/// assert_eq(c.n, 10);
 /// ```
-pub struct Mutex<T> {
+pub struct Mutex {
     word: usize,
     // Guards waiters (the Gs sleeping until the lock is free).
     lk: usize,
     waiters: crate::rt::sched::WaitList,
-    data: T,
 }
 
-impl<T> Mutex<T> {
+impl Mutex {
     /// Creates a new mutex in an unlocked state ready for use.
     ///
     /// # Examples
@@ -49,69 +62,65 @@ impl<T> Mutex<T> {
     /// ```
     /// use std::sync::Mutex;
     ///
-    /// let mutex = Mutex::new(0);
-    /// assert_eq(mutex.into_inner(), 0);
+    /// let mutex = Mutex::new();
+    /// assert(mutex.try_lock());
+    /// mutex.unlock();
     /// ```
-    pub fn new(t: T) -> Mutex<T> {
+    pub fn new() -> Mutex {
         Mutex {
             word: 0,
             lk: 0,
             waiters: crate::rt::sched::new_wait_list(),
-            data: t,
         }
     }
 
-    fn word(&self) -> *mut usize {
+    pub(crate) fn word(&self) -> *mut usize {
         &self.word as *const usize as *mut usize
     }
 
-    fn lk(&self) -> *mut usize {
+    pub(crate) fn lk(&self) -> *mut usize {
         &self.lk as *const usize as *mut usize
     }
 
-    fn q(&self) -> *mut crate::rt::sched::WaitList {
+    pub(crate) fn q(&self) -> *mut crate::rt::sched::WaitList {
         &self.waiters as *const crate::rt::sched::WaitList as *mut crate::rt::sched::WaitList
     }
 
-    /// Acquires the mutex, blocking the current thread until it is able to do
-    /// so, and returns the protected data.
+    /// Acquires the mutex, blocking the current thread until it is able to
+    /// do so.
     ///
-    /// The returned reference may be used until [`Mutex::unlock`] is called;
-    /// using it afterwards is a data race. Locking a mutex the current thread
-    /// already holds deadlocks.
+    /// The caller must release it with [`Mutex::unlock`], usually through
+    /// `defer`. Locking a mutex the current thread already holds deadlocks.
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::Mutex;
     ///
-    /// let mutex = Mutex::new(Vec::new());
-    /// let v = mutex.lock();
-    /// v.push(1);
+    /// let mu = Mutex::new();
+    /// let mut v = Vec::new();
+    /// {
+    ///     mu.lock();
+    ///     defer mu.unlock();
+    ///     v.push(1);
+    /// }
     /// assert_eq(v.len(), 1);
-    /// mutex.unlock();
     /// ```
-    pub fn lock(&self) -> &mut T {
+    pub fn lock(&self) {
         crate::rt::sched::mutex_lock(self.word(), self.lk(), self.q());
-        self.data_mut()
-    }
-
-    pub(crate) fn data_mut(&self) -> &mut T {
-        unsafe { &mut *(&self.data as *const T as *mut T) }
     }
 
     /// Attempts to acquire the lock without blocking.
     ///
     /// Returns `true` if the lock was free and is now held by the caller, who
     /// must [`unlock`](Mutex::unlock) it; `false` if another thread holds it.
-    /// Unlike Rust's, it returns no guard.
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::Mutex;
     ///
-    /// let mutex = Mutex::new(1);
+    /// let mutex = Mutex::new();
     /// assert(mutex.try_lock());
     /// assert(!mutex.try_lock());
     /// mutex.unlock();
@@ -128,8 +137,8 @@ impl<T> Mutex<T> {
     /// ```
     /// use std::sync::Mutex;
     ///
-    /// let mutex = Mutex::new(5);
-    /// *mutex.lock() += 1;
+    /// let mutex = Mutex::new();
+    /// mutex.lock();
     /// mutex.unlock();
     /// assert(mutex.try_lock());
     /// mutex.unlock();
@@ -137,62 +146,16 @@ impl<T> Mutex<T> {
     pub fn unlock(&self) {
         crate::rt::sched::mutex_unlock(self.word(), self.lk(), self.q());
     }
+}
 
-    /// Runs `f` on the protected data while holding the lock, and returns what
-    /// it returns.
-    ///
-    /// This is the guard-free way to use a mutex: the lock is taken before `f`
-    /// runs and released after it returns.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Mutex;
-    ///
-    /// let mutex = Mutex::new(Vec::from([1, 2]));
-    /// let len = mutex.with_lock(|v| {
-    ///     v.push(3);
-    ///     v.len()
-    /// });
-    /// assert_eq(len, 3);
-    /// ```
-    pub fn with_lock<R>(&self, f: fn(&mut T) -> R) -> R {
-        self.lock();
-        let p = &self.data as *const T as *mut T;
-        let r = f(unsafe { &mut *p });
-        self.unlock();
-        r
+impl crate::default::Default for Mutex {
+    fn default() -> Mutex {
+        Mutex::new()
     }
+}
 
-    /// Returns a mutable reference to the underlying data.
-    ///
-    /// Since this call borrows the `Mutex` mutably, no locking needs to take
-    /// place.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Mutex;
-    ///
-    /// let mut mutex = Mutex::new(0);
-    /// *mutex.get_mut() = 10;
-    /// assert_eq(mutex.into_inner(), 10);
-    /// ```
-    pub fn get_mut(&mut self) -> &mut T {
-        &mut self.data
-    }
-
-    /// Consumes this mutex, returning the underlying data.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Mutex;
-    ///
-    /// let mutex = Mutex::new(0);
-    /// assert_eq(mutex.into_inner(), 0);
-    /// ```
-    pub fn into_inner(self) -> T {
-        self.data
+impl crate::fmt::Debug for Mutex {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("Mutex { .. }")
     }
 }

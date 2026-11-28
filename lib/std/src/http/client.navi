@@ -164,6 +164,20 @@ struct Conn {
 /// # server.close();
 /// # handle.join().unwrap().unwrap();
 /// ```
+// Connections kept for reuse, and the lock that guards them (shared by the
+// clones of a client).
+struct Pool<T> {
+    mu: Mutex,
+    items: Vec<T>,
+}
+
+fn new_pool<T>() -> &Pool<T> {
+    &Pool {
+        mu: Mutex::new(),
+        items: Vec::new(),
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     timeout: Option<Duration>,
@@ -172,13 +186,13 @@ pub struct Client {
     user_agent: String,
     headers: HeaderMap,
     pool_max_idle: usize,
-    pool: &Mutex<Vec<Conn>>,
+    pool: &Pool<Conn>,
     tls_roots: Vec<Certificate>,
     tls_built_in_roots: bool,
     tls_invalid_certs: bool,
     tls_invalid_hostnames: bool,
     // HTTP/2 connections (shared by clones): each takes many requests.
-    h2: &Mutex<Vec<&mut ClientConn>>,
+    h2: &Pool<&mut ClientConn>,
     http1_only: bool,
     h2_prior: bool,
 }
@@ -495,12 +509,12 @@ impl Client {
             user_agent: "navi-http/1.0".to_string(),
             headers: HeaderMap::new(),
             pool_max_idle: 32,
-            pool: &Mutex::new(Vec::new()),
+            pool: new_pool(),
             tls_roots: Vec::new(),
             tls_built_in_roots: true,
             tls_invalid_certs: false,
             tls_invalid_hostnames: false,
-            h2: &Mutex::new(Vec::new()),
+            h2: new_pool(),
             http1_only: false,
             h2_prior: false,
         }
@@ -769,8 +783,10 @@ impl Client {
                     });
             if is_h2 {
                 let cc = h2c::start(conn.stream.clone(), key.as_str());
-                self.h2.lock().push(cc);
-                self.h2.unlock();
+                self.h2.mu.lock();
+                let mut v = self.h2.items;
+                v.push(cc);
+                self.h2.mu.unlock();
                 return match self.h2_trip(cc, req, &url, deadline) {
                     Ok(r) => Ok(r),
                     Err(Some(e)) => Err(e),
@@ -801,17 +817,16 @@ impl Client {
     // An HTTP/2 connection to key that takes another request (the closed
     // ones dropped).
     fn find_h2(&self, key: &str) -> Option<&mut ClientConn> {
-        let v = self.h2.lock();
+        self.h2.mu.lock();
+        defer self.h2.mu.unlock();
+        let mut v = self.h2.items;
         v.retain(|c: &&mut ClientConn| -> bool { !c.dead() });
-        let mut found: Option<&mut ClientConn> = None;
         for c in v.iter() {
             if c.key.as_str() == key && c.usable() {
-                found = Some(*c);
-                break;
+                return Some(*c);
             }
         }
-        self.h2.unlock();
-        found
+        None
     }
 
     // req on an HTTP/2 connection: Err(None) if it was refused (sent
@@ -899,27 +914,28 @@ impl Client {
     }
 
     fn take_idle(&self, key: &str) -> Option<Conn> {
-        let v = self.pool.lock();
-        let mut found: Option<Conn> = None;
+        self.pool.mu.lock();
+        defer self.pool.mu.unlock();
+        let mut v = self.pool.items;
         let mut i = v.len();
         while i > 0 {
             i -= 1;
             if v[i].key == key {
-                found = Some(v.remove(i));
-                break;
+                return Some(v.remove(i));
             }
         }
-        self.pool.unlock();
-        found
+        None
     }
 
     fn put_idle(&self, c: Conn) {
-        let v = self.pool.lock();
-        if v.len() < self.pool_max_idle {
+        self.pool.mu.lock();
+        let kept = self.pool.items.len() < self.pool_max_idle;
+        if kept {
+            let mut v = self.pool.items;
             v.push(c);
-            self.pool.unlock();
-        } else {
-            self.pool.unlock();
+        }
+        self.pool.mu.unlock();
+        if !kept {
             c.stream.close();
         }
     }

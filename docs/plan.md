@@ -105,7 +105,7 @@ let d: &dyn Display = &pt;          // trait 对象：(数据指针, vtable)
 - **在堆上分配**：直接写 `&Node { .. }` 或 `&mut Node { .. }`（相当于 Go 的 `&T{}`）。没有 `Box`、`Rc`、`Arc`、`Cell`、`RefCell`、`Pin`，它们在 Rust 里只是为了在没有 GC 的情况下管理所有权。从 Rust 迁移时这样改：
   - `Box<T>` / `Box<dyn Trait>` → `&mut T` / `&dyn Trait`
   - `Rc<RefCell<T>>` → `&mut T`
-  - `Arc<Mutex<T>>` → `&Mutex<T>`
+  - `Arc<Mutex<T>>` → `&mut T`，锁和数据放在一起（`struct S { mu: Mutex, data: T }`，见 1.14 第 5 条）
 - **可空**：没有 null。`Option<&T>` 的 `None` 在内存里就是空指针，不额外占空间
 - **字符串**：
   - `&str`：不可变的 UTF-8 切片，可以随意保存
@@ -479,7 +479,7 @@ let s: String = p.to_string();
    - auto trait：`Copy`、`Send`、`Sync`
 5. **依赖 Drop 的 API 改成显式写法**：
    - 需要释放的资源（文件、socket 等）提供 `close()`，配合 `defer` 使用
-   - 锁不返回 guard，改成 `lock()` / `unlock()`，另外提供 `with_lock(|v| ..)`
+   - 锁同 Go 的：`Mutex`、`RwLock` 不带数据，也不返回 guard，`lock()` / `unlock()` 由调用者配对（通常用 `defer`）；被保护的数据放在锁旁边（通常在同一个结构体里）。通过 `&self` 修改内部状态（Rust 的内部可变性）没有对应写法：需要改状态的方法收 `&mut self`，共享时多个线程持有同一个 `&mut T`（同 Go 共享指针）
    - channel 加 `close()`
 6. **消费 `self` 的方法保留名字**（如 `into_iter`、`into_bytes`），因为没有 move，语义变成"拷贝或共享"；和 `Box` 有关的方法（如 `into_boxed_slice`）不提供
 7. **宏改成函数**：
