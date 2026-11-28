@@ -119,7 +119,7 @@ std 在私有的 `std::sys` 之上实现这些模块（POSIX：文件描述符�
 | `fs::File` | 不可 `Clone`，drop 时关闭 | 拷贝 `File` 共享同一个描述符，只有 `close()` 关闭；没有 `try_clone`、`lock`、`&File` 上的 `Read`/`Write` | 没有 Drop；值语义 |
 | `Permissions` | Unix 上是 mode | 相同（`std::os::unix::fs::PermissionsExt`）；Windows 上只有只读属性 | — |
 | `io::Stdin` | 全局 `BufReader` 加 `Mutex`，`lock()` 独占 | 全局缓冲区共享，但没有锁：`StdinLock` 不独占，多个绿色线程同时读标准输入会交错 | 简化 |
-| `io::Stdout` | 行缓冲，`lock()` 独占 | 不缓冲（每次 `write` 直接写出）；`StdoutLock`/`StderrLock` 只是转发，没有锁 | 沿用原来的实现 |
+| `io::Stdout` | 行缓冲，`lock()` 独占 | 行缓冲（同 Rust 的 `LineWriter`，1024 字节）：每次写到最后一个换行为止写出，其余等下一个换行、缓冲区满、`flush()` 或进程退出（`main` 返回、`process::exit`、panic）；`print`/`println` 格式化时持有一把可重入的锁，各线程的行不会交错。`lock()` 返回的 `StdoutLock` 只是转发，不独占（没有 Drop，锁无法在作用域结束时释放）；`StderrLock` 同样只是转发 | 没有 Drop |
 | `Cursor<Vec<u8>>` | 拥有这个 Vec | Vec 是引用类型：写入会出现在创建它的那个 Vec 里 | 见第 4 节集合赋值 |
 | `Seek::stream_len`、`Read::read_vectored`、`read_buf`、`IoSlice` | 有（部分不稳定） | 没有 | 暂不需要 |
 | `env::set_var` / `remove_var` | Rust 2024 起是 `unsafe fn` | 相同（`unsafe fn`）；名字为空或含 `=`、NUL 时 panic | — |

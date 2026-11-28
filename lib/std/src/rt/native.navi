@@ -261,7 +261,25 @@ fn console_out(h: usize, buf: *mut u16, n: usize) {
 }
 
 pub fn exit(code: i32) -> ! {
+    exit_flush();
     unsafe { c_exit(code) }
+}
+
+/// Writes out the standard output's buffer as the process ends (main's
+/// return, exit, a panic): unless it stays locked (a crash while writing
+/// it), not to wait forever.
+pub fn exit_flush() {
+    let lk = &mut OUT_LK as *mut usize;
+    let mut i = 0;
+    while !crate::rt::atomic_cas(lk, 0, 1) {
+        i += 1;
+        if i > 1000 {
+            return;
+        }
+        crate::rt::sched::spin_wait();
+    }
+    out_drain();
+    crate::rt::atomic_store(lk, 0);
 }
 
 pub fn put(fd: i32, s: &str) {
@@ -357,13 +375,94 @@ pub fn capture_peek(c: usize) -> crate::string::String {
 }
 
 /// Writes n bytes at p to fd, or to the running G's output capture if it
-/// has one (fd 1 or 2).
+/// has one (fd 1 or 2); the standard output through its buffer.
 pub fn write_out(fd: i32, p: *const u8, n: usize) {
     let c = crate::rt::sched::output_capture();
     if c != 0 && (fd == 1 || fd == 2) && capture_write(c, p, n) {
         return;
     }
+    if fd == 1 {
+        out_write(p, n);
+        return;
+    }
     write(fd, p, n);
+}
+
+// --- The standard output's buffer (Rust's LineWriter over stdout) ------------
+//
+// C memory (no GC object: a panic or a fatal error can still write it out
+// at exit), OUT_CAP bytes behind a lock word. Each write goes out through
+// its last newline in one write call (with what was waiting before it);
+// the rest waits for a newline, a full buffer, out_flush or exit.
+
+const OUT_CAP: usize = 1024;
+static mut OUT_LK: usize = 0;
+static mut OUT_BUF: usize = 0;
+static mut OUT_LEN: usize = 0;
+
+// Buffers n bytes at p (the lock held), writing out what is there first if
+// they do not fit; more than the buffer holds goes out directly.
+fn out_put(p: *const u8, n: usize) {
+    if n == 0 {
+        return;
+    }
+    if OUT_BUF == 0 {
+        OUT_BUF = unsafe { calloc(1, OUT_CAP) } as usize;
+        if OUT_BUF == 0 {
+            write(1, p, n);
+            return;
+        }
+    }
+    if OUT_LEN + n > OUT_CAP {
+        out_drain();
+        if n >= OUT_CAP {
+            write(1, p, n);
+            return;
+        }
+    }
+    unsafe {
+        memmove((OUT_BUF + OUT_LEN) as *mut u8, p, n);
+    }
+    OUT_LEN += n;
+}
+
+fn out_drain() {
+    if OUT_LEN > 0 {
+        write(1, OUT_BUF as *const u8, OUT_LEN);
+        OUT_LEN = 0;
+    }
+}
+
+/// Writes n bytes at p to the standard output's buffer, writing it out
+/// through the last newline.
+pub fn out_write(p: *const u8, n: usize) {
+    let lk = &mut OUT_LK as *mut usize;
+    crate::rt::sched::obj_lock(lk);
+    let mut nl = n;
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        if unsafe { *crate::rt::ptr_offset(p, i) } == b'\n' {
+            nl = i;
+            break;
+        }
+    }
+    if nl == n {
+        out_put(p, n);
+    } else {
+        out_put(p, nl + 1);
+        out_drain();
+        out_put(crate::rt::ptr_offset(p, nl + 1), n - nl - 1);
+    }
+    crate::rt::sched::obj_unlock(lk);
+}
+
+/// Writes out what the standard output's buffer holds.
+pub fn out_flush() {
+    let lk = &mut OUT_LK as *mut usize;
+    crate::rt::sched::obj_lock(lk);
+    out_drain();
+    crate::rt::sched::obj_unlock(lk);
 }
 
 // A panic message's pieces (to the G's output capture if it has one).
@@ -520,6 +619,7 @@ pub fn move_catches(first: usize, lo: usize, hi: usize, delta: usize) {
 /// Calls f; a panic in f unwinds (running defers) back here and its
 /// payload is returned.
 pub fn try_call(f: fn()) -> *mut u8 {
+    let held = crate::fmt::rt::stdout_held();
     let rec =
         crate::rt::gc::alloc(crate::intrinsics::size_of::<CatchRec>(), false) as *mut CatchRec;
     unsafe {
@@ -541,6 +641,7 @@ pub fn try_call(f: fn()) -> *mut u8 {
         }
         // Resumed by throw: rec is unchanged since save_context.
         crate::rt::sched::set_catch_top((*rec).prev);
+        crate::fmt::rt::stdout_restore(held);
         (*rec).payload as *mut u8
     }
 }
