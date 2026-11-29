@@ -303,6 +303,18 @@ mkdir -p "$d"
 printf 'extern "C" {\n    fn qsort(base: *mut u8, n: usize, size: usize, cmp: extern "C" fn(*const u8, *const u8) -> i32);\n}\nextern "C" fn cmp(a: *const u8, b: *const u8) -> i32 {\n    defer println("callback defer");\n    if unsafe { *(a as *const i32) } == 3 { panic("boom in callback"); }\n    0\n}\nfn main() {\n    defer println("main defer");\n    let mut v = [5i32, 3, 1, 4];\n    unsafe { qsort(&mut v as *mut [i32; 4] as *mut u8, 4, 4, cmp); }\n    println("after");\n}\n' > "$d/main.navi"
 c=0; o=$(cd "$d" && "$navi" run main.navi 2>&1) || c=$?
 if [ "$c" = 101 ] && echo "$o" | grep -q "boom in callback" && ! echo "$o" | grep -q "main defer\|after"; then echo "ok   panic in a C callback"; else echo "FAIL panic in a C callback (exit $c)"; echo "$o" | tail -5; fail=1; fi
+# A function longer than an arm64 conditional branch reaches (1 MiB): it
+# is made again with long branches (it failed to build).
+d=$tmp/longfn
+mkdir -p "$d"
+{
+	printf 'fn big(n: i64) -> i64 {\n    let mut s: i64 = 0;\n    let mut i: i64 = 0;\n    while i < n {\n'
+	k=0
+	while [ $k -lt 4000 ]; do printf '        if i %% %d == %d { s += %d; }\n' $((k + 2)) $((k % 7)) $k; k=$((k + 1)); done
+	printf '        i += 1;\n    }\n    s\n}\nfn main() { println(`${big(3)}`); }\n'
+} > "$d/main.navi"
+o=$(cd "$d" && "$navi" run main.navi 2>&1 | tail -1)
+if [ "$o" = "3431142" ]; then echo "ok   a function longer than a conditional branch reaches"; else echo "FAIL a function longer than a conditional branch reaches: $o"; fail=1; fi
 # The same program with std compiled here and with std read from its
 # export data (the cache): derived code's positions are the user's file's
 # either way (from export data they were the generated file's).
