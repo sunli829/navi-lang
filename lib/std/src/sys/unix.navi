@@ -1038,6 +1038,98 @@ pub fn getpid() -> u32 {
 
 // --- Processes ---------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
+const EAGAIN: i32 = 35;
+#[cfg(target_os = "linux")]
+const EAGAIN: i32 = 11;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 4;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0x800;
+
+/// A descriptor waited for in the poller (a child's pipe, made
+/// non-blocking): a read or write that would block parks the green thread
+/// instead of holding an OS thread (as Go's internal/poll.FD).
+pub(crate) struct Polled {
+    pd: *mut crate::rt::netpoll::PollDesc,
+}
+
+/// fd made non-blocking and registered with the poller; None (left
+/// blocking) if the poller does not take it.
+pub(crate) fn poll_open(fd: i64) -> Option<&mut Polled> {
+    let fl = unsafe { fcntl(fd as i32, 3) }; // F_GETFL
+    if fl < 0 {
+        return None;
+    }
+    unsafe {
+        fcntl(fd as i32, 4, fl | O_NONBLOCK); // F_SETFL
+    }
+    let pd = crate::rt::netpoll::open(fd as i32);
+    if pd as usize == 0 {
+        unsafe {
+            fcntl(fd as i32, 4, fl);
+        }
+        return None;
+    }
+    Some(&mut Polled { pd })
+}
+
+/// Takes fd out of the poller (it is about to be closed).
+pub(crate) fn poll_close(p: &Polled) {
+    crate::rt::netpoll::close(p.pd);
+}
+
+/// Takes fd out of the poller and makes it blocking again (it is given to
+/// a child, as Go's File.Fd does).
+pub(crate) fn poll_release(p: &Polled, fd: i64) {
+    crate::rt::netpoll::close(p.pd);
+    let fl = unsafe { fcntl(fd as i32, 3) };
+    if fl >= 0 {
+        unsafe {
+            fcntl(fd as i32, 4, fl & !O_NONBLOCK);
+        }
+    }
+}
+
+// Waits until fd can be read (or written): an error if it was closed
+// meanwhile.
+fn poll_wait(p: &Polled, write: bool) -> io::Result<()> {
+    if crate::rt::netpoll::wait(p.pd, write, 0) == crate::rt::netpoll::CLOSED {
+        return Err(os_err(EBADF));
+    }
+    Ok(())
+}
+
+/// A read of a polled fd: parks while there is nothing to read.
+pub(crate) fn poll_read(p: &Polled, fd: i64, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match read(fd, buf) {
+            Err(e) => {
+                if e.raw_os_error() != Some(EAGAIN) {
+                    return Err(e);
+                }
+                poll_wait(p, false)?;
+            }
+            Ok(n) => return Ok(n),
+        }
+    }
+}
+
+/// A write to a polled fd: parks while the pipe is full.
+pub(crate) fn poll_write(p: &Polled, fd: i64, buf: &[u8]) -> io::Result<usize> {
+    loop {
+        match write(fd, buf) {
+            Err(e) => {
+                if e.raw_os_error() != Some(EAGAIN) {
+                    return Err(e);
+                }
+                poll_wait(p, true)?;
+            }
+            Ok(n) => return Ok(n),
+        }
+    }
+}
+
 static mut SIGPIPE_IGNORED: bool = false;
 
 /// A pipe (read end, write end), close-on-exec. The first one ignores
@@ -1283,56 +1375,6 @@ pub fn kill(pid: i64, handle: i64) -> io::Result<()> {
 
 /// Releases what spawn returned besides the pid (nothing on POSIX).
 pub fn close_process(handle: i64) {}
-
-/// Reads two descriptors to their ends at once (-1: none), as a child's
-/// stdout and stderr must be (either may fill while the other is read).
-pub fn read2(fd1: i64, fd2: i64) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let mut outs: Vec<Vec<u8>> = Vec::new();
-    outs.push(Vec::new());
-    outs.push(Vec::new());
-    let mut open = [fd1 >= 0, fd2 >= 0];
-    let fds = [fd1, fd2];
-    let mut pfd = zeroed(16);
-    let mut chunk = zeroed(16384);
-    while open[0] || open[1] {
-        let mut n = 0;
-        let mut which = [0usize; 2];
-        let mut k = 0;
-        while k < 2 {
-            if open[k] {
-                crate::sys::wr_u32(&mut pfd, 8 * n, fds[k] as u64);
-                crate::sys::wr_u32(&mut pfd, 8 * n + 4, 1); // events POLLIN, revents 0
-                which[n] = k;
-                n += 1;
-            }
-            k += 1;
-        }
-        let pp = pfd.as_ptr() as *mut u8;
-        let r = unsafe { poll(pp, n as u64, -1) };
-        let e = unsafe { *errno_ptr() };
-        if r < 0 {
-            if e == EINTR {
-                continue;
-            }
-            return Err(os_err(e));
-        }
-        let mut j = 0;
-        while j < n {
-            let revents = rd_u16(&pfd, 8 * j + 6);
-            if revents != 0 {
-                let k2 = which[j];
-                let got = read(fds[k2], chunk.as_mut_slice())?;
-                if got == 0 {
-                    open[k2] = false;
-                } else {
-                    outs[k2].extend_from_slice(&chunk[0..got]);
-                }
-            }
-            j += 1;
-        }
-    }
-    Ok((outs[0].clone(), outs[1].clone()))
-}
 
 /// Whether two variable names are the same (case matters on POSIX).
 pub fn env_name_eq(a: &str, b: &str) -> bool {

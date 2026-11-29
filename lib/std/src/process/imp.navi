@@ -201,7 +201,7 @@ impl From<ChildStdin> for Stdio {
     fn from(c: ChildStdin) -> Stdio {
         Stdio {
             kind: KIND_FD,
-            fd: c.fd.raw(),
+            fd: c.fd.raw_blocking(),
         }
     }
 }
@@ -234,7 +234,7 @@ impl From<ChildStdout> for Stdio {
     fn from(c: ChildStdout) -> Stdio {
         Stdio {
             kind: KIND_FD,
-            fd: c.fd.raw(),
+            fd: c.fd.raw_blocking(),
         }
     }
 }
@@ -245,7 +245,7 @@ impl From<ChildStderr> for Stdio {
     fn from(c: ChildStderr) -> Stdio {
         Stdio {
             kind: KIND_FD,
-            fd: c.fd.raw(),
+            fd: c.fd.raw_blocking(),
         }
     }
 }
@@ -1000,21 +1000,21 @@ impl Command {
             handle,
             stdin: if parent[0] >= 0 {
                 Some(ChildStdin {
-                    fd: crate::sys::Fd::new(parent[0]),
+                    fd: crate::sys::Fd::polled(parent[0]),
                 })
             } else {
                 None
             },
             stdout: if parent[1] >= 0 {
                 Some(ChildStdout {
-                    fd: crate::sys::Fd::new(parent[1]),
+                    fd: crate::sys::Fd::polled(parent[1]),
                 })
             } else {
                 None
             },
             stderr: if parent[2] >= 0 {
                 Some(ChildStderr {
-                    fd: crate::sys::Fd::new(parent[2]),
+                    fd: crate::sys::Fd::polled(parent[2]),
                 })
             } else {
                 None
@@ -1319,23 +1319,41 @@ impl Child {
             let mut s2 = s;
             s2.close();
         }
-        let fo = match &c.stdout {
-            Some(s) => s.fd.raw(),
-            None => -1,
+        // stderr read on another green thread while stdout is read here.
+        let eh = match &c.stderr {
+            Some(e) => {
+                let f = e.fd.clone();
+                Some(crate::thread::spawn(|| read_to_end(f)))
+            }
+            None => None,
         };
-        let fe = match &c.stderr {
-            Some(s) => s.fd.raw(),
-            None => -1,
+        let out = match &c.stdout {
+            Some(o) => read_to_end(o.fd.clone()),
+            None => Ok(Vec::new()),
         };
-        let r = sys::read2(fo, fe);
-        if fo >= 0 {
-            let _ = sys::close(fo);
+        let err = match eh {
+            Some(h) => match h.join() {
+                Ok(r) => r,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "reading the child's stderr panicked",
+                )),
+            },
+            None => Ok(Vec::new()),
+        };
+        if let Some(o) = c.stdout.take() {
+            let mut o2 = o;
+            o2.close();
         }
-        if fe >= 0 {
-            let _ = sys::close(fe);
+        if let Some(e) = c.stderr.take() {
+            let mut e2 = e;
+            e2.close();
         }
-        c.stdout = None;
-        c.stderr = None;
+        let r: io::Result<(Vec<u8>, Vec<u8>)> = match (out, err) {
+            (Ok(a), Ok(b)) => Ok((a, b)),
+            (Err(x), _) => Err(x),
+            (_, Err(x)) => Err(x),
+        };
         let (out, err) = r?;
         let status = c.wait()?;
         Ok(Output {
@@ -1537,9 +1555,10 @@ impl ChildStderr {
 }
 
 impl Write for ChildStdin {
-    /// Writes `buf` to the pipe, blocking until it is accepted.
+    /// Writes `buf` to the pipe, waiting (the green thread parked) until it
+    /// is accepted.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        sys::write(self.fd.raw(), buf)
+        self.fd.write(buf)
     }
 
     /// Does nothing: the pipe is not buffered.
@@ -1552,7 +1571,7 @@ impl Read for ChildStdout {
     /// Reads from the pipe; `Ok(0)` at the end, once the child closed its
     /// stdout.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        sys::read(self.fd.raw(), buf)
+        self.fd.read(buf)
     }
 }
 
@@ -1560,7 +1579,7 @@ impl Read for ChildStderr {
     /// Reads from the pipe; `Ok(0)` at the end, once the child closed its
     /// stderr.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        sys::read(self.fd.raw(), buf)
+        self.fd.read(buf)
     }
 }
 
@@ -1768,4 +1787,17 @@ impl Debug for ExitStatus {
 /// ```
 pub fn id() -> u32 {
     sys::getpid()
+}
+
+// Reads a pipe to its end.
+fn read_to_end(fd: crate::sys::Fd) -> io::Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16384];
+    loop {
+        let n = fd.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&chunk[0..n]);
+    }
 }
