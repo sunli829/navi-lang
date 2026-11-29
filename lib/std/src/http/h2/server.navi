@@ -102,12 +102,16 @@ fn on_headers(
         c.mu.unlock();
         return Ok(());
     }
-    if c.streams.len() as u32 >= MAX_STREAMS {
+    // (Handlers too: a stream reset by the peer leaves the table while its
+    // handler runs on, and a peer opening and resetting streams would
+    // start any number of them: CVE-2023-44487, "Rapid Reset".)
+    if c.streams.len() as u32 >= MAX_STREAMS || c.handlers >= MAX_STREAMS {
         c.mu.unlock();
         return Err(H2Error::Stream(id, h2::REFUSED_STREAM));
     }
     let st = c.new_stream(id);
     st.recv_end = end;
+    c.handlers += 1;
     c.mu.unlock();
     let mut req = match request(c, st, cfg, fields, end) {
         Ok(r) => r,
@@ -115,10 +119,16 @@ fn on_headers(
             // (Too large: answered.)
             let resp = Response::error(code, "request header fields too large");
             let me = c;
-            crate::thread::spawn(|| answer(me, st, &mut resp.clone(), false));
+            crate::thread::spawn(|| {
+                answer(me, st, &mut resp.clone(), false);
+                handler_done(me);
+            });
             return Ok(());
         }
-        Err(None) => return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR)),
+        Err(None) => {
+            handler_done(c);
+            return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
+        }
     };
     req.remote = Some(remote);
     if !end && req.headers.has_token("expect", "100-continue") {
@@ -132,6 +142,7 @@ fn on_headers(
             Ok(r) => r,
             Err(_) => {
                 me.reset(st, h2::INTERNAL_ERROR);
+                handler_done(me);
                 return;
             }
         };
@@ -144,8 +155,16 @@ fn on_headers(
         if open {
             me.reset(st, h2::NO_ERROR);
         }
+        handler_done(me);
     });
     Ok(())
+}
+
+// A stream's handler (or its error answer) finished.
+fn handler_done(c: &mut Core) {
+    c.mu.lock();
+    c.handlers -= 1;
+    c.mu.unlock();
 }
 
 // The request of a header block: Err(None) if it is malformed (RFC 9113
