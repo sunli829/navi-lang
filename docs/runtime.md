@@ -30,4 +30,4 @@ G 和 M 中生成的代码读写的字段，偏移由编译器按字段名从 `s
 ## 3. 收集器的校验
 
 - `NAVI_DEBUG=gcverify`：每次并发标记结束时，从已标记的对象重扫，报告漏掉的对象和指向它的已标记对象。
-- `NAVI_DEBUG=gcverify=2`：另外从根（栈、保存的寄存器、static、cleanup 的参数）重扫（同 Go 的 checkmark）。std 和运行时的帧现在整帧保守扫描，过期的字会把已死的对象报成漏标，所以暂时只用于调试（docs/refactor.md B7 之后可以常开）。
+- `NAVI_DEBUG=gcverify=2`：另外从根（栈、保存的寄存器、static、cleanup 的参数）重扫（同 Go 的 checkmark）。运行时（`std::rt`）的帧整帧保守扫描，过期的字会把已死的对象报成漏标，所以只用于调试。std 其余的帧按栈图精确扫描（docs/refactor.md B7）。
