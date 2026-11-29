@@ -51,6 +51,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | panic 的载荷 | `Box<dyn Any + Send>`，通常装着消息 | `std::panic::PanicPayload`：`message()` 和 `location()`；`thread::Result<T> = Result<T, PanicPayload>` |
 | `catch_unwind` 的参数 | `F: FnOnce() -> R + UnwindSafe` | `fn() -> R`（没有 `UnwindSafe`）；被捕获的 panic 仍会先打印消息（同 Rust 的默认 hook） |
 | `&T` | 共享借用，保证期间没有人写 | 浅只读：只禁止通过这条路径直接写，不保证别人没在写（见 language.md 1.3） |
+| 从 `String` 取得的 `&str`（`as_str()`、`&s[..]`、`trim()` 的结果等） | 借用期间 `String` 不能改 | 是 `String` 缓冲区的视图：之后 `clear()`/`truncate()` 再 `push_str` 会复用这块缓冲区，先前取得的 `&str` 内容跟着变（例如用 `read_line` 的缓冲区做 `HashMap<&str, _>` 的键）；要保存时用 `to_string()` 拷一份。切片落在字符中间时同 Rust panic |
 
 ## 5. 暂时的差异（等对应的语言特性实现后消除）
 
