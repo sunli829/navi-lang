@@ -8,7 +8,7 @@
 set -e
 navi=${1:-navi}
 cd "$(dirname "$0")/.."
-skip=" asm c_blocking c_callback c_link c_many_args c_variadic cli cli_more env_process fatal fs_ops gc gc_pacer gc_release hpack http http2 io_adapters log_builder net os panics preempt std_edges tls tls_server unicode_os "
+skip=" asm c_blocking c_callback c_link c_many_args c_variadic cli cli_more env_process fatal fs_ops gc gc_pacer gc_release hpack http http2 http2_abuse http_client_pool http_server_panic io_adapters log_builder net os panics preempt std_edges tls tls_server unicode_os "
 files=""
 for f in tests/run/*.navi; do
 	n=$(basename "$f" .navi)
