@@ -187,6 +187,13 @@ struct WaitNode {
 pub struct WaitList {
     head: *mut WaitNode,
     tail: *mut WaitNode,
+    // The nodes on the list, and how many there were after the last sweep:
+    // a node whose G was woken through another list stays until a signal
+    // reaches it, so enlist_key drops such nodes when the list has doubled
+    // (a select loop waiting on a channel that is never signalled would
+    // leave one there each round).
+    n: usize,
+    swept: usize,
 }
 
 static mut ALL: usize = 0;
@@ -964,6 +971,8 @@ pub fn new_wait_list() -> WaitList {
     WaitList {
         head: 0 as *mut WaitNode,
         tail: 0 as *mut WaitNode,
+        n: 0,
+        swept: 0,
     }
 }
 
@@ -974,6 +983,11 @@ pub fn enlist(w: *mut WaitList) {
 }
 
 fn enlist_key(w: *mut WaitList, key: usize) {
+    unsafe {
+        if (*w).n >= 2 * (*w).swept + 16 {
+            sweep(w);
+        }
+    }
     let g = current();
     let n = crate::rt::gc::alloc(crate::intrinsics::size_of::<WaitNode>(), false) as *mut WaitNode;
     unsafe {
@@ -987,6 +1001,35 @@ fn enlist_key(w: *mut WaitList, key: usize) {
             (*(*w).tail).next = n;
         }
         (*w).tail = n;
+        (*w).n += 1;
+    }
+}
+
+// Drops the nodes of w whose G was woken through another list (its
+// wait_gen moved on: it never goes back), keeping the order (w's lock
+// held). (A G between enlisting and parking is not WAITING yet: only the
+// generation tells.)
+fn sweep(w: *mut WaitList) {
+    unsafe {
+        let mut n = (*w).head;
+        (*w).head = 0 as *mut WaitNode;
+        (*w).tail = 0 as *mut WaitNode;
+        (*w).n = 0;
+        while n as usize != 0 {
+            let next = (*n).next;
+            if (*n).gen == (*(*n).g).wait_gen {
+                (*n).next = 0 as *mut WaitNode;
+                if (*w).head as usize == 0 {
+                    (*w).head = n;
+                } else {
+                    (*(*w).tail).next = n;
+                }
+                (*w).tail = n;
+                (*w).n += 1;
+            }
+            n = next;
+        }
+        (*w).swept = (*w).n;
     }
 }
 
@@ -1009,6 +1052,7 @@ fn live(n: *mut WaitNode) -> bool {
 fn unlink_head(w: *mut WaitList) -> *mut WaitNode {
     unsafe {
         let n = (*w).head;
+        (*w).n -= 1;
         (*w).head = (*n).next;
         if (*w).head as usize == 0 {
             (*w).tail = 0 as *mut WaitNode;
@@ -1064,6 +1108,8 @@ pub fn broadcast(w: *mut WaitList) {
     unsafe {
         (*w).head = 0 as *mut WaitNode;
         (*w).tail = 0 as *mut WaitNode;
+        (*w).n = 0;
+        (*w).swept = 0;
     }
     while n as usize != 0 {
         unsafe {
@@ -2258,6 +2304,11 @@ static mut TIMER_CAP: usize = 0;
 static mut TIMER_LK: usize = 0;
 // The earliest deadline (NO_TIMER: none), read without the lock.
 static mut TIMER_NEXT: usize = 18446744073709551615;
+// Timers after the last compaction: a timer whose G was woken otherwise
+// stays until its time (run_timers drops it), so add_timer compacts the
+// heap when it has doubled (deadlines on reads that complete early would
+// pile up).
+static mut TIMER_SWEPT: usize = 0;
 
 fn theap(i: usize) -> *mut Timer {
     unsafe { *((TIMERS + 8 * i) as *const *mut Timer) }
@@ -2271,6 +2322,9 @@ fn theap_set(i: usize, t: *mut Timer) {
 
 // Adds a timer for the running G at when (TIMER_LK held).
 fn add_timer(when: usize) -> *mut Timer {
+    if TIMER_N >= 2 * TIMER_SWEPT + 64 {
+        compact_timers();
+    }
     let g = current();
     let t = crate::rt::gc::alloc(crate::intrinsics::size_of::<Timer>(), false) as *mut Timer;
     unsafe {
@@ -2305,6 +2359,63 @@ fn add_timer(when: usize) -> *mut Timer {
     theap_set(i, t);
     crate::rt::atomic_store(&mut TIMER_NEXT as *mut usize, unsafe { (*theap(0)).when });
     t
+}
+
+// Drops the timers whose G was woken otherwise (its wait_gen moved on: it
+// never goes back) and makes the rest a heap again (TIMER_LK held).
+fn compact_timers() {
+    let mut k = 0;
+    let mut i = 0;
+    while i < TIMER_N {
+        let t = theap(i);
+        if unsafe { (*t).gen == (*(*t).g).wait_gen } {
+            theap_set(k, t);
+            k += 1;
+        }
+        i += 1;
+    }
+    while i > k {
+        i -= 1;
+        theap_set(i, 0 as *mut Timer);
+    }
+    TIMER_N = k;
+    TIMER_SWEPT = k;
+    // Bottom-up heapify.
+    let mut p = k / 2;
+    while p > 0 {
+        p -= 1;
+        sift_down(p);
+    }
+    crate::rt::atomic_store(
+        &mut TIMER_NEXT as *mut usize,
+        if TIMER_N > 0 {
+            unsafe { (*theap(0)).when }
+        } else {
+            NO_TIMER
+        },
+    );
+}
+
+// Moves the timer at i down to its place.
+fn sift_down(i0: usize) {
+    let t = theap(i0);
+    let w = unsafe { (*t).when };
+    let mut i = i0;
+    loop {
+        let mut c = 2 * i + 1;
+        if c >= TIMER_N {
+            break;
+        }
+        if c + 1 < TIMER_N && unsafe { (*theap(c + 1)).when < (*theap(c)).when } {
+            c += 1;
+        }
+        if w <= unsafe { (*theap(c)).when } {
+            break;
+        }
+        theap_set(i, theap(c));
+        i = c;
+    }
+    theap_set(i, t);
 }
 
 // Removes the earliest timer (TIMER_LK held).
