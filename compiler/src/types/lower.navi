@@ -228,6 +228,113 @@ pub fn subst_trait_ref(
     }
 }
 
+/// t rebuilt with f applied at every type in it, outermost first: where f
+/// gives a type, it replaces that part (not looked into); elsewhere the
+/// parts are folded. (The one structural walk that rebuilds: every kind of
+/// type, trait references' arguments and bindings included. subst keeps
+/// its own copy: it is called very often.)
+pub fn fold_type(ctx: &mut Ctx, t: &Type, f: fn(&Type) -> Option<&Type>) -> &Type {
+    if let Some(r) = f(t) {
+        return r;
+    }
+    match t.kind {
+        K_REF => {
+            let e = fold_type(ctx, t.el(), f);
+            ctx.reference(t.is_mut, e)
+        }
+        K_PTR => {
+            let e = fold_type(ctx, t.el(), f);
+            ctx.ptr(t.is_mut, e)
+        }
+        K_SLICE => {
+            let e = fold_type(ctx, t.el(), f);
+            ctx.slice(e)
+        }
+        K_ARRAY => {
+            let e = fold_type(ctx, t.el(), f);
+            match t.ret {
+                Some(l) => {
+                    let ln = fold_type(ctx, l, f);
+                    ctx.array_n(e, ln)
+                }
+                None => ctx.array(e, t.len),
+            }
+        }
+        K_TUPLE => {
+            let es = fold_list(ctx, &t.elems, f);
+            ctx.tuple(es)
+        }
+        K_FN => {
+            let ps = fold_list(ctx, &t.elems, f);
+            let r = fold_type(ctx, t.ret.unwrap(), f);
+            ctx.func(ps, r, t.abi.as_str())
+        }
+        K_ADT => {
+            let args = fold_list(ctx, &t.args, f);
+            ctx.adt(t.d(), args)
+        }
+        K_PROJ => {
+            let tr = fold_trait_ref(ctx, t.tr(), f);
+            ctx.proj(t.d(), tr)
+        }
+        K_DYN => {
+            let bs = fold_bounds(ctx, &t.bounds, f);
+            ctx.dyn_(bs)
+        }
+        K_OPAQUE => {
+            let bs = fold_bounds(ctx, &t.bounds, f);
+            if t.args.len() == 0 {
+                return ctx.opaque(t.d(), t.index, bs);
+            }
+            let args = fold_list(ctx, &t.args, f);
+            ctx.opaque_args(t.d(), t.index, bs, args)
+        }
+        _ => t,
+    }
+}
+
+fn fold_list(ctx: &mut Ctx, ts: &Vec<&Type>, f: fn(&Type) -> Option<&Type>) -> Vec<&Type> {
+    let mut out = Vec::with_capacity(ts.len());
+    for x in ts.iter() {
+        out.push(fold_type(ctx, *x, f));
+    }
+    out
+}
+
+fn fold_bounds(
+    ctx: &mut Ctx,
+    bs: &Vec<&TraitRef>,
+    f: fn(&Type) -> Option<&Type>,
+) -> Vec<&TraitRef> {
+    let mut out = Vec::with_capacity(bs.len());
+    for b in bs.iter() {
+        out.push(fold_trait_ref(ctx, *b, f));
+    }
+    out
+}
+
+/// fold_type inside a trait reference (its Self, arguments and bindings).
+pub fn fold_trait_ref(ctx: &mut Ctx, tr: &TraitRef, f: fn(&Type) -> Option<&Type>) -> &TraitRef {
+    let s = match tr.self_ty {
+        Some(x) => Some(fold_type(ctx, x, f)),
+        None => None,
+    };
+    let args = fold_list(ctx, &tr.args, f);
+    let mut bindings = Vec::new();
+    for b in tr.bindings.iter() {
+        bindings.push(AssocBinding {
+            name: b.name.clone(),
+            ty: fold_type(ctx, b.ty, f),
+        });
+    }
+    &TraitRef {
+        tdef: Some(tr.trait_def()),
+        self_ty: s,
+        args,
+        bindings,
+    }
+}
+
 /// Reports whether t contains the Self parameter of a trait.
 pub fn mentions_self(t: &Type) -> bool {
     mentions(t, K_PARAM, true)
@@ -861,9 +968,11 @@ impl Collector {
         };
         let mut given: Vec<&Type> = Vec::new();
         if let Some(ga) = args {
-            let inner = e.no_impl("generic arguments");
+            // (impl Trait is allowed nested in them where it is allowed
+            // at all, as Rust's: Vec<impl Display> as a parameter or a
+            // return type.)
             for a in ga.args.iter() {
-                given.push(self.lower_type(inner, *a));
+                given.push(self.lower_type(e, *a));
             }
             if d.kind != resolve::DEF_TRAIT && ga.bindings.len() > 0 {
                 self.errorf(
