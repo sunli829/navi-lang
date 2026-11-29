@@ -1,0 +1,277 @@
+//! #[noheap]: a function that must not allocate GC memory, nor anything it
+//! calls (as Go's //go:nowritebarrierrec and the like): the runtime's code
+//! on a scheduler record (g0), the poller and sysmon, and the G holding the
+//! world stopped. Checked after escape analysis and boxing (a local whose
+//! address escapes is a heap cell: the runtime's past mistakes), over the
+//! program's MIR: a function may allocate if it boxes a local, calls the
+//! alloc intrinsics, calls a function that may, or calls through a
+//! function value or dyn (not known). A call that does not return (a panic,
+//! fatal) is left out: the program ends there.
+
+use std::collections::HashMap;
+
+use crate::{
+    mir::*,
+    resolve::{self, Def, Node},
+    syntax::ast::Item,
+    types::collect::{Info, has_attr},
+};
+
+// What a function may allocate through ("": nothing).
+struct Check {
+    by_def: HashMap<u32, &mut Func>,
+    // A trait method's bodies (its impls' and default) with their self
+    // types' heads (crate::mir::escape::head; [-1]: any), by "trait.name".
+    impls: HashMap<String, Vec<(&mut Func, Vec<i64>)>>,
+    // By func id: the reason (empty: none); in progress while visited.
+    memo: HashMap<u32, String>,
+}
+
+/// Reports, for every #[noheap] function among funcs, a way it may allocate.
+pub fn check(info: &mut Info, funcs: &Vec<&mut Func>) {
+    let mut marked: Vec<&mut Func> = Vec::new();
+    for f in funcs.iter() {
+        if let Some(d) = f.def {
+            if fn_attr(d, "noheap") {
+                marked.push(*f);
+            }
+        }
+    }
+    if marked.len() == 0 {
+        return;
+    }
+    let c = &mut Check {
+        by_def: HashMap::new(),
+        impls: HashMap::new(),
+        memo: HashMap::new(),
+    };
+    for f in funcs.iter() {
+        if let Some(d) = f.def {
+            c.by_def.insert(d.id, *f);
+            let mut trait_id: i64 = -1;
+            let mut h: Vec<i64> = Vec::new();
+            h.push(-1);
+            if let Some(p) = d.parent {
+                if p.kind == resolve::DEF_TRAIT {
+                    trait_id = p.id as i64;
+                }
+                if p.kind == resolve::DEF_IMPL {
+                    if let Some(ii) = info.impls.get(&p.id) {
+                        if let Some(tr) = ii.trait_ref {
+                            trait_id = tr.trait_def().id as i64;
+                            h = crate::mir::escape::head(ii.self_ty);
+                        }
+                    }
+                }
+            }
+            if trait_id >= 0 {
+                let key = `${trait_id}.${d.name}`.to_string();
+                if !c.impls.contains_key(&key) {
+                    c.impls.insert(key.clone(), Vec::new());
+                }
+                let mut list = c.impls[&key];
+                list.push((*f, h));
+            }
+        }
+    }
+    for f in marked.iter() {
+        let why = c.allocates(*f);
+        if why.len() > 0 {
+            let d = f.def.unwrap();
+            if let Some(col) = info.c {
+                col.errorf(
+                    d.file,
+                    d.pos,
+                    `#[noheap] function ${d.name} may allocate: ${why}`.to_string(),
+                );
+            }
+        }
+    }
+}
+
+// By block: whether the function may go on from it (it reaches a return, or
+// a loop: a function that never returns runs one); other blocks all end in
+// a call that does not return (a panic).
+fn going_on(f: &Func) -> Vec<bool> {
+    let n = f.blocks.len();
+    let lp = crate::mir::escape::loop_blocks(f);
+    let mut preds: Vec<Vec<usize>> = Vec::new();
+    let mut live: Vec<bool> = Vec::new();
+    let mut work: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        preds.push(Vec::new());
+        let r = lp[i]
+            || match &f.blocks[i].term {
+                Term::Return => true,
+                _ => false,
+            };
+        live.push(r);
+        if r {
+            work.push(i);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < n {
+        for s in crate::mir::escape::successors(&f.blocks[i].term).iter() {
+            preds[*s].push(i);
+        }
+        i += 1;
+    }
+    while let Some(b) = work.pop() {
+        for p in preds[b].iter() {
+            if !live[*p] {
+                live[*p] = true;
+                work.push(*p);
+            }
+        }
+    }
+    live
+}
+
+// Whether d is an entry of the collector's allocator (std::rt::gc's alloc
+// and the like).
+fn allocator(d: &Def) -> bool {
+    if !d.name.starts_with("alloc") || !crate::mir::inline::in_runtime(d) {
+        return false;
+    }
+    match d.parent {
+        Some(p) => p.kind == resolve::DEF_MOD && p.name == "gc",
+        None => false,
+    }
+}
+
+fn fn_attr(d: &Def, name: &str) -> bool {
+    match &d.node {
+        Node::Item(Item::Fn(fd)) => has_attr(&fd.base.attrs, name),
+        _ => false,
+    }
+}
+
+impl Check {
+    // How f may allocate ("": it does not).
+    fn allocates(&mut self, f: &Func) -> String {
+        if let Some(r) = self.memo.get(&f.id) {
+            return r.clone();
+        }
+        // (A cycle: what the rest of it does decides.)
+        self.memo.insert(f.id, String::new());
+        let why = self.walk(f);
+        self.memo.insert(f.id, why.clone());
+        why
+    }
+
+    fn walk(&mut self, f: &Func) -> String {
+        let live = going_on(f);
+        let mut bi = 0;
+        while bi < f.blocks.len() {
+            let b = f.blocks[bi];
+            bi += 1;
+            // (Code that only leads to a panic, its message made there:
+            // the program ends.)
+            if !live[bi - 1] {
+                continue;
+            }
+            for s in b.stmts.iter() {
+                if let Stmt::Box { local, .. } = s {
+                    let name = f.locals[*local].name.clone();
+                    return if name.len() > 0 {
+                        `${f.name} keeps ${name} in a heap cell (its address escapes)`.to_string()
+                    } else {
+                        `${f.name} keeps a temporary in a heap cell (its address escapes)`
+                            .to_string()
+                    };
+                }
+                if let Stmt::PushDefer { fn_op, .. } = s {
+                    let why = self.call(f, fn_op);
+                    if why.len() > 0 {
+                        return why;
+                    }
+                }
+            }
+            if let Term::Call { fn_op, target, .. } = &b.term {
+                // (A call that does not return ends the program.)
+                if *target < 0 {
+                    continue;
+                }
+                let why = self.call(f, fn_op);
+                if why.len() > 0 {
+                    return why;
+                }
+            }
+        }
+        String::new()
+    }
+
+    // How a call in f through fn_op may allocate.
+    fn call(&mut self, f: &Func, fn_op: &Operand) -> String {
+        if fn_op.kind != OP_CONST {
+            return `${f.name} calls through a function value`.to_string();
+        }
+        let c = fn_op.cnst.unwrap();
+        if c.kind != C_FN {
+            return `${f.name} calls through a function value`.to_string();
+        }
+        let r = c.fn_ref.unwrap();
+        if r.closure.is_some() || r.ctor {
+            return String::new();
+        }
+        let d = match r.def {
+            Some(d) => d,
+            None => return String::new(),
+        };
+        if d.kind == resolve::DEF_EXTERN_FN || fn_attr(d, "asm") {
+            return String::new();
+        }
+        if fn_attr(d, "intrinsic") {
+            return if d.name == "alloc" || d.name == "alloc_array" {
+                `${f.name} calls ${d.name}`.to_string()
+            } else {
+                String::new()
+            };
+        }
+        if allocator(d) {
+            return `${f.name} calls the allocator (${d.name})`.to_string();
+        }
+        // A trait method: the bodies the call may reach (those for its self
+        // type's head, as escape analysis takes them). (Builtin impls, made
+        // by the code generator, are not seen.)
+        if let Some(p) = d.parent {
+            if p.kind == resolve::DEF_TRAIT {
+                let key = `${p.id}.${d.name}`.to_string();
+                let list = match self.impls.get(&key) {
+                    Some(l) => *l,
+                    None => return String::new(),
+                };
+                let ch = match r.self_ty {
+                    Some(t) => crate::mir::escape::head(t),
+                    None => {
+                        let mut any: Vec<i64> = Vec::new();
+                        any.push(-1);
+                        any
+                    }
+                };
+                for (g, h) in list.iter() {
+                    if !crate::mir::escape::heads_meet(h, &ch) {
+                        continue;
+                    }
+                    let why = self.allocates(*g);
+                    if why.len() > 0 {
+                        return `${f.name} calls ${why}`.to_string();
+                    }
+                }
+                return String::new();
+            }
+        }
+        let g = match self.by_def.get(&d.id) {
+            Some(g) => *g,
+            None => return String::new(),
+        };
+        let why = self.allocates(g);
+        if why.len() > 0 {
+            return `${f.name} calls ${why}`.to_string();
+        }
+        String::new()
+    }
+}
