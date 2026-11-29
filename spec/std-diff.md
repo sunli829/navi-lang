@@ -181,7 +181,7 @@ Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std�
 | 复用的连接上请求失败 | 重发（hyper：请求未写出时） | 只重发可重放的请求：幂等方法（GET、HEAD、OPTIONS、TRACE、PUT、DELETE）或带 `Idempotency-Key`，且 body 可以再发（同 Go 的 `shouldRetryRequest`）；超时不重发 | POST 可能已被服务端处理 |
 | 客户端超时 | reqwest `timeout` 是整个请求的时限 | 每次连接、读、写各自的时限 | 简化 |
 | 服务端 | Go `http.Handler` 接口 | 处理函数是 `fn(&mut Request) -> Response`；每个连接一个绿色线程；`Router::handle` 自己也是这种函数，用闭包 `\|req\| r.handle(req)` 传给 `Server::serve` | 没有 `Fn` trait |
-| 处理函数 panic | Go 的服务器恢复 panic，只断开这个连接 | 结束整个程序 | 还没有 `catch_unwind` |
+| 处理函数 panic | Go 的服务器恢复 panic，只断开这个连接 | 相同（打印 panic 的消息；HTTP/2 只重置这个流，同 Go 的 `INTERNAL_ERROR`） | — |
 | `Content-Type` | Go 用 `DetectContentType` 嗅探 | 有 body 又没设时一律 `text/plain; charset=utf-8` | 简化 |
 | 未读完的请求体 | Go 读掉最多 256 KiB 后复用连接 | 相同 | — |
 | 路由 | Go 1.22 `ServeMux` 模式 | 支持 `[METHOD ][HOST]/path`、`{name}`、`{name...}`、`{$}`、末尾 `/` 的子树、404/405（带 `Allow`）、子树根补斜杠的 301；不做路径清理（`//`、`..`）的重定向；冲突检查只查完全相同的模式 | 简化 |
