@@ -2816,8 +2816,9 @@ fn local_pop(m: *mut M) -> *mut G {
     g
 }
 
-// A G taken from another M: the head of its queue, else its runnext.
-fn steal(me: *mut M) -> *mut G {
+// A G taken from another M: the head of its queue, else (with next) its
+// runnext.
+fn steal(me: *mut M, next: bool) -> *mut G {
     let mut v = unsafe { (*me).next };
     let mut k = 0;
     while k < NUM_M * 2 {
@@ -2825,11 +2826,11 @@ fn steal(me: *mut M) -> *mut G {
             v = MS as *mut M;
         }
         if v as usize != me as usize {
-            let busy = unsafe { (*v).qhead != 0 || (*v).runnext != 0 };
+            let busy = unsafe { (*v).qhead != 0 || next && (*v).runnext != 0 };
             if busy {
                 obj_lock(qlk(v));
                 let mut g = q_pop(v);
-                if g as usize == 0 {
+                if g as usize == 0 && next {
                     g = unsafe { (*v).runnext } as *mut G;
                     unsafe {
                         (*v).runnext = 0;
@@ -2899,6 +2900,45 @@ fn unidle(m: *mut M) -> bool {
     found
 }
 
+// How long an M with nothing to run keeps looking before going idle.
+const SPIN_NS: u64 = 20000;
+
+// A G to run found by looking around for SPIN_NS (find_runnable's spin).
+#[noheap]
+fn spin_for_work(m: *mut M) -> *mut G {
+    let mut g = steal(m, false);
+    if g as usize != 0 {
+        return g;
+    }
+    let until = crate::rt::native::monotonic_nanos() + SPIN_NS;
+    let mut k = 0;
+    while crate::rt::native::monotonic_nanos() < until {
+        if crate::rt::atomic_load(&mut STW as *mut usize) != 0 {
+            return 0 as *mut G;
+        }
+        g = mq_pop();
+        if g as usize == 0 {
+            g = local_pop(m);
+        }
+        if g as usize == 0 {
+            g = gq_pop();
+        }
+        if g as usize == 0 {
+            g = steal(m, false);
+        }
+        if g as usize != 0 {
+            return g;
+        }
+        k += 1;
+        if k % 8 == 0 {
+            unsafe {
+                os_yield();
+            }
+        }
+    }
+    steal(m, true)
+}
+
 // The next G for m to run (waits for one; not while the world is stopped).
 #[noheap]
 fn find_runnable(m: *mut M) -> *mut G {
@@ -2938,8 +2978,13 @@ fn find_runnable(m: *mut M) -> *mut G {
         if g as usize != 0 {
             return g;
         }
+        // Spinning (no M is woken for new work meanwhile): the other Ms'
+        // queues, again for a while, then their runnext Gs (a G readied by
+        // a G that is about to block runs on its M next, without waking a
+        // thread: stealing it at once handed each message of a channel
+        // between two threads) before going idle (as Go's spinning Ms).
         crate::rt::atomic_add(&mut NSPIN as *mut usize, 1);
-        g = steal(m);
+        g = spin_for_work(m);
         crate::rt::atomic_add(&mut NSPIN as *mut usize, 18446744073709551615);
         if g as usize != 0 {
             return g;
