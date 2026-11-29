@@ -1,0 +1,33 @@
+# 运行时的规则
+
+运行时（`std::rt`）有几条普通代码没有的规则。以前它们只写在各处的注释里，违反了往往表现为很少出现的漏标或崩溃。这里把它们集中写下，并写明由什么检查。
+
+## 1. 哪些代码不许分配 GC 内存
+
+| 在哪里运行 | 原因 |
+|---|---|
+| 调度记录（g0：M 的调度循环、`systemstack`、poller、sysmon） | 收集器不扫描它们的栈 |
+| 停住世界的 G（`stop_the_world` 到 `start_the_world` 之间，收集器在内） | 分配可能触发一次收集，等待自己 |
+
+容易踩到的地方：
+
+- 取了地址、地址又传出去的局部变量（包括传给 C 的指针参数）会被逃逸分析放进堆上的单元。g0 上要用 C 内存（`calloc`），见 `os_cond_wait_ns` 的 timespec。
+- 被逃逸的闭包捕获的变量，在声明处就成为堆上的单元。在停住世界时声明、要给闭包用的变量，改在世界恢复后再声明一份，见 `gc::start_cycle`。
+- 阻塞的 C 调用：进入时可能要为回调准备 G 记录，这是一次 GC 分配。运行时自己的输出（`native::put`、`put_u64`、`put_hex`、`fatal`）因此用不算阻塞的写。
+- 泛型的 trait 调用（如 `!=` 落到 `PartialEq::ne` 的默认实现）：检查不知道最后调到哪个实现。运行时代码直接比较字节，见 `native::bytes_are`。
+
+检查：
+
+- **运行时**：分配器每次离开快路径（大约每个 span 一次）时检查，在 g0 上或由停住世界的 G 分配，立即 `fatal`（`gc::allocation_allowed`）。
+- **编译时**：函数标 `#[noheap]`，编译器在逃逸分析和装箱之后检查它和它调用的一切（`mir/noheap.navi`，同 Go 的 `//go:nowritebarrierrec`）：装箱局部变量、调用分配器或 `alloc`/`alloc_array`、经函数值或 `dyn` 调用，都报错，并给出调用链。只通向 panic 的代码不算（程序在那里结束）；代码生成器生成的内建实现（shim）看不到。已标注：`poll_loop`、`sysmon_loop`、`mloop`、`find_runnable`、`run_timers`、`release_locks`、`exit_g`、`os_cond_wait_ns`、`stop_the_world`、`start_the_world`。
+
+上一个 release 的编译器不认识 `#[noheap]`，忽略它；stage2 起检查。
+
+## 2. 生成的代码使用的运行时布局
+
+G 和 M 中生成的代码读写的字段，偏移由编译器按字段名从 `std::rt::sched::G`、`M` 的布局取得（`backend::machine::RT_ABI`，`codegen.navi` 的 `find_rt_abi`）。改名或删掉这些字段时编译报错。G 的第一个字必须是栈界限 `guard`：序言和循环检查直接和那里比较。
+
+## 3. 收集器的校验
+
+- `NAVI_DEBUG=gcverify`：每次并发标记结束时，从已标记的对象重扫，报告漏掉的对象和指向它的已标记对象。
+- `NAVI_DEBUG=gcverify=2`：另外从根（栈、保存的寄存器、static、cleanup 的参数）重扫（同 Go 的 checkmark）。std 和运行时的帧现在整帧保守扫描，过期的字会把已死的对象报成漏标，所以暂时只用于调试（docs/refactor.md B7 之后可以常开）。
