@@ -158,13 +158,20 @@ static mut ALL: usize = 0; // *mut Span: every span
 // Spans with free objects per class and noscan ([64] unused).
 static mut FREE: [usize; 65] = [0; 65];
 // The dead spans (no object allocated), which any size class or large
-// object may reuse (as Go's page heap): their pages in use (DEAD_SPANS) or
-// returned to the system (REL_SPANS). A span of SPAN_BYTES is on the list
-// of its last layout, others (larger) on [64]; under list_lk(NCLASS * 2).
+// object may reuse (as Go's page heap): their pages in use (DEAD_*) or
+// returned to the system (REL_*). A span of SPAN_BYTES is on the list of
+// its last layout (*_SMALL, [64]: a large object's), others on the list of
+// the power of two below their size (*_BIG); under list_lk(NCLASS * 2).
 // (One list of them all was walked whole for each new span: quadratic with
 // many dead spans, as a mark lets only spans of the same layout be reused.)
-static mut DEAD_SPANS: [usize; 65] = [0; 65];
-static mut REL_SPANS: [usize; 65] = [0; 65];
+static mut DEAD_SMALL: [usize; 65] = [0; 65];
+static mut REL_SMALL: [usize; 65] = [0; 65];
+static mut DEAD_BIG: [usize; 64] = [0; 64];
+static mut REL_BIG: [usize; 64] = [0; 64];
+
+fn log2(x: usize) -> usize {
+    63 - x.leading_zeros() as usize
+}
 // The bytes of the arena returned to the system (in dead spans).
 static mut RELEASED: usize = 0;
 static mut ALLOCATED: usize = 0;
@@ -1130,38 +1137,58 @@ fn small_span(c: usize, list: usize) -> *mut Span {
 fn take_dead(lo: usize, hi: usize, list: usize) -> *mut Span {
     let l = list_lk(NCLASS * 2);
     spin_lock(l);
-    let mut s = take_from(&mut DEAD_SPANS as *mut [usize; 65] as usize, lo, hi, list);
+    let mut s = take_from(
+        &mut DEAD_SMALL as *mut [usize; 65] as usize,
+        &mut DEAD_BIG as *mut [usize; 64] as usize,
+        lo,
+        hi,
+        list,
+    );
     if s == 0 {
-        s = take_from(&mut REL_SPANS as *mut [usize; 65] as usize, lo, hi, list);
+        s = take_from(
+            &mut REL_SMALL as *mut [usize; 65] as usize,
+            &mut REL_BIG as *mut [usize; 64] as usize,
+            lo,
+            hi,
+            list,
+        );
     }
     spin_unlock(l);
     s as *mut Span
 }
 
-// A dead span of lo to hi bytes from the lists at heads (DEAD_SPANS or
-// REL_SPANS): one
-// of SPAN_BYTES of layout list first, then (no mark running) of any layout,
-// then the first larger one that fits.
-fn take_from(heads: usize, lo: usize, hi: usize, list: usize) -> usize {
+// A dead span of lo to hi bytes from the lists small and big (DEAD_* or
+// REL_*): one of SPAN_BYTES of layout list first, then (no mark running)
+// of any layout, then the first larger one that fits.
+fn take_from(small: usize, big: usize, lo: usize, hi: usize, list: usize) -> usize {
     if lo <= SPAN_BYTES && SPAN_BYTES <= hi {
-        if list < NCLASS * 2 {
-            let s = pop_span((heads + list * 8) as *mut usize);
-            if s != 0 {
-                return s;
-            }
+        let s = pop_span((small + list * 8) as *mut usize);
+        if s != 0 {
+            return s;
         }
         if !CYCLE {
             let mut j = 0;
-            while j < NCLASS * 2 {
-                let s = pop_span((heads + j * 8) as *mut usize);
+            while j <= NCLASS * 2 {
+                let s = pop_span((small + j * 8) as *mut usize);
                 if s != 0 {
                     return s;
                 }
                 j += 1;
             }
         }
+        if lo == hi {
+            return 0;
+        }
     }
-    unlink_dead((heads + NCLASS * 2 * 8) as *mut usize, lo, hi, list)
+    let mut b = log2(lo);
+    while b <= log2(hi) && b < 64 {
+        let s = unlink_dead((big + b * 8) as *mut usize, lo, hi, list);
+        if s != 0 {
+            return s;
+        }
+        b += 1;
+    }
+    0
 }
 
 // The first span of the dead list at head, taken off it (0: none).
@@ -2339,18 +2366,19 @@ fn put_dead(s: *mut Span) {
         if (*s).in_free {
             return;
         }
-        let k = if (*s).bytes == SPAN_BYTES && (*s).list < NCLASS * 2 {
-            (*s).list
+        let head: *mut usize = if (*s).bytes == SPAN_BYTES {
+            if (*s).released {
+                &mut REL_SMALL[(*s).list] as *mut usize
+            } else {
+                &mut DEAD_SMALL[(*s).list] as *mut usize
+            }
+        } else if (*s).released {
+            &mut REL_BIG[log2((*s).bytes)] as *mut usize
         } else {
-            NCLASS * 2
+            &mut DEAD_BIG[log2((*s).bytes)] as *mut usize
         };
-        if (*s).released {
-            (*s).next_free = REL_SPANS[k] as *mut Span;
-            REL_SPANS[k] = s as usize;
-        } else {
-            (*s).next_free = DEAD_SPANS[k] as *mut Span;
-            DEAD_SPANS[k] = s as usize;
-        }
+        (*s).next_free = *head as *mut Span;
+        *head = s as usize;
         (*s).in_free = true;
     }
 }
@@ -2361,8 +2389,14 @@ fn clear_lists() {
     let mut i = 0;
     while i <= NCLASS * 2 {
         FREE[i] = 0;
-        DEAD_SPANS[i] = 0;
-        REL_SPANS[i] = 0;
+        DEAD_SMALL[i] = 0;
+        REL_SMALL[i] = 0;
+        i += 1;
+    }
+    i = 0;
+    while i < 64 {
+        DEAD_BIG[i] = 0;
+        REL_BIG[i] = 0;
         i += 1;
     }
     let mut s = ALL as *mut Span;
@@ -2569,10 +2603,15 @@ fn scavenge(goal: usize) {
         let l = list_lk(NCLASS * 2);
         spin_lock(l);
         // (The larger ones first.)
-        let mut s = pop_span(&mut DEAD_SPANS[NCLASS * 2] as *mut usize) as *mut Span;
+        let mut s = 0 as *mut Span;
+        let mut b = 64;
+        while s as usize == 0 && b > 0 {
+            b -= 1;
+            s = pop_span(&mut DEAD_BIG[b] as *mut usize) as *mut Span;
+        }
         let mut j = 0;
-        while s as usize == 0 && j < NCLASS * 2 {
-            s = pop_span(&mut DEAD_SPANS[j] as *mut usize) as *mut Span;
+        while s as usize == 0 && j <= NCLASS * 2 {
+            s = pop_span(&mut DEAD_SMALL[j] as *mut usize) as *mut Span;
             j += 1;
         }
         spin_unlock(l);
