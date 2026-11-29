@@ -1,0 +1,160 @@
+// std::error::Error: the errors std wraps stay reachable through source()
+// (io::Error holding an error, csv and json errors of a reader, TLS and
+// HTTP errors of a stream) instead of being flattened into messages; json
+// errors are classified and located; ? converts into &dyn Error.
+use std::error::Error;
+use std::io::{self, Read};
+use std::{csv, json};
+
+// A reader failing with err.
+struct Failing {
+    err: io::Error,
+}
+
+impl Read for Failing {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(self.err.clone())
+    }
+}
+
+#[derive(Debug)]
+struct Low;
+
+impl std::fmt::Display for Low {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("low")
+    }
+}
+
+impl Error for Low {}
+
+#[derive(Debug)]
+struct High {
+    low: Low,
+}
+
+impl std::fmt::Display for High {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("high")
+    }
+}
+
+impl Error for High {
+    fn source(&self) -> Option<&dyn Error> {
+        Some(&self.low)
+    }
+}
+
+// The messages of e and its sources.
+fn chain(e: &dyn Error) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    out.push(e.to_string());
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        out.push(c.to_string());
+        cur = c.source();
+    }
+    out
+}
+
+#[test]
+fn io_error_holds_an_error() {
+    let e = io::Error::new(io::ErrorKind::InvalidData, High { low: Low });
+    // io::Error shows the error it holds, whose source comes next.
+    assert_eq(chain(&e), Vec::from(["high".to_string(), "low".to_string()]));
+    assert_eq(e.get_ref().unwrap().to_string(), "high");
+    assert_eq(e.kind(), io::ErrorKind::InvalidData);
+    let m = io::Error::other("plain");
+    assert_eq(`${m:?}`.to_string(), "Custom { kind: Other, error: \"plain\" }");
+    assert(m.source().is_none());
+}
+
+fn parse_port(s: &str) -> Result<u16, &dyn Error> {
+    let p = s.parse::<u16>()?;
+    if p == 0 {
+        return Err("port 0".into());
+    }
+    Ok(p)
+}
+
+#[test]
+fn question_mark_into_dyn_error() {
+    assert_eq(parse_port("80").unwrap(), 80);
+    assert_eq(parse_port("x").unwrap_err().to_string(), "invalid digit found in string");
+    assert_eq(parse_port("0").unwrap_err().to_string(), "port 0");
+}
+
+#[test]
+fn csv_keeps_the_io_error() {
+    let mut r = csv::Reader::from_reader(Failing { err: io::Error::new(io::ErrorKind::TimedOut, "slow disk") });
+    let e = r.records().next().unwrap().unwrap_err();
+    assert(e.is_io_error());
+    let src = e.source().unwrap();
+    assert_eq(src.to_string(), "slow disk");
+    match e.kind() {
+        csv::ErrorKind::Io(x) => assert_eq(x.kind(), io::ErrorKind::TimedOut),
+        _ => panic("not an I/O error"),
+    }
+    // And back into an io::Error, holding the CSV error.
+    let back: io::Error = e.into();
+    assert_eq(back.get_ref().unwrap().to_string(), "slow disk");
+}
+
+#[test]
+fn json_errors_are_classified_and_located() {
+    let e = json::from_str::<Vec<i32>>("[1,\n 2,\n  x]").unwrap_err();
+    assert(e.is_syntax());
+    assert_eq((e.line(), e.column()), (3, 3));
+    let eof = json::from_str::<Vec<i32>>("[1, 2").unwrap_err();
+    assert(eof.is_eof());
+    let back: io::Error = eof.into();
+    assert_eq(back.kind(), io::ErrorKind::UnexpectedEof);
+    let data = json::from_str::<u8>("300").unwrap_err();
+    assert(data.is_data());
+    assert_eq(json::from_str::<u8>("\"a\"").unwrap_err().classify(), json::Category::Data);
+    let io_e = json::from_reader::<Failing, json::Value>(Failing { err: io::Error::new(io::ErrorKind::ConnectionReset, "reset") }).unwrap_err();
+    assert(io_e.is_io());
+    assert_eq(io_e.io_error_kind(), Some(io::ErrorKind::ConnectionReset));
+    assert_eq(io_e.source().unwrap().to_string(), "reset");
+    assert_eq(io::Error::from(io_e).kind(), io::ErrorKind::ConnectionReset);
+}
+
+#[test]
+fn http_connect_error_has_the_io_source() {
+    // A port nothing listens on (bound, then closed).
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    l.close();
+    let e = std::http::get(`http://127.0.0.1:${port}/`.to_string().as_str()).unwrap_err();
+    assert(e.is_connect());
+    let src = e.source().unwrap();
+    assert(src.to_string().len() > 0);
+}
+
+// The server answers a refused request head with the status for its error
+// (431 for a header too large, 501 for a transfer coding it lacks, 400
+// else), decided by the error's kind rather than its message.
+fn status_for(port: u16, request: &str) -> String {
+    let mut s = std::net::TcpStream::connect(`127.0.0.1:${port}`.to_string().as_str()).unwrap();
+    std::io::Write::write_all(&mut s, request.as_bytes()).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(out.as_slice());
+    match text.find("\r\n") {
+        Some(i) => text[..i].to_string(),
+        None => text,
+    }
+}
+
+#[test]
+fn server_refuses_heads_by_kind() {
+    let server = std::http::Server::bind("127.0.0.1:0").unwrap().max_header_bytes(256);
+    let port = server.local_addr().port();
+    std::thread::spawn(|| server.serve(|_req| std::http::Response::from_string("fine")));
+    let big = "a".repeat(200);
+    let too_large = `GET / HTTP/1.1\r\nHost: x\r\nA: ${big}\r\nB: ${big}\r\n\r\n`.to_string();
+    assert_eq(status_for(port, too_large.as_str()), "HTTP/1.1 431 Request Header Fields Too Large");
+    assert_eq(status_for(port, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n"), "HTTP/1.1 501 Not Implemented");
+    assert_eq(status_for(port, "GET / HTTP/1.1\r\nHost: x\r\nbad header\r\n\r\n"), "HTTP/1.1 400 Bad Request");
+    assert_eq(status_for(port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"), "HTTP/1.1 200 OK");
+}

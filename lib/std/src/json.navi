@@ -65,17 +65,22 @@ use crate::{
 /// It is returned by [`to_string`], [`to_string_pretty`] and [`from_str`]
 /// when a value cannot be written (a map key that is not a string or an
 /// integer, a custom error of a `Serialize` impl) or the text is not valid
-/// JSON or does not fit the type being read. Its message starts with
-/// `json: `; when reading, the byte offset in the input where the error was
-/// found follows it.
+/// JSON or does not fit the type being read, or by the reader and writer
+/// functions for an I/O error. Its message starts with `json: ` (an I/O
+/// error's is the I/O error's); when reading, the byte offset in the input
+/// where the error was found follows it. [`classify`](Error::classify) tells
+/// the kinds apart (as serde_json's), and [`line`](Error::line) and
+/// [`column`](Error::column) give the position.
 ///
 /// # Examples
 ///
 /// ```
-/// use std::json;
+/// use std::json::{self, Category};
 ///
 /// let e = json::from_str::<Vec<i32>>("[1, 2").unwrap_err();
 /// assert_eq(e.to_string(), "json: expected ']' at offset 5");
+/// assert_eq(e.classify(), Category::Eof);
+/// assert_eq((e.line(), e.column()), (1, 6));
 ///
 /// let e = json::from_str::<u8>("300").unwrap_err();
 /// assert_eq(
@@ -86,7 +91,38 @@ use crate::{
 #[derive(Clone)]
 pub struct Error {
     msg: String,
+    // The byte offset in the input (usize::MAX: none).
     pos: usize,
+    category: Category,
+    // From 1 (0: no position).
+    line: usize,
+    column: usize,
+    io: Option<io::Error>,
+}
+
+/// The kinds of [`Error`] (serde_json's `Category`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Category {
+    /// Reading or writing the underlying stream failed.
+    Io,
+    /// The input is not valid JSON.
+    Syntax,
+    /// The input is valid JSON but does not fit the type read, or a value
+    /// cannot be written as JSON.
+    Data,
+    /// The input ended in the middle of a value.
+    Eof,
+}
+
+fn error(msg: String, pos: usize, category: Category) -> Error {
+    Error {
+        msg,
+        pos,
+        category,
+        line: 0,
+        column: 0,
+        io: None,
+    }
 }
 
 impl Display for Error {
@@ -109,32 +145,137 @@ impl Error {
     /// Whether it is an I/O error of a writer or reader (as serde_json's
     /// `Error::is_io`).
     pub fn is_io(&self) -> bool {
-        self.msg.len() > 0 && !self.msg.starts_with("json: ")
+        self.category == Category::Io
+    }
+
+    /// Whether the input is not valid JSON.
+    pub fn is_syntax(&self) -> bool {
+        self.category == Category::Syntax
+    }
+
+    /// Whether the input does not fit the type read, or a value cannot be
+    /// written.
+    pub fn is_data(&self) -> bool {
+        self.category == Category::Data
+    }
+
+    /// Whether the input ended in the middle of a value.
+    pub fn is_eof(&self) -> bool {
+        self.category == Category::Eof
+    }
+
+    /// The kind of error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::json::{self, Category};
+    ///
+    /// assert_eq(
+    ///     json::from_str::<i32>("tru").unwrap_err().classify(),
+    ///     Category::Syntax,
+    /// );
+    /// assert_eq(
+    ///     json::from_str::<i32>("true").unwrap_err().classify(),
+    ///     Category::Data,
+    /// );
+    /// assert_eq(
+    ///     json::from_str::<Vec<i32>>("[1,").unwrap_err().classify(),
+    ///     Category::Eof,
+    /// );
+    /// ```
+    pub fn classify(&self) -> Category {
+        self.category.clone()
+    }
+
+    /// The line of the input where the error was found, from 1 (0 for an
+    /// error not about a place in the input).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::json;
+    ///
+    /// let e = json::from_str::<Vec<i32>>("[\n  1,\n  x]").unwrap_err();
+    /// assert_eq((e.line(), e.column()), (3, 3));
+    /// ```
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    /// The column (in bytes, from 1) where the error was found on its
+    /// [`line`](Error::line) (0 for an error not about a place in the
+    /// input).
+    pub fn column(&self) -> usize {
+        self.column
+    }
+
+    /// The kind of the I/O error, for an error of the reader or writer.
+    pub fn io_error_kind(&self) -> Option<io::ErrorKind> {
+        match &self.io {
+            Some(e) => Some(e.kind()),
+            None => None,
+        }
     }
 
     fn io(e: io::Error) -> Error {
-        Error {
-            msg: e.to_string(),
-            pos: usize::MAX,
+        let mut x = error(e.to_string(), usize::MAX, Category::Io);
+        x.io = Some(e);
+        x
+    }
+
+    // The error with its line and column in input b (and, for a syntax
+    // error at the end of the input, of kind Eof).
+    fn located(self, b: &[u8]) -> Error {
+        let mut e = self;
+        if e.pos == usize::MAX || e.pos > b.len() {
+            return e;
         }
+        if e.category == Category::Syntax && e.pos == b.len() {
+            e.category = Category::Eof;
+        }
+        let mut line = 1;
+        let mut start = 0;
+        let mut i = 0;
+        while i < e.pos {
+            if b[i] == b'\n' {
+                line += 1;
+                start = i + 1;
+            }
+            i += 1;
+        }
+        e.line = line;
+        e.column = e.pos - start + 1;
+        e
+    }
+}
+
+impl From<Error> for io::Error {
+    /// The I/O error itself for an error of the reader or writer; otherwise
+    /// an I/O error holding the JSON error (of kind UnexpectedEof for input
+    /// that ended in a value, InvalidData else).
+    fn from(e: Error) -> io::Error {
+        if let Some(x) = e.io {
+            return x;
+        }
+        let kind = if e.category == Category::Eof {
+            io::ErrorKind::UnexpectedEof
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        io::Error::new(kind, e)
     }
 }
 
 impl ser::Error for Error {
     fn custom<T: Display>(msg: T) -> Error {
-        Error {
-            msg: `json: ${msg}`.to_string(),
-            pos: usize::MAX,
-        }
+        error(`json: ${msg}`.to_string(), usize::MAX, Category::Data)
     }
 }
 
 impl de::Error for Error {
     fn custom<T: Display>(msg: T) -> Error {
-        Error {
-            msg: `json: ${msg}`.to_string(),
-            pos: usize::MAX,
-        }
+        error(`json: ${msg}`.to_string(), usize::MAX, Category::Data)
     }
 }
 
@@ -260,6 +401,13 @@ pub fn to_string_pretty<T: Serialize>(x: &T) -> Result<String, Error> {
 /// assert(json::from_str::<i32>("1 2").is_err());
 /// ```
 pub fn from_str<T: Deserialize>(s: &str) -> Result<T, Error> {
+    match read_str(s) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.located(s.as_bytes())),
+    }
+}
+
+fn read_str<T: Deserialize>(s: &str) -> Result<T, Error> {
     let r = &mut Reader {
         b: s.as_bytes(),
         i: 0,
@@ -270,10 +418,7 @@ pub fn from_str<T: Deserialize>(s: &str) -> Result<T, Error> {
         // (An error of a Visitor's has no offset: where the reading was.)
         Err(e) => {
             return Err(if e.pos == usize::MAX {
-                Error {
-                    msg: e.msg,
-                    pos: r.i,
-                }
+                Error { pos: r.i, ..e }
             } else {
                 e
             });
@@ -301,10 +446,11 @@ pub fn from_str<T: Deserialize>(s: &str) -> Result<T, Error> {
 pub fn from_slice<T: Deserialize>(v: &[u8]) -> Result<T, Error> {
     match crate::str::from_utf8(v) {
         Ok(s) => from_str(s),
-        Err(_) => Err(Error {
-            msg: "json: invalid UTF-8".to_string(),
-            pos: usize::MAX,
-        }),
+        Err(_) => Err(error(
+            "json: invalid UTF-8".to_string(),
+            usize::MAX,
+            Category::Syntax,
+        )),
     }
 }
 
@@ -748,10 +894,11 @@ struct KeyWriter {
 }
 
 fn key_error() -> Error {
-    Error {
-        msg: "json: a map key must be a string, a number, a bool or a char".to_string(),
-        pos: usize::MAX,
-    }
+    error(
+        "json: a map key must be a string, a number, a bool or a char".to_string(),
+        usize::MAX,
+        Category::Data,
+    )
 }
 
 impl Serializer for KeyWriter {
@@ -916,10 +1063,7 @@ impl Reader {
     }
 
     fn error(&self, msg: &str) -> Error {
-        Error {
-            msg: `json: ${msg}`.to_string(),
-            pos: self.i,
-        }
+        error(`json: ${msg}`.to_string(), self.i, Category::Syntax)
     }
 
     fn ws(&mut self) {
@@ -1133,10 +1277,11 @@ impl Reader {
         }
         match t.parse::<f64>() {
             Ok(x) => v.visit_f64(x),
-            Err(_) => Err(Error {
-                msg: `json: invalid number ${t}`.to_string(),
-                pos: start,
-            }),
+            Err(_) => Err(error(
+                `json: invalid number ${t}`.to_string(),
+                start,
+                Category::Syntax,
+            )),
         }
     }
 
@@ -1385,10 +1530,7 @@ impl KeyReader {
         };
         match inner.visit_number(v) {
             Ok(x) => Ok(x),
-            Err(e) => Err(Error {
-                msg: e.msg,
-                pos: at,
-            }),
+            Err(e) => Err(Error { pos: at, ..e }),
         }
     }
 }
@@ -1487,10 +1629,11 @@ impl EnumAccess for UnitVariant {
 struct UnitOnly;
 
 fn wants(what: &str) -> Error {
-    Error {
-        msg: `json: invalid type: unit variant, expected ${what}`.to_string(),
-        pos: usize::MAX,
-    }
+    error(
+        `json: invalid type: unit variant, expected ${what}`.to_string(),
+        usize::MAX,
+        Category::Data,
+    )
 }
 
 impl VariantAccess for UnitOnly {
@@ -1984,5 +2127,15 @@ impl Visitor for ValueVisitor {
 impl Deserialize for Value {
     fn deserialize<D: Deserializer>(d: D) -> Result<Value, D::Error> {
         d.deserialize_any(ValueVisitor)
+    }
+}
+
+impl crate::error::Error for Error {
+    /// The I/O error, for an error of the reader or writer.
+    fn source(&self) -> Option<&dyn crate::error::Error> {
+        match &self.io {
+            Some(e) => Some(e),
+            None => None,
+        }
     }
 }

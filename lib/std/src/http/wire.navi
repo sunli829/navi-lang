@@ -82,7 +82,8 @@ impl Write for NetStream {
     }
 }
 use crate::{
-    http::{Body, HeaderMap, is_token},
+    fmt::{self, Display, Formatter},
+    http::{Body, HeaderMap, StatusCode, is_token},
     url::Url,
 };
 
@@ -103,9 +104,47 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
+/// Why a message's head was not read: the stream's error, or a head that
+/// is refused, with the status a server answers it with.
+pub(crate) enum HeadError {
+    Io(io::Error),
+    Refused(StatusCode, &str),
+}
+
+fn refused(status: StatusCode, msg: &str) -> HeadError {
+    HeadError::Refused(status, msg)
+}
+
+impl Display for HeadError {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            HeadError::Io(e) => Display::fmt(e, f),
+            HeadError::Refused(_, m) => f.write_str(*m),
+        }
+    }
+}
+
+impl From<io::Error> for HeadError {
+    fn from(e: io::Error) -> HeadError {
+        HeadError::Io(e)
+    }
+}
+
+impl From<HeadError> for io::Error {
+    fn from(e: HeadError) -> io::Error {
+        match e {
+            HeadError::Io(x) => x,
+            HeadError::Refused(_, m) => bad(m),
+        }
+    }
+}
+
 /// Reads a line ending in LF (CRLF or LF; without them). None at the end of
 /// the stream before any byte.
-pub(crate) fn read_line(r: &mut BufReader<NetStream>, max: usize) -> io::Result<Option<String>> {
+pub(crate) fn read_line(
+    r: &mut BufReader<NetStream>,
+    max: usize,
+) -> Result<Option<String>, HeadError> {
     let mut v: Vec<u8> = Vec::new();
     loop {
         let (n, found) = {
@@ -114,10 +153,10 @@ pub(crate) fn read_line(r: &mut BufReader<NetStream>, max: usize) -> io::Result<
                 if v.len() == 0 {
                     return Ok(None);
                 }
-                return Err(io::Error::new(
+                return Err(HeadError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "connection closed in the middle of a line",
-                ));
+                )));
             }
             match buf.iter().position(|c| *c == b'\n') {
                 Some(i) => {
@@ -132,7 +171,10 @@ pub(crate) fn read_line(r: &mut BufReader<NetStream>, max: usize) -> io::Result<
         };
         r.consume(n);
         if v.len() > max {
-            return Err(bad("header line too long"));
+            return Err(refused(
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "header line too long",
+            ));
         }
         if found {
             break;
@@ -145,17 +187,20 @@ pub(crate) fn read_line(r: &mut BufReader<NetStream>, max: usize) -> io::Result<
 }
 
 /// Reads header fields up to the empty line (at most max bytes).
-pub(crate) fn read_headers(r: &mut BufReader<NetStream>, max: usize) -> io::Result<HeaderMap> {
+pub(crate) fn read_headers(
+    r: &mut BufReader<NetStream>,
+    max: usize,
+) -> Result<HeaderMap, HeadError> {
     let mut h = HeaderMap::new();
     let mut total = 0;
     loop {
         let line = match read_line(r, max)? {
             Some(l) => l,
             None => {
-                return Err(io::Error::new(
+                return Err(HeadError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "connection closed in the header",
-                ));
+                )));
             }
         };
         if line.len() == 0 {
@@ -163,19 +208,25 @@ pub(crate) fn read_headers(r: &mut BufReader<NetStream>, max: usize) -> io::Resu
         }
         total += line.len();
         if total > max {
-            return Err(bad("header too large"));
+            return Err(refused(
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "header too large",
+            ));
         }
         let b = line.as_bytes();
         if b[0] == b' ' || b[0] == b'\t' {
-            return Err(bad("obsolete header line folding"));
+            return Err(refused(
+                StatusCode::BAD_REQUEST,
+                "obsolete header line folding",
+            ));
         }
         let colon = match line.find(':') {
             Some(i) => i,
-            None => return Err(bad("malformed header line")),
+            None => return Err(refused(StatusCode::BAD_REQUEST, "malformed header line")),
         };
         let name = &line[0..colon];
         if name.len() == 0 || !name.as_bytes().iter().all(|c| is_token(*c)) {
-            return Err(bad("invalid header name"));
+            return Err(refused(StatusCode::BAD_REQUEST, "invalid header name"));
         }
         let value = line[colon + 1..].trim_matches(|c: char| c == ' ' || c == '\t');
         h.append(name, value);
@@ -350,7 +401,7 @@ impl Incoming {
 
 /// The body framing of a message with headers h: (mode, length), or Err
 /// for invalid framing.
-pub(crate) fn framing(h: &HeaderMap) -> io::Result<(u8, u64)> {
+pub(crate) fn framing(h: &HeaderMap) -> Result<(u8, u64), HeadError> {
     if let Some(te) = h.get("transfer-encoding") {
         // The last coding must be chunked (no other codings are applied).
         let mut last = "";
@@ -358,7 +409,10 @@ pub(crate) fn framing(h: &HeaderMap) -> io::Result<(u8, u64)> {
             last = t.trim();
         }
         if !last.eq_ignore_ascii_case("chunked") {
-            return Err(bad("unsupported transfer coding"));
+            return Err(refused(
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported transfer coding",
+            ));
         }
         return Ok((CHUNKED, 0));
     }
@@ -369,11 +423,16 @@ pub(crate) fn framing(h: &HeaderMap) -> io::Result<(u8, u64)> {
             for part in v.split(',') {
                 let x = match part.trim().parse::<u64>() {
                     Ok(x) => x,
-                    Err(_) => return Err(bad("invalid Content-Length")),
+                    Err(_) => {
+                        return Err(refused(StatusCode::BAD_REQUEST, "invalid Content-Length"));
+                    }
                 };
                 if let Some(y) = n {
                     if y != x {
-                        return Err(bad("conflicting Content-Length"));
+                        return Err(refused(
+                            StatusCode::BAD_REQUEST,
+                            "conflicting Content-Length",
+                        ));
                     }
                 }
                 n = Some(x);
