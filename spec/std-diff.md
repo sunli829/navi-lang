@@ -96,6 +96,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 
 | 项目 | Rust | navi | 原因 |
 |---|---|---|---|
+| `[T]::copy_from_slice` | `T: Copy`，按位拷贝 | 没有约束，浅拷贝（同赋值）：集合是共享的，要克隆用 `clone_from_slice`；`fill` 同 Rust 克隆 | 没有 `Copy` trait |
 | `[T]::concat` / `[T]::join` | `concat<Item>() -> <Self as Concat<Item>>::Output`，`Concat`/`Join` 按 `Borrow` 实现 | `concat<O>() -> O where [T]: Concat<Output = O>`、`join<Sep, O>(sep) -> O where [T]: Join<Sep, Output = O>`；`slice::Concat` 没有 `Item` 参数；实现了 `[S: AsRef<str>]`（得到 `String`）、`[Vec<T>]`、`[&[T]]`、`[[T; N]]`（得到 `Vec<T>`），`join` 的分隔符可以是 `&str`、`&T`、`&[T]` | 类型位置的 `<X as Trait>::Name` 会让编译器崩溃；没有 `Borrow` |
 | `Iterator::cloned` / `copied` / `flatten` 的返回类型 | `Cloned<I>`、`Copied<I>`、`Flatten<I>` | `Cloned<I, T>`、`Copied<I, T>`（`T` 是被引用的类型）、`Flatten<I, U>`（`U` 是 `I::Item`） | 编译器不支持只经由关联类型约束的 impl 参数（`impl<T, I: Iterator<Item = &T>> Iterator for Cloned<I>` 会编错） |
 | `Iterator::eq`、`ne`、`lt`、`le`、`gt`、`ge`、`cmp`、`partial_cmp` | 有 | 不提供 | 与 `PartialEq`/`PartialOrd`/`Ord` 的同名方法冲突：接收者是还没定类型的整数字面量时（`1.cmp(&2)`）会选中 `Iterator` 的方法 |
