@@ -125,4 +125,4 @@ impl Cache {
 | D1 栈上的记录 | 完成：记录放在帧里的槽，指针字在栈图里；一个 `defer` 的额外开销 13 ns → 4 ns（`_navi_rundefers` 的间接调用占大半，可在正常出口直接调用），`tests/run/defer_records.navi` |
 | L1 Go 式的锁 | 完成：`Mutex`、`RwLock`、`Condvar` 同 Go；std（env、tls、http、h2、regex、rand、log、unique、fmt）、编译器、测试迁移，`h2::client::on_headers` 的 11 个 `unlock()` 合成一个 `defer`；共享的锁和数据放进堆上的结构体（`http::client`、`regex` 的 `Pool`，克隆共享） |
 | D2 `defer { .. }` 不装箱 | 未开始 |
-| D3 有 defer 的函数可以内联 | 未开始 |
+| D3 有 defer 的函数可以内联 | 完成：被内联函数的 defer 成为调用者帧里的记录；它的每个 `return` 处按那里仍登记的 defer 数插入 `PopDefer`（`mir/inline.navi` 的 `defer_depths`）；`tests/run/defer_inline.navi`。`defer { .. }` 仍是闭包，含它的函数仍不内联（D2） |

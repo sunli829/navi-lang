@@ -213,7 +213,7 @@ fn inlinable(f: &Func) -> bool {
     } else {
         (MAX_SIZE, MAX_BLOCKS)
     };
-    if f.closure || f.shim || f.has_defer || f.blocks.len() > max_blocks || size(f) > max_size {
+    if f.closure || f.shim || f.blocks.len() > max_blocks || size(f) > max_size {
         return false;
     }
     if d.kind != resolve::DEF_FN && d.kind != resolve::DEF_ASSOC_FN {
@@ -238,12 +238,50 @@ fn inlinable(f: &Func) -> bool {
                         }
                     }
                 }
-                Stmt::PushDefer { .. } => return false,
                 _ => {}
             }
         }
     }
     true
+}
+
+// By block: how many of f's defers are registered and not yet run as it
+// starts (defers run as their blocks end, so it is the same on every path).
+fn defer_depths(f: &Func) -> Vec<usize> {
+    let mut depth: Vec<i64> = Vec::new();
+    depth.resize(f.blocks.len(), -1);
+    let mut work: Vec<usize> = Vec::new();
+    if f.blocks.len() > 0 {
+        depth[0] = 0;
+        work.push(0);
+    }
+    while let Some(b) = work.pop() {
+        let out = depth[b] + defer_delta(f.blocks[b]);
+        for s in crate::mir::escape::successors(&f.blocks[b].term).iter() {
+            if depth[*s] < 0 {
+                depth[*s] = out;
+                work.push(*s);
+            }
+        }
+    }
+    let mut r: Vec<usize> = Vec::new();
+    for d in depth.iter() {
+        r.push(if *d < 0 { 0 } else { *d as usize });
+    }
+    r
+}
+
+// The defers a block registers less those it runs.
+fn defer_delta(b: &Block) -> i64 {
+    let mut n = 0i64;
+    for s in b.stmts.iter() {
+        match s {
+            Stmt::PushDefer { .. } => n += 1,
+            Stmt::PopDefer => n -= 1,
+            _ => {}
+        }
+    }
+    n
 }
 
 /// Copies a callee's MIR into a caller.
@@ -927,13 +965,40 @@ fn inline_call(
             boxed: l.boxed,
         });
     }
-    // The continuation: the callee's result goes to dest.
+    // The continuation: the callee's result goes to dest. Its defers join
+    // the caller's frame (their records are its slots): a return runs those
+    // still registered, as the callee's own return would.
     let ret_blk = body.blocks.len() + callee.blocks.len();
+    // (Not has_defer: a function that inlined one has defers too.)
+    let mut defers = false;
+    for b in callee.blocks.iter() {
+        for s in b.stmts.iter() {
+            if let Stmt::PushDefer { .. } = s {
+                defers = true;
+            }
+        }
+    }
+    let depths = if defers {
+        defer_depths(callee)
+    } else {
+        Vec::new()
+    };
+    let mut cb = 0;
     for b in callee.blocks.iter() {
         let mut stmts = Vec::new();
         for s in b.stmts.iter() {
             stmts.push(cp.stmt(s));
         }
+        if defers {
+            if let Term::Return = b.term {
+                let mut n = depths[cb] as i64 + defer_delta(*b);
+                while n > 0 {
+                    stmts.push(Stmt::PopDefer);
+                    n -= 1;
+                }
+            }
+        }
+        cb += 1;
         body.blocks.push(&mut Block {
             stmts,
             term: cp.term(&b.term, ret_blk),
