@@ -263,6 +263,7 @@ pub fn from_str<T: Deserialize>(s: &str) -> Result<T, Error> {
     let r = &mut Reader {
         b: s.as_bytes(),
         i: 0,
+        depth: 0,
     };
     let v = match T::deserialize(r) {
         Ok(v) => v,
@@ -893,11 +894,25 @@ fn hex4(n: u32) -> String {
 pub struct Reader {
     b: &[u8],
     i: usize,
+    // Arrays and objects open (at most MAX_DEPTH).
+    depth: usize,
 }
+
+// The nesting limit (serde_json's): deeper input is an error, not a stack
+// overflow.
+const MAX_DEPTH: usize = 128;
 
 impl Reader {
     fn fail<T>(&self, msg: &str) -> Result<T, Error> {
         Err(self.error(msg))
+    }
+
+    fn enter(&mut self) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return self.fail("recursion limit exceeded");
+        }
+        Ok(())
     }
 
     fn error(&self, msg: &str) -> Error {
@@ -976,6 +991,9 @@ impl Reader {
             if c == b'"' {
                 break;
             }
+            if c < 0x20 {
+                return self.fail("control character in string");
+            }
             if c != b'\\' {
                 out.push(c);
                 continue;
@@ -996,15 +1014,19 @@ impl Reader {
                 b't' => out.push(b'\t'),
                 b'u' => {
                     let mut cp = self.hex()?;
-                    // A surrogate pair.
-                    if cp >= 0xD800
-                        && cp < 0xDC00
-                        && self.i + 1 < self.b.len()
-                        && self.b[self.i] == b'\\'
-                        && self.b[self.i + 1] == b'u'
-                    {
+                    // A surrogate pair: a high one, then a low one.
+                    if cp >= 0xD800 && cp < 0xDC00 {
+                        if self.i + 1 >= self.b.len()
+                            || self.b[self.i] != b'\\'
+                            || self.b[self.i + 1] != b'u'
+                        {
+                            return self.fail("invalid \\u escape");
+                        }
                         self.i += 2;
                         let lo = self.hex()?;
+                        if lo < 0xDC00 || lo > 0xDFFF {
+                            return self.fail("invalid \\u escape");
+                        }
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                     }
                     let ch = match char::from_u32(cp) {
@@ -1048,31 +1070,51 @@ impl Reader {
         Ok(v)
     }
 
-    // A number's text.
+    // A number's text (RFC 8259: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?).
     fn number(&mut self) -> Result<&str, Error> {
         self.ws();
         let start = self.i;
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            if c >= b'0' && c <= b'9'
-                || c == b'-'
-                || c == b'+'
-                || c == b'.'
-                || c == b'e'
-                || c == b'E'
-            {
-                self.i += 1;
-            } else {
-                break;
+        let n = self.b.len();
+        if self.i < n && self.b[self.i] == b'-' {
+            self.i += 1;
+        }
+        if self.i < n && self.b[self.i] == b'0' {
+            self.i += 1;
+        } else if self.i < n && self.b[self.i] >= b'1' && self.b[self.i] <= b'9' {
+            self.digits();
+        } else if self.i == start {
+            return self.fail("expected a value");
+        } else {
+            return self.fail("invalid number");
+        }
+        if self.i < n && self.b[self.i] == b'.' {
+            self.i += 1;
+            if self.digits() == 0 {
+                return self.fail("invalid number");
             }
         }
-        if self.i == start {
-            return self.fail("expected a value");
+        if self.i < n && (self.b[self.i] == b'e' || self.b[self.i] == b'E') {
+            self.i += 1;
+            if self.i < n && (self.b[self.i] == b'+' || self.b[self.i] == b'-') {
+                self.i += 1;
+            }
+            if self.digits() == 0 {
+                return self.fail("invalid number");
+            }
         }
         Ok(crate::rt::str_from_raw(
             crate::rt::ptr_offset(crate::rt::slice_ptr(self.b), start),
             self.i - start,
         ))
+    }
+
+    // Skips decimal digits; how many.
+    fn digits(&mut self) -> usize {
+        let start = self.i;
+        while self.i < self.b.len() && self.b[self.i] >= b'0' && self.b[self.i] <= b'9' {
+            self.i += 1;
+        }
+        self.i - start
     }
 
     // A number to the visitor: an integer if it has no fraction or
@@ -1105,8 +1147,10 @@ impl Reader {
         } else if c == b'{' || c == b'[' {
             let close = if c == b'{' { b'}' } else { b']' };
             self.i += 1;
+            self.enter()?;
             if self.peek() == close {
                 self.i += 1;
+                self.depth -= 1;
                 return Ok(());
             }
             loop {
@@ -1120,6 +1164,7 @@ impl Reader {
                     continue;
                 }
                 self.expect(close)?;
+                self.depth -= 1;
                 return Ok(());
             }
         } else if self.word("true") || self.word("false") || self.word("null") {
@@ -1132,6 +1177,7 @@ impl Reader {
     // [ ... ] to the visitor (which must take all of it).
     fn seq<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
         self.expect(b'[')?;
+        self.enter()?;
         let st = &mut SeqState {
             first: true,
             done: false,
@@ -1143,12 +1189,14 @@ impl Reader {
             }
             self.i += 1;
         }
+        self.depth -= 1;
         Ok(out)
     }
 
     // { ... } to the visitor.
     fn map<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
         self.expect(b'{')?;
+        self.enter()?;
         let st = &mut SeqState {
             first: true,
             done: false,
@@ -1171,6 +1219,7 @@ impl Reader {
             }
             self.i += 1;
         }
+        self.depth -= 1;
         Ok(out)
     }
 }
@@ -1242,8 +1291,10 @@ impl Deserializer for &mut Reader {
         }
         if c == b'{' {
             self.i += 1;
+            self.enter()?;
             let out = v.visit_enum(Variant { r: self })?;
             self.expect(b'}')?;
+            self.depth -= 1;
             return Ok(out);
         }
         self.fail("expected a string or an object (an enum)")
@@ -1329,6 +1380,7 @@ impl KeyReader {
         let inner = &mut Reader {
             b: s.as_bytes(),
             i: 0,
+            depth: 0,
         };
         match inner.visit_number(v) {
             Ok(x) => Ok(x),
