@@ -31,7 +31,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 |---|---|---|
 | channel 在所有 `Sender` 被 drop 后关闭 | `Sender::close()` | 新增 API |
 | 所有 `Receiver` 被 drop 后，发送方得到 `Disconnected`（`send`、`try_send`、`send_timeout` 失败，阻塞的发送方被叫醒） | `Receiver::close()`（新增 API：丢掉通道里剩下的值）；没调用时，GC 发现没有 `Receiver` 引用了，也同样关闭，只是要等到一次回收（最迟是每 2 分钟一次的强制回收） | 没有 Drop，GC 只能事后发现 |
-| `Mutex<T>`、`RwLock<T>` 带数据，`lock()` 返回 guard，drop 时解锁 | 同 Go 的 `sync.Mutex`、`sync.RWMutex`：不带数据，`lock()` / `unlock()`、`try_lock() -> bool`（`RwLock` 另有 `read_lock()` / `read_unlock()`、`try_read_lock()`），由调用者配对（通常用 `defer`）；三者都是句柄（同集合），拷贝和 `clone()` 得到的是同一把锁，含锁的结构体可以随意拷贝；`Condvar::wait(&Mutex)`，`wait_while(&Mutex, fn() -> bool)`；没有锁中毒、`with_lock`、`get_mut`、`into_inner` | 没有 Drop，guard 无法在作用域结束时释放；数据放在锁旁边，需要改它的方法收 `&mut self`（同 Go，见 spec 1.14 第 5 条） |
+| `Mutex<T>`、`RwLock<T>` 带数据，`lock()` 返回 guard，drop 时解锁 | 同 Go 的 `sync.Mutex`、`sync.RWMutex`：不带数据，`lock()` / `unlock()`、`try_lock() -> bool`（`RwLock` 另有 `read_lock()` / `read_unlock()`、`try_read_lock()`），由调用者配对（通常用 `defer`）；三者都是句柄（同集合），是句柄（同集合）：拷贝得到的是同一把锁，含锁的结构体可以随意拷贝，`clone()` 得到一把新的、未加锁的锁（同克隆集合得到新集合）；`Condvar::wait(&Mutex)`，`wait_while(&Mutex, fn() -> bool)`；没有锁中毒、`with_lock`、`get_mut`、`into_inner` | 没有 Drop，guard 无法在作用域结束时释放；数据放在锁旁边，需要改它的方法收 `&mut self`（同 Go，见 spec 1.14 第 5 条） |
 | 文件、socket、管道在 drop 时关闭 | `File::close()`、`ChildStdin`/`ChildStdout`/`ChildStderr::close()`，配合 `defer` | 重复调用无害；`Child::wait`/`wait_with_output` 会先关掉仍留在 `Child` 里的 `stdin`（同 Rust），被 `take()` 走的要自己 `close()`，子进程才读到输入结束 |
 
 ## 4. 行为差异
@@ -46,7 +46,8 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | —（navi 新增） | — | `thread::cpu_count() -> usize`：CPU 数，不受 `NAVI_MAXPROCS` 影响（同 Go 的 `runtime.NumCPU`） |
 | `thread::current()` | `Thread` 有 name、unpark 等 | 只有 `id() -> ThreadId` |
 | `ThreadId::as_u64` | 不稳定，返回 `NonZero<u64>` | 稳定，返回 `u64`（不为 0） |
-| `sync::atomic` | 各种整数宽度和 `AtomicBool`/`AtomicPtr`；Ordering 按指定的语义 | 只有 `AtomicUsize`（load/store/fetch_add/compare_exchange）；所有操作都是顺序一致的 |
+| `sync::atomic` | 各种整数宽度和 `AtomicBool`/`AtomicPtr`；Ordering 按指定的语义 | 同样的类型（窄的整数类型也占一个字）；所有操作都是顺序一致的，`Ordering` 参数被忽略 |
+| `Once`、`OnceLock`、`LazyLock`、`Barrier` | 不能拷贝（没有 move 时也只能借用） | 句柄（同 `Mutex`）：拷贝得到的是同一个；`OnceLock` 的 `clone()` 得到一个新的、装着值的克隆的格子 |
 | 线程里 panic | 只结束该线程，`join()` 返回 `Err` | 相同 |
 | panic 的载荷 | `Box<dyn Any + Send>`，通常装着消息 | `std::panic::PanicPayload`：`message()` 和 `location()`；`thread::Result<T> = Result<T, PanicPayload>` |
 | `catch_unwind` 的参数 | `F: FnOnce() -> R + UnwindSafe` | `fn() -> R`（没有 `UnwindSafe`）；被捕获的 panic 仍会先打印消息（同 Rust 的默认 hook） |
