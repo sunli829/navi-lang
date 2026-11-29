@@ -1,0 +1,146 @@
+# 编译器和标准库的重构计划（2026-11-29 审查）
+
+这一轮 GC 误报查下来，根因是"超过 64 个字的对象保守扫描"这一类设计上的薄弱点，而不是某一行写错。用户要求把编译器和 std 里设计得不好的地方一起找出来重构。这份文档是 8 路只读审查的汇总：GC、调度器和运行时、编译器前端、中端（MIR）、后端、std 核心、std 系统和网络、std 上层库。每一项注明位置、问题、改法和规模（S/M/L）。
+
+原则：
+
+- 每一步单独验证、单独提交、过 CI（全量测试，gcverify、stackmove 等模式按需要）。
+- 自举约束：stage1 由上一个 release（v0.0.7）编译，std 和编译器的源码要能被它编译；需要新编译器功能的改动（新 intrinsic、新属性的语义、新的分配入口）要等下一个 release 成为自举版本，旧入口保留到那时。建议在 B 阶段的编译器部分完成后出一个 release（v0.0.8）。
+- 先修真实的 bug（A），再做结构性重构（B 起）。同类问题一起改，改完加检查，不让它再回来。
+
+## 共同的病根
+
+1. **规则靠约定，不靠检查。** "这里不许 GC 分配"、"这里不许停"、"这个字可能是指针要加屏障"、"这两处常量要一致"都只写在注释里。近几周的 GC 和调度 bug 大多属于这一类。
+2. **同一件事做了好几份。** 栈帧遍历 6 份以上、类型遍历约 10 份、MIR 遍历约 12 份、路径解析和方法查找在 LSP/doc 里各一份、按类型复制粘贴的数值代码 12 份、编码器在汇编器和后端各一份。
+3. **用字符串表示结构。** 缓存键、符号重定位、lang item、调试格式拿来当身份，热路径上分配和格式化。
+4. **旧路径没删干净。** 后端经"内存桥"走旧的 MIR 辅助函数，两个寄存器分配器、两个分配器、过时的注释和死代码。
+5. **std 里 handle 模型不一致。** 有的资源是共享的句柄，有的是按值拷贝的结构体，拷贝后状态分裂。
+
+## A. 先修的 bug（真实的错误或安全问题，规模都小）
+
+| 编号 | 问题 | 位置 | 改法 | 规模 |
+|---|---|---|---|---|
+| A1 | `AtomicPtr<T>` 把指针存成 `usize`，GC 看不见，只经它可达的对象会被回收 | `sync/atomic.navi:3323` | 字段改成 `*mut T`，标记期间存取时 shade 新旧值 | S |
+| A2 | JSON 读 `\ud800A` 时 `lo - 0xDC00` 溢出 panic（12 字节的 HTTP 请求体就能触发）；数字语法过宽（`01`、`+1`、`.5`）、接受裸控制字符、没有嵌套深度上限 | `json.navi:996-1006, 1052-1099` | 检查低代理范围；严格的数字扫描；拒绝 <0x20；深度上限 128 | S |
+| A3 | 库缓存用子串 `"std::build"` 判断是否用了构建变量，`use std::{build, io}` 漏判，依赖 crate 带着旧的 `--var` 值命中缓存 | `compiler/src/libcache.navi:46` | `--var` 一律进库缓存的键 | S |
+| A4 | 逃逸分析的摘要只记到第 3 层（D=3），更深的逃逸丢失，调用方把局部变量留在栈上，指针悬空；SCC 迭代 30 轮封顶后用的是乐观摘要 | `mir/escape.navi:36, 725-789, 1300` | 第 D 层以下有逃逸则 `esc=D`；以下的共享类记 (D,D)；封顶时用 unknown 摘要。C2 的前提 | S |
+| A5 | 跳转串接把 `PopDefer` 当作无操作，C2 把 defer 闭包的捕获留在帧里后会误编译 | `mir/thread.navi:121-173` | 遇到 `PopDefer`/`PushDefer` 清空已知事实 | S |
+| A6 | HTTP/1 客户端连接池没有空闲超时，`http::get` 每次新建 Client，fd 泄漏、CLOSE_WAIT 堆积；连接复用出错后连 POST 也重发；TLS 错误转成 `io::Error` 丢了 kind，HTTPS 超时被当成普通错误重试 | `http/client.navi:81-169, 799-812, 930`；`tls.navi:190-198` | 空闲超时 90s、共享默认 Client、`close_idle_connections`；只重发幂等请求（同 Go 的 shouldRetryRequest）；`tls::Error` 保留 io kind | S–M |
+| A7 | h2 服务端：对端 RST 后流从表里删掉但处理线程还在跑，可以无限开处理线程（Rapid Reset，CVE-2023-44487）；控制帧回复的队列无界 | `http/h2/server.navi:104-127`、`h2/mod.navi:361, 440, 880` | 按处理线程计数限流；控制帧队列上限，超过发 GOAWAY | M |
+| A8 | 等待节点只在 signal/broadcast 时摘除：`select` 循环每阻塞一次就在其他通道上留一个节点，永不释放；定时器在提前唤醒后留到过期，带 deadline 的 IO 会堆积大量定时器 | `rt/sched.navi:976, 1033-1076, 2273` | 每个 G 复用的等待记录（Go 的 sudog），唤醒时摘掉其余记录；唤醒时删除定时器 | M |
+| A9 | panic 展开没有栈边界：从 C 回调里逃出的 panic 会沿帧链走进 C 栈，把保存的浮点寄存器当 defer 链执行；`PANICKING` 不是原子的 | `rt/native.navi:558-587` | 走到 G 的 stack_hi/cb_stack 停止，逃出回调的 panic 带消息中止（同 Rust）；加测试 | S |
+| A10 | `Vec`/`VecDeque`/`BinaryHeap` 的 pop、clear、truncate、remove、retain、drain 只减长度，被移除的元素仍被 GC 留着 | `vec.navi:313, 404, 462, 495, 700, 728, 865`；`collections/vec_deque.navi` | 元素含指针时清零空出的槽（标记期间先 shade） | S–M |
+| A11 | `&s[a..b]` 不检查字符边界，能造出非法 UTF-8 的 `&str`（Rust 会 panic）；String 的 truncate/insert_str/split_off 同样 | `str.navi:1948, 1093`；`string.navi:277-360` | 检查边界；内部按字节的代码用不检查的版本；std-diff 写明 `&str` 是 String 缓冲区的视图 | S |
+| A12 | `Once`、`OnceLock`、`LazyLock`、`Barrier` 是值类型且内嵌 WaitList，拷贝后状态分裂（Barrier 死锁、OnceLock 永远设不上），拷贝时有等待者会破坏链表；std-diff 第 34 行还写着"clone 得到同一把锁"（013710f 漏改） | `sync/prims.navi:692, 830, 1164`；`spec/std-diff.md:34` | 改成句柄（同 Mutex）；std-diff 写成一条规则：拷贝是同一个，clone 是新的 | M |
+| A13 | 常量求值写同一张表有三种加锁方式（const_lock、clock、不加锁），并行 MIR 时懒检查 std 函数体与 solver 副本可能同时写 | `types/consteval.navi:125-168`、`types/query.navi:99-118, 224-230` | 先统一到一把锁（完整的改法见 E2） | S |
+| A14 | 全局会话状态不复位：工作区构建时 `cache::READ` 跨单元累积（改一个成员使其他成员的缓存失效）；LSP 里 `NEXT_ID` 从不复位，长时间编辑编译器自身约 600 次分析后 u32 溢出，之后每次分析都崩溃 | `cache.navi:19`、`syntax/ast.navi:13`、`driver.navi:1240` | 每个单元/每次分析复位（完整的改法见 E1） | S |
+| A15 | HTTP 服务端只在正常路径关闭连接，处理函数 panic 时 fd 泄漏、客户端挂起；accept 出错每 5ms 静默重试 | `http/server.navi:504-531, 552` | `defer` 关闭 + 每连接捕获 panic；accept 退避并记日志 | S |
+| A16 | TLS 读写出错后不是粘滞的：读了一半的记录被丢掉，下一次读解析垃圾；写了一半后还能继续写 | `tls.navi:784-899, 1213` | `Conn` 里记 read_err/write_err（同 Go 的 setErrorLocked） | S |
+| A17 | TLS 1.2 CBC 不是常数时间（Lucky13）：HMAC 长度依赖填充，AES 解密走查表 | `tls.navi:925-953`、`crypto/aes.navi:10-13` | 常数时间的 MAC（同 Go 的 tls10MAC）、硬件解密；或从默认套件里去掉 CBC | S–M |
+| A18 | `HashMap::Entry` 是结构体（Rust 和本仓库的 BTreeMap 都是 `enum Occupied/Vacant`），`match` 写法对 HashMap 不通；`or_insert` 哈希三次 | `collections/hash_map.navi:457, 885-1020` | 照 BTreeMap 的 enum；直接写槽 | S–M |
+| A19 | `slice::fill` 浅拷贝而 `copy_from_slice` 深克隆，正好反了：`grid.fill(Vec::new())` 让所有格子共享一个 Vec | `slice.navi:1009` | Rust 里 `Clone` 约束的 API 克隆，`Copy` 约束的按位拷贝；std-diff 记录 | S |
+
+## B. GC 和运行时：把约定变成检查
+
+这一组针对"每加一个功能就破坏一条约定"的问题，是用户最关心的部分。
+
+| 编号 | 问题 | 改法 | 规模 |
+|---|---|---|---|
+| B1 | 运行时里可能存堆地址的字段、static、数组槽都是 `usize`：没有写屏障、只能保守扫描，每处靠单独的论证或手写 `shade_range`（PollDesc.rg/wg、`static ALL`、TIMERS、CatchRec 等）。近期的 poller、CatchRec 问题都出在这里 | 引入指针形状的字类型（如 `struct Word(*mut u8)`）用于这些位置，编译器自动加屏障、生成精确掩码；gc 内部用属性显式免除。v0.0.7 下 newtype 已是指针，不依赖新编译器 | L（可逐个结构体做） |
+| B2 | "g0、systemstack、sysmon、poller、STW、morestack 里不许 GC 分配、不许经过序言停下"只写在注释里，已出过至少 7 个 bug；唯一的检查只在 gcpoison 下、且快路径跳过 | 函数属性 `#[nosplit]`、`#[noheap]`（同 Go 的 nosplit、nowritebarrierrec），逃逸分析后由编译器传递检查（拒绝 Alloc、Box、堆上的闭包环境、gc_alloc 调用）；分配慢路径常开检查（g0、STW、收集中即 fatal）；写一份 `docs/runtime.md` 集中说明规则 | M |
+| B3 | 编译器和运行时之间的 ABI 是重复的魔数：G 的字段偏移、M.cb、morestack 存根的保存区布局、80 字节的切换帧、defer 槽 FP-32（5 处）、栈图格式（3 处写、5 处读）、max_out=48 隐含覆盖 panic_raw 的参数 | 编译器按字段名从 `std::rt::sched::G` 的布局取偏移；帧和栈图常量集中到 `backend/frame.navi` 与 `rt::abi`；编译器输出 `_navi_abi` 数据符号，运行时启动时核对；栈图格式加版本号 | M |
+| B4 | 至少 6 份栈帧遍历（扫描、搬栈、搬后检查、展开、goroutine dump、停顿检查、可抢占判断），各自解码栈图和保存寄存器 | 一个 `FrameIter` + `StackMap`（同 Go 的 unwinder），扫描和搬栈共用；去掉对旧格式栈图的兼容分支（自举编译器已输出新格式后） | M |
+| B5 | gcverify 只查堆到堆的边，不查根；对保守扫描的对象会误报（今天的 TLS 就是） | Go 式的 checkmark：停世界后从所有根重新标记到影子位图，报告漏标的对象及谁引用它（帧、static 偏移、持有对象） | M |
+| B6 | 写屏障：`OP_WB` 调运行时把整个值的每个字保守 shade，每次存储前后各一次；它和存储是两个独立的 SSA 值，中间不能有停止点只靠"目前没有 pass 移动它"；运行时的批量拷贝按字节范围 shade | 融合的 `StoreWB`，晚展开；按类型掩码只 shade 指针字；批量拷贝按目标 span 的掩码表（同 Go 的 bulkBarrierPreWrite）；以后加每 M 的 wbBuf 快路径。旧入口 `gc_wb` 保留到下个 release | M（wbBuf 为 L） |
+| B7 | std 的所有栈帧保守扫描（标志 2），只为了少数几处把指针存成整数；static 每轮保守扫两遍 | 检查这几处，去掉 rt 以外 std 的标志 2（个别函数显式声明）；之后加栈槽活跃性；B1 之后给 data/bss 生成指针位图 | M |
+| B8 | 运行时自己的分配都不带类型（G、WaitNode、通道缓冲、Timer、CatchRec、PollDesc）；分配 ABI 一码多义（`(-1,0)`、`tw=0`、`tw>64`、`mask=0`），入口在两处分别选择 | B1 之后改用 `alloc_array::<T>(1)`；`chan_new<T>` 传元素类型；以后每个类型一个 GC 描述符，统一成 `gc_alloc(size, desc)` | M |
+| B9 | 两个分配器：单线程、wasm、启动阶段用的 `alloc1` 没有 mark assist、poison 检查；`MULTI` 标志两份、三处复制的设置代码 | 合成一条路径；一个 MULTI | M |
+| B10 | "是不是运行时"按模块名 `rt` 判断，`std::fmt::rt` 被当成运行时（不插循环检查、帧保守、限制内联）；判断代码复制 5 处、缺省值不一致 | 一个 `code_class(f)`，按 `std::rt` 的完整路径 | S |
+| B11 | 声明为阻塞的 C 调用：`enter_c` 之后 extern 存根的序言仍可能进 morestack、为 STW 停下或搬栈；morestack 为此有 `was_blocked` 分支（出过 2 个 bug） | 在 `Machine::call_c` 里、存根序言之后内联 enter/exit；存根里立刻取 errno；然后删掉 was_blocked 路径（保留到下个 release） | M |
+| B12 | G 的状态分在约 12 个字段，栈界限字被 5 种请求共用、正确值在 5 处手算；morestack 211 行 | 先 `restore_guard(g)` 一处计算（S）、morestack 拆阶段（S–M）；再合成一个原子状态字 + `cas_status` 调试检查（L） | S→L |
+| B13 | 四种锁、隐含的加锁顺序；`obj_lock` 争用时 `sched_yield` 自旋（用户的 Mutex 争用时烧 CPU、无公平性）；解锁计数在 0 截断掩盖不配对 | 锁等级表 + `NAVI_DEBUG=lockrank`；obj_lock 自旋后在 futex/信号量上睡眠；运行时自旋锁统一一个带计数的原语 | M |
+| B14 | 通道每次接收一次 GC 分配，select 分配多个 Vec；无缓冲发送有三套会合规则，依赖各路径正确调用 kick | 同 Go 的直接交接：等待中的接收者记录目标地址，发送方直接拷贝过去；一套协议覆盖 send、select、deadline。依赖 A8 | L |
+| B15 | 运行时小件：5 种带超时的 park、3 份系统 M 启动代码、forcegc/cleanup/js 事件各自的 lk/G/PARKED/WAKE；OS 代码按函数 cfg 混在 sched.navi | 一个 `park(locks, deadline)`；`new_system_m(kind)`、`ParkedHelper`；拆出 `rt/os_unix|os_windows|os_js` | S–M |
+| B16 | 运行时死代码：未用的 intrinsic（fs_open 等、os_system、set_stack_limit）、v0.0.7 已内联的后备（scan_heap、unmarked_at、alloc_array）、无调用者的 `rt::alloc`；过时的文件头注释；运行时读 std `Sender` 的第一个字找通道 | 删除；`SelectCase` 直接带 `Chan` 指针 | S |
+
+## C. 编译器后端
+
+| 编号 | 问题 | 改法 | 规模 |
+|---|---|---|---|
+| C1 | 死代码和过时文档：`preg`/`promoted`/`opreg`/`load_val` 等提升路径（preg 永远是 -1）、无调用者的 `place()`、未用的 `FnGen.blocks`、`Gen.lock`、DK_*；lower.navi 文件头还写着"每个 MIR 局部变量都在帧里"；machine.navi 两处注释互相矛盾 | 删除，重写文件头说明 SSA 的 ABI | S |
+| C2 | 每个 op 的性质散在多处手写的谓词里（is_call、remat、pure、safe_anywhere、has_effect、may_panic、keeps_flags），漏写 is_call 会让调用者保存寄存器被悄悄破坏；`loop_depths` 两份；支配树每个函数最多算 5 次 | `OpInfo` 表（同 Go 的 opcodeTable）；`ssa::Func` 上缓存支配树和循环信息 | M |
+| C3 | 旧的 MIR→机器码路径名义上没了，实际上 intrinsic、闭包、defer、所有 C 调用仍经"内存桥"（SSA 值存到帧里，再造假的 MIR 局部交给旧辅助函数）；部分 intrinsic 实现两遍；旧辅助函数占用 8 个寄存器，amd64 只剩 5 个可分配；桥区域保守扫描，残留指针会留住对象 | 按 op 族改成原生 SSA op（闭包、defer、原子操作、`OP_CCALL`、系统 intrinsic），每族一次提交；然后删掉约 1000 行旧辅助函数 | L（分步） |
+| C4 | ssagen 和发射器之间靠位置约定：SSA 值带回 MIR 的 Term/Stmt/Rvalue，发射器重新遍历 MIR 操作数、按个数消费参数；字的分类在 ssagen 和 lower 各算一遍；lower.navi 里散着目标相关的判断（`code_unit==4` 当作 arm64，9 处；按架构字符串选对齐等） | 一个 ABI 模块生成自描述的调用描述符；`Machine` 返回 `TargetInfo`。依赖 C3 | M |
+| C5 | 两个寄存器分配器并存（线性扫描作为后备和 `-d oldregalloc`）；`greedy::allocate` 一个函数 728 行 | greedy 处理所有函数，删除 regalloc.navi，拆分 allocate（docs/ssa.md 的 R4） | M |
+| C6 | lower.navi 6669 行：`gen_ssa` 590 行、`ssa_value` 604 行；`Gen` 还负责数据、描述符、汇编文件、入口、运行时例程、并行；工作线程和主线程两种模式，放置函数的代码写了两遍；运行时例程放在 `Machine` trait 里（每架构约 500 行） | 拆成 pipeline、frame、blocklayout、emit_*、objdata、rtgen、parallel；主线程也走 FuncOut + merge；`RtRoutines` 与 `Machine` 分开 | M |
+| C7 | 符号和重定位用有含义的字符串（`%S<k>`、`.r`/`.c` 后缀、`name#sig`、按前缀识别 `_navi_str<N>`）：只有 `grp.sym` 预先编号，每个直接调用的 `X.r` 重定位在串行合并时按字符串哈希解析；调用点查表用格式化的字符串键 | 先预编号 `${sym}.r`（S）；再改成 `SymRef` 枚举和整数键（M） | S→M |
+| C8 | 编码器在 asm/ 和 backend/ 各一份；三个链接器各是一个 500–680 行的函数 | 共享的每架构编码模块（汇编器作为后端的测试基准）；链接器共用布局和重定位 | M |
+
+## D. 编译器中端（MIR）
+
+| 编号 | 问题 | 改法 | 规模 |
+|---|---|---|---|
+| D1 | 没有共享的 IR 遍历，约 12 份手写遍历，对"取了地址"的判断互相不一致（`&*s.r` 让 copyprop 钉住 `s`，无逃逸分析时 `s` 装箱）；CFG 辅助函数重复（两份 Tarjan），`cyclic_without` 是平方级 | `mir/visit.navi` + 共享的 `LocalFacts`；`mir/cfg.navi` | M |
+| D2 | 没有 MIR 校验器：P_INDEX 局部从不装箱、内联时块是写时复制而 boxing 原地修改、`Const` 跨函数共享、不可达的 `Term::None`、闭包环境偏移一个字段，这些不变式都没检查 | `mir::check`，测试时 `-d mircheck` 每个 pass 后运行 | M |
+| D3 | 内建 impl 的 shim 在优化器之后才生成，逃逸分析对它们手写模型（含"Debug 的 shim 留住 Formatter"特例），从不内联；原始类型的运算在三处分别降级 | 在可达性分析时生成 shim，得到真正的摘要并可内联；原始类型的内建 trait 当 intrinsic | M–L |
+| D4 | 懒构建的函数跳过整个管线：两份运行时根列表不一致，漏了 `gc_alloc_typed`/`gc_alloc_array`（所有生成代码的分配入口），它们不内联、不做 copyprop/SROA、取地址的局部一律装箱，`#[inline(always)]` 无效 | 一张根表（S）；懒路径跑同一条管线（M） | S→M |
+| D5 | 逃逸分析在清理之前运行：去虚化内联闭包体后，留下的死闭包聚合仍让所有捕获逃逸（`filter(|x| **x > k).count()` 里 `k` 上堆） | 逃逸分析前先跑一轮 copyprop、refprop、死赋值删除 | S–M |
+| D6 | IR 的别扭编码：常量操作数带一个假的 `local_place(0)`，断言的 len/index 是对局部 0 的假读；`Bin.pos==0` 在 copyprop 里表示"不会溢出"，ssagen 却总加溢出检查（生成的循环自增也被检查；溢出的 shim 加法可能被当死代码删掉） | `Bin`/`Un` 显式的 `checked` 标志（S）；`Operand` 改成枚举（L，约 100 处） | S→L |
+| D7 | 内联大小在被调用者自己内联之前测量，一轮内可能几何增长 | 每层安装后重算，或按 Go 的方式记预算 | S–M |
+| D8 | 模板字符串、print、select 的降级重复（Spec 聚合构造 3 遍）；`direct_templates` 就是 escape 开关，`-d noescape` 改变的是降级结果；显式的 `Stmt::Box`；C1 之后 `Builder.boxed` 已无用 | 共享辅助函数；拆开两个开关；去掉显式 Box 和死分支 | S–M |
+| D9 | 多个 MIR 构造器（Builder、Sb、Harness、int128::Lower、手拼的 fmt_closure、ctor_thunk）各自做收尾步骤，有的漏 int128 降级；intrinsic 的性质散在多张字符串表；两份 shape 键的逻辑必须一致 | 一个 `FuncBuilder` + `finish_func`；一张 intrinsic 表；稳定的 shape 键算一次再编号 | S–M |
+
+## E. 编译器前端和驱动
+
+| 编号 | 问题 | 改法 | 规模 |
+|---|---|---|---|
+| E1 | 全局会话状态（目标、链接器、变量、包、READ、OVERLAY、NEXT_ID 等）散在 static 里不复位（A14 是其后果）；诊断不一致：错误只记起始位置、附注拼进消息、std 的警告按路径前缀过滤、`#[test]` 签名错误由驱动 eprintln（build 和 LSP 看不到）、懒检查的 std 函数体错误变成字符串丢失 | `Session` 结构体；`Error { file, lo, hi, severity, msg, notes }`，测试属性检查移到 types/check | M |
+| E2 | 多线程共享 `types::Info` 的方式脆弱：全局 `Ctx.par` 在约 14 处开关、可重入的 qlock 手工记录持有者、worker 的 Collector 副本共享未同步的 HashMap、`generics_of`/`fn_sig_of` 未命中时直接插入共享表（A13 是其中一个后果）；trait 求解器只挂在 FnCtx 上，每次缓存未命中都造一个临时的函数体上下文 | 收集和检查之后冻结签名表（预先算好 generics、签名、impl、常量），只读的 `Sigs`；懒检查的 std 函数体用每个定义一个 once-cell；去掉 `ctx.par`；抽出 `Solver`，每个定义缓存 ParamEnv | L |
+| E3 | 类型的结构遍历手写约 10 份，覆盖的种类各不相同（可能的错误：`fn f() -> [impl Display; 2]` 推不出隐藏类型）；热路径用格式化字符串当缓存键（method_cache、两份 selection 缓存、trait_key、impl_key、lang item 按字符串查）；stage0 的 S 表达式 dump 出现在用户看到的错误里，还被穷尽性检查当作身份 | 一个 `fold_type` + `any_type`；TraitRef 驻留成 u32，整数键，lang item 用常量；错误消息用 syntax/print，身份用 id | M |
+| E4 | 路径解析、方法查找在 LSP、doc、find_lang 里各写一份，与真正的规则不同；glob import 每轮全量重算，有歧义时报"未解析"；驱动里两份依赖顺序 DFS；dflags 名字拼错时静默为关 | `resolve::Info::lookup_path` 与统一的方法探查（带枚举模式给补全用）；glob 改工作表；顺序算一次；dflags 校验名字 | M |
+
+## F. std 核心
+
+| 编号 | 问题 | 改法 | 规模 |
+|---|---|---|---|
+| F1 | `num.navi`（8060 行）和 `num/ext.navi`（16689 行）是"用已删除的 Go 工具生成一次、之后手工维护"的按类型拷贝，每个修正要改 12 遍；`sync/atomic.navi` 8 份拷贝（`AtomicU64::fetch_add` 用 CAS 循环而 `word_add` 现成）；iter 的按类型 impl 同样 | 把 `tools/numdocs.py` 扩成代码+文档的生成器，`tools/test.sh` 加 `--check`；或者写成私有泛型辅助函数（值类型按类型特化，没有字典开销） | M |
+| F2 | 位运算是按位循环（count_ones、leading/trailing_zeros、swap_bytes、reverse_bits、to/from_le_bytes），在浮点格式化、int128、deflate、x509 的热路径上 | 现在用 SWAR 和二分（纯 navi）；下个 release 后改成 intrinsic | S |
+| F3 | 批量内存操作逐元素做：Vec 的 insert/remove/split_off/append/drain、String 的 insert/remove 每次复制尾部、`str_eq`/`eq_slices` 逐字节比较、子串查找朴素 O(nm)、`hash_slice` 每字节一次 write_u64；排序每次归并都分配，`sort_unstable` 也分配；Vec 容量按 2 的幂取整（`with_capacity(n)` 最多浪费一倍），`collect` 不看 size_hint；HashSet 集合运算立即分配（BTreeSet 是惰性的） | 走 `rt::copy`、extern `memcmp`/`memchr`（wasm 后备）、`[u8]` 特化；一块暂存区的归并、原地 pdqsort；容量同 Rust；惰性适配器 | M |
+| F4 | 没有 `Borrow`：`HashMap<String, _>` 查找要 `get(&x.to_string())`，仓库里 46 处，每次分配 | `std::borrow::Borrow` 和 `get<Q>`（先确认 v0.0.7 能编译） | M |
+| F5 | 编译器用的 lang item 是公开 API（`slice::eq_slices`、`str::str_eq`、`fmt::Spec` 的公开字段、`mpmc::SelectCase` 等），编译器经多张字符串表找它们 | 集中到隐藏的 `std::rt::lang` 和编译器里的一张路径表；旧路径保留转发到下个 release | M |
+| F6 | `char::is_alphabetic` 对所有非 ASCII 返回 true，`is_numeric` 只认 ASCII，大小写映射手写，而完整的 Unicode 表在 regex 里 | 表移到共享的 `std::unicode`，char 和 regex 共用 | M |
+| F7 | spec/std-diff.md 过时或缺项：原子类型那行、Mutex clone 那行、RangeInclusive 那行；未记录的差别（Entry、没有 BuildHasher、HashSet 立即求值、ParseIntError 没有 kind、`&str` 不检查边界、`assert_msg`、Once 等的拷贝语义）；`marker: Option<T>` 应为 PhantomData | 补全；随 A、F 各项一起改 | S |
+
+## G. std 系统和网络
+
+| 编号 | 问题 | 改法 | 规模 |
+|---|---|---|---|
+| G1 | 资源的 handle 模型不一致：`TcpStream` 等是共享的堆句柄（正确），`File { fd }` 是值（关闭只影响这一份，fd 复用后写到别的文件）、`Child` 每份各自缓存状态（两份都 waitpid）、`TlsStream`/`Conn` 序号和位置按份分裂、`Body` 的 pos 按份 | OS 资源一律是带状态字的 `&mut` 堆句柄（同 Socket） | M |
+| G2 | 错误逐层拍平成字符串：`io::Error` 没有 source；HTTP 服务端按 `e.to_string().contains("too large")` 选状态码；`json::Error` 只是字符串，按前缀判断是否 IO 错误 | `std::error::Error` 带 `source()`，`io::Error` 可带内部错误；类型化的错误种类 | M–L |
+| G3 | 两套 OS IO 层：`std::sys`（裸 fd、阻塞）和 `net::sys`（Socket + netpoll），errno/EINTR/cstring 重复；管道、stdin、waitpid 占用 OS 线程，没有 deadline；stdin 是没有锁的 static 缓冲区 | 一个 `sys::fd`（同 Go 的 internal/poll.FD）给 socket、管道、stdio、文件共用；stdin 加锁 | L |
+| G4 | 没有传输层 trait：`NetStream` 固定是 TCP 或 TLS，`TlsStream` 转发不了关闭和 deadline；同一个 `Client::timeout` 在 h1 是每步超时、在 h2 是整个请求 | `net::Conn` trait + 绝对 deadline；客户端真正的总超时和 Dialer | M |
+| G5 | `tls.navi` 5200 行：握手消息没有类型（ServerHello 解析 5 遍）、魔数、`hs_buf` 平方级、transcript 每步重哈希、两套套件类型；测试钩子在公开 API 和记录路径里；x509 混着解析、验证、密钥、三个平台的根证书 FFI；HTTP 客户端每个连接重建 TlsConnector（复制整个系统根证书池，会话缓存用不上） | 拆成 `tls/` 目录，类型化消息、key schedule；可注入的 RNG；x509 拆分；每个 Client 一个连接器 | L |
+| G6 | 字节辅助函数重复（be32/push16 等在 tls、h2、aes、gcm；deflate 表两份；quote、vec_of 两份） | crate 内部的 `bytes` 模块 | S |
+
+## H. std 上层库
+
+| 编号 | 问题 | 改法 | 规模 |
+|---|---|---|---|
+| H1 | serde 的 `Content` 每层都深克隆子树，内部标签和 untagged 的枚举随嵌套深度平方增长 | 按引用的反序列化器（同 serde 的 ContentRefDeserializer） | S–M |
+| H2 | JSON 每个 token 都分配：`to_writer` 先拼整个字符串、`from_reader` 先读全部、每个键和字符串新建 Vec、每个数字经临时 String；没有 `Serializer<W>`；`json::Value` 不能 `to_value`/`from_value`、不是 Deserializer、没有 From/Index | 借用切片、直接 write_fmt、`Serializer<W: Write>`；Value 的 Deserializer、ValueSerializer、From、Index | M |
+| H3 | 很多 std 类型不能序列化（chrono、Url、Duration、PathBuf、IpAddr、i128、Result、超过 4 元的元组），derive 没有 `with`/`serialize_with`/`transparent` 等出口 | 补 impl；先加 with 系列和 transparent | M |
+| H4 | cli 的 builder 照 clap 的按值写法，每次调用都 clone 整个 Arg/Command（没有 move 时是深拷贝，O(N²)），和其他 builder（`&mut self -> &mut Self`）不一致；`get_one` 解析失败返回 None，派生按类型名的文本选解析器，FromStr 的错误丢失 | 改成 `&mut self` 风格；`ValueParser::of::<T: FromStr>()`，派生对每个字段生成；与编译器的 cli 一起按自举顺序迁移 | M |
+| H5 | csv 每个字段一个堆对象，`read_record` 不复用调用方的缓冲区，反序列化每行克隆一次表头 | 一个缓冲区 + 字段边界（同 csv crate） | M |
+| H6 | Url 每个部分一个 String 再加整串，setter 每次重建；服务端每个请求先格式化再解析 Url | 一个字符串 + 偏移（同 url crate） | M |
+| H7 | log 运行时从文件路径推模块名（worktree、改名目录下出错，每行分配）；ThreadRng 是全进程一个生成器加一把锁；日期换算重复 5 份、星期表 2 份、program_name 2 份、大小写转换 2 份；cli/csv/chrono 单文件过大 | 编译器把 module_path 放进 Location；每个工作线程一份状态或批量块；共享的日期辅助模块；拆文件 | S–M |
+
+## 建议的顺序
+
+1. **A 全部**（bug，约 19 项，多数 S）。其中 A4、A5 是继续闭包 C2 的前提。
+2. **B 的检查类**：B2（属性和常开检查）、B3（ABI 常量单一来源）、B5（checkmark）、B10、B16、C1（死代码）。这些让后面的改动出错时立即暴露。
+3. **B 的结构类**：B1 → B8 → B7（指针类型化、带类型分配、精确帧），B4、B6、B11、B12、B13；然后出 release v0.0.8，让 std 可以依赖新的编译器功能。
+4. **C、D 的基础设施**：C2、D1、D2、D4，然后 C3（去掉内存桥）→ C4 → C5 → C6、C7。
+5. 闭包上栈 C2、C3（docs/closures.md）在第 1 步之后即可继续，也可以排在第 4 步之后。
+6. **E、F、G、H** 按需要排，其中 F1（生成器）、F3、G1、G2、H1、H2 收益最大。
+
+审查的原始报告（按区域）在 `~/.navi-wip/audit/`。
