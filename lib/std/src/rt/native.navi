@@ -1,9 +1,8 @@
-//! Native implementations of the runtime intrinsics, used by the native
-//! backends (the interpreter implements the intrinsics in Go). The code
-//! generator calls the function with the intrinsic's name; the simple ones
-//! (size_of, slice and pointer primitives) are generated inline instead.
-//!
-//! Single-threaded for now (green threads arrive in M6).
+//! The runtime's entry points for generated code (allocation, the write
+//! barrier, panics, defers, catch_unwind) and the intrinsics the code
+//! generator does not expand inline (it calls the function of the same
+//! name here: crate::codegen::is_inline lists the others), with the OS
+//! calls they need.
 
 #[cfg(not(any(target_os = "windows", target_os = "js")))]
 extern "C" {
@@ -14,8 +13,7 @@ extern "C" {
 // js-wasm32: the runtime's C library (docs/wasm.md).
 #[cfg(target_os = "js")]
 use crate::rt::js::{
-    c_exit, c_write, calloc, ceil, closedir, fclose, floor, fopen, fread, free, fwrite, getenv,
-    memmove, mkdir, opendir, realloc, remove, round, sqrt, system, trunc,
+    c_exit, c_write, calloc, ceil, floor, free, getenv, memmove, realloc, round, sqrt, trunc,
 };
 
 #[cfg(target_os = "windows")]
@@ -35,64 +33,10 @@ extern "C" {
     fn free(p: *mut u8);
 }
 
-pub fn alloc(size: usize, align: usize) -> *mut u8 {
-    crate::rt::gc::alloc(size, false)
-}
-
-pub fn alloc_array<T>(n: usize) -> *mut T {
-    crate::rt::gc::alloc(
-        n * crate::intrinsics::size_of::<T>(),
-        !crate::rt::has_pointers::<T>(),
-    ) as *mut T
-}
-
 /// Allocation entry point of generated code (cells, closure environments,
 /// defer records).
 pub fn gc_alloc(size: usize, noscan: bool) -> *mut u8 {
     crate::rt::gc::alloc(size, noscan)
-}
-
-/// scan_heap for a compiler that does not generate it (a bootstrap).
-pub fn scan_heap(
-    p: usize,
-    hi: usize,
-    index: usize,
-    nidx: usize,
-    limit: usize,
-    offs: usize,
-) -> usize {
-    let _ = (index, nidx, offs);
-    let mut a = p;
-    while a + 8 <= hi {
-        let w = unsafe { *(a as *const usize) };
-        a += 8;
-        if crate::rt::gc::unmarked_at(w, limit) {
-            return a;
-        }
-    }
-    0
-}
-
-/// scan_heap_bits for a compiler that does not generate it (a bootstrap).
-pub fn scan_heap_bits(
-    p: usize,
-    m0: usize,
-    index: usize,
-    nidx: usize,
-    limit: usize,
-    offs: usize,
-) -> usize {
-    let _ = (index, nidx, offs);
-    let mut m = m0;
-    let mut a = p;
-    while m != 0 {
-        if m & 1 != 0 && crate::rt::gc::unmarked_at(unsafe { *(a as *const usize) }, limit) {
-            return a + 8;
-        }
-        m = m >> 1;
-        a += 8;
-    }
-    0
 }
 
 /// Allocation entry point of generated code for values whose pointer words
@@ -892,32 +836,6 @@ pub fn fmt_float(x: f64, prec: usize, has_prec: bool, style: u8, buf: *mut u8) -
 #[nonblocking]
 extern "C" {
     fn getenv(name: *const u8) -> *const u8;
-    fn fopen(path: *const u8, mode: *const u8) -> *mut u8;
-    fn fclose(f: *mut u8) -> i32;
-    fn remove(path: *const u8) -> i32;
-}
-// May block: calls count the G as blocked (see sched::enter_blocked).
-#[cfg(not(target_os = "js"))]
-extern "C" {
-    fn system(cmd: *const u8) -> i32;
-    fn fread(buf: *mut u8, size: usize, n: usize, f: *mut u8) -> usize;
-    fn fwrite(buf: *const u8, size: usize, n: usize, f: *mut u8) -> usize;
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "js")))]
-#[nonblocking]
-extern "C" {
-    fn opendir(path: *const u8) -> *mut u8;
-    fn closedir(d: *mut u8) -> i32;
-    fn mkdir(path: *const u8, mode: u32) -> i32;
-}
-
-#[cfg(target_os = "windows")]
-#[nonblocking]
-extern "C" {
-    fn GetFileAttributesA(path: *const u8) -> u32;
-    #[link_name = "_mkdir"]
-    fn mkdir_win(path: *const u8) -> i32;
 }
 
 static mut ARGC: usize = 0;
@@ -1145,100 +1063,6 @@ pub fn getenv_c(name: &[u8]) -> Option<&str> {
     } else {
         Some(from_cstr(p))
     }
-}
-
-pub fn os_system(cmd: &str) -> i32 {
-    let c = cstr(cmd);
-    let status = unsafe { system(c) };
-    exit_code(status)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn exit_code(status: i32) -> i32 {
-    // The wait status: exit code in bits 8-15, or the signal.
-    if status & 127 == 0 {
-        (status >> 8) & 255
-    } else {
-        128 + (status & 127)
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn exit_code(status: i32) -> i32 {
-    status
-}
-
-pub fn fs_open(path: &str, mode: u8) -> usize {
-    let m = if mode == 0 {
-        "rb\0"
-    } else if mode == 1 {
-        "wb\0"
-    } else {
-        "ab\0"
-    };
-    unsafe { fopen(cstr(path), m.as_ptr()) as usize }
-}
-
-pub fn fs_read(h: usize, buf: *mut u8, n: usize) -> usize {
-    let r = unsafe { fread(buf, 1, n, h as *mut u8) };
-    r
-}
-
-pub fn fs_write(h: usize, buf: *const u8, n: usize) -> usize {
-    let r = unsafe { fwrite(buf, 1, n, h as *mut u8) };
-    r
-}
-
-pub fn fs_close(h: usize) {
-    unsafe {
-        fclose(h as *mut u8);
-    }
-}
-
-pub fn fs_remove(path: &str) -> bool {
-    unsafe { remove(cstr(path)) == 0 }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn fs_kind(path: &str) -> u8 {
-    let c = cstr(path);
-    let d = unsafe { opendir(c) };
-    if d as usize != 0 {
-        unsafe {
-            closedir(d);
-        }
-        return 2;
-    }
-    let f = unsafe { fopen(c, "rb\0".as_ptr()) };
-    if f as usize != 0 {
-        unsafe {
-            fclose(f);
-        }
-        return 1;
-    }
-    0
-}
-
-#[cfg(target_os = "windows")]
-pub fn fs_kind(path: &str) -> u8 {
-    let a = unsafe { GetFileAttributesA(cstr(path)) };
-    if a == 4294967295 {
-        0
-    } else if a & 16 != 0 {
-        2
-    } else {
-        1
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn fs_mkdir(path: &str) -> bool {
-    unsafe { mkdir(cstr(path), 511) == 0 }
-}
-
-#[cfg(target_os = "windows")]
-pub fn fs_mkdir(path: &str) -> bool {
-    unsafe { mkdir_win(cstr(path)) == 0 }
 }
 
 /// a + b + carry and the carry out: the add_carry intrinsic of compilers
