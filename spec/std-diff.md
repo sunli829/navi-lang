@@ -176,6 +176,9 @@ Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std�
 | 读取响应 | reqwest `text()` / `bytes()` / `json()` | 相同（按值接收）；`json::<T>()` 用 `std::json` | — |
 | 构造响应（服务端） | tiny_http `Response::from_string` 等 | `Response::from_string`、`from_html`、`from_json(&x)`、`from_body`、`error(status, msg)`（同 Go 的 `http.Error`）、`redirect`；链式修改用 `with_status`、`with_header`、`with_body` | `text`/`json` 已经是读取方法 |
 | 连接复用 | 响应 drop 时归还连接 | 响应体读到结尾时归还；没读完的响应占着它的连接，下一个请求开新连接 | 没有 Drop |
+| `http::get` / `http::post` | reqwest `blocking::get` 每次新建 `Client` | 共用一个默认 `Client`（同 Go 的 `DefaultClient`），连接复用 | 每次新建会留下打开的连接 |
+| 空闲连接 | `Client` drop 时关闭；`pool_idle_timeout` 默认 90 秒 | `pool_idle_timeout` 相同（下次取用或归还连接时关掉超时的）；另有 `Client::close_idle_connections()`（同 Go） | 没有 Drop |
+| 复用的连接上请求失败 | 重发（hyper：请求未写出时） | 只重发可重放的请求：幂等方法（GET、HEAD、OPTIONS、TRACE、PUT、DELETE）或带 `Idempotency-Key`，且 body 可以再发（同 Go 的 `shouldRetryRequest`）；超时不重发 | POST 可能已被服务端处理 |
 | 客户端超时 | reqwest `timeout` 是整个请求的时限 | 每次连接、读、写各自的时限 | 简化 |
 | 服务端 | Go `http.Handler` 接口 | 处理函数是 `fn(&mut Request) -> Response`；每个连接一个绿色线程；`Router::handle` 自己也是这种函数，用闭包 `\|req\| r.handle(req)` 传给 `Server::serve` | 没有 `Fn` trait |
 | 处理函数 panic | Go 的服务器恢复 panic，只断开这个连接 | 结束整个程序 | 还没有 `catch_unwind` |

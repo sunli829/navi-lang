@@ -1,0 +1,148 @@
+// The HTTP/1 client's connections: http::get and http::post share one
+// client (its connections reused), idle connections are closed after
+// pool_idle_timeout or by close_idle_connections, and a request that fails
+// on a reused connection is sent again only if it is replayable (a POST the
+// server may have acted on is not).
+use std::http::{self, Client};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+// A request's method and path, or None at the end of the stream.
+fn read_request(s: &mut TcpStream) -> Option<(String, String)> {
+    let mut head: Vec<u8> = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match s.read(&mut b) {
+            Ok(1) => head.push(b[0]),
+            _ => return None,
+        }
+    }
+    let text = String::from_utf8(head).unwrap();
+    let mut len = 0usize;
+    for line in text.lines() {
+        let l = line.to_ascii_lowercase();
+        if l.starts_with("content-length:") {
+            len = l[15..].trim().parse::<usize>().unwrap();
+        }
+    }
+    let mut body: Vec<u8> = Vec::new();
+    body.resize(len, 0);
+    s.read_exact(&mut body).unwrap();
+    let first = text.lines().next().unwrap().to_string();
+    let parts: Vec<&str> = first.split(' ').collect();
+    Some((parts[0].to_string(), parts[1].to_string()))
+}
+
+struct Counts {
+    conns: AtomicUsize,
+    closed: AtomicUsize,
+    posts: AtomicUsize,
+    // The request number (from 1) after which the server closes the
+    // connection without answering (0: none).
+    drop_at: AtomicUsize,
+    requests: AtomicUsize,
+}
+
+// A server answering "ok" on keep-alive connections.
+fn server(c: &Counts) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(|| {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            c.conns.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(|| {
+                loop {
+                    match read_request(&mut s) {
+                        Some((m, _)) => {
+                            if m == "POST" {
+                                c.posts.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let n = c.requests.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == c.drop_at.load(Ordering::SeqCst) {
+                                s.shutdown(std::net::Shutdown::Both).unwrap();
+                                break;
+                            }
+                            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+                        }
+                        None => {
+                            c.closed.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn counts() -> &Counts {
+    &Counts {
+        conns: AtomicUsize::new(0),
+        closed: AtomicUsize::new(0),
+        posts: AtomicUsize::new(0),
+        drop_at: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+    }
+}
+
+fn wait_for(a: &AtomicUsize, n: usize) -> bool {
+    let mut k = 0;
+    while k < 200 {
+        if a.load(Ordering::SeqCst) >= n {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        k += 1;
+    }
+    false
+}
+
+#[test]
+fn get_and_post_share_a_client() {
+    let c = counts();
+    let base = `http://127.0.0.1:${server(c)}`.to_string();
+    assert_eq(http::get(base.as_str()).unwrap().text().unwrap(), "ok");
+    assert_eq(http::get(base.as_str()).unwrap().text().unwrap(), "ok");
+    assert_eq(http::post(base.as_str(), "x").unwrap().text().unwrap(), "ok");
+    assert_eq(c.conns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn idle_connections_are_closed() {
+    let c = counts();
+    let base = `http://127.0.0.1:${server(c)}`.to_string();
+    let client = Client::builder()
+        .pool_idle_timeout(Some(Duration::from_millis(50)))
+        .build()
+        .unwrap();
+    assert_eq(client.get(base.as_str()).send().unwrap().text().unwrap(), "ok");
+    std::thread::sleep(Duration::from_millis(120));
+    // Past the timeout: a new connection, the old one closed.
+    assert_eq(client.get(base.as_str()).send().unwrap().text().unwrap(), "ok");
+    assert_eq(c.conns.load(Ordering::SeqCst), 2);
+    assert(wait_for(&c.closed, 1));
+    client.close_idle_connections();
+    assert(wait_for(&c.closed, 2));
+}
+
+#[test]
+fn only_replayable_requests_are_sent_again() {
+    let c = counts();
+    let base = `http://127.0.0.1:${server(c)}`.to_string();
+    let client = Client::new();
+    assert_eq(client.get(base.as_str()).send().unwrap().text().unwrap(), "ok");
+    // The server reads the POST on the pooled connection and closes it:
+    // it may have acted on it, so the client does not send it again.
+    c.drop_at.store(2, Ordering::SeqCst);
+    assert(client.post(base.as_str()).body("data").send().is_err());
+    assert_eq(c.posts.load(Ordering::SeqCst), 1);
+    // A GET in the same case is sent again on a new connection.
+    assert_eq(client.get(base.as_str()).send().unwrap().text().unwrap(), "ok");
+    c.drop_at.store(4, Ordering::SeqCst);
+    assert_eq(client.get(base.as_str()).send().unwrap().text().unwrap(), "ok");
+    assert_eq(c.requests.load(Ordering::SeqCst), 5);
+}

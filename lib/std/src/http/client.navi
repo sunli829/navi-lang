@@ -11,7 +11,7 @@ use crate::{
     },
     io::{self, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
     tls::{Certificate, TlsConnector},
     url::Url,
@@ -55,12 +55,12 @@ impl IntoUrl for &Url {
     }
 }
 
-/// Sends a `GET` request to `url` with a new [`Client`].
+/// Sends a `GET` request to `url` with a default [`Client`].
 ///
-/// This is a shortcut for `Client::new().get(url).send()`. A program that
-/// sends several requests should make one [`Client`] and reuse it: it
-/// keeps its connections open between requests, and this function makes
-/// a new one each time.
+/// This is a shortcut for `get(url).send()` on a client that `get` and
+/// [`post`] share (as Go's `http.Get` and `DefaultClient`): their
+/// connections are reused and closed after idling 90 seconds. A program
+/// that needs other settings makes its own [`Client`].
 ///
 /// # Errors
 ///
@@ -79,12 +79,13 @@ impl IntoUrl for &Url {
 /// # }
 /// ```
 pub fn get<U: IntoUrl>(url: U) -> Result<Response, Error> {
-    Client::new().get(url).send()
+    LazyLock::force(&DEFAULT).get(url).send()
 }
 
-/// Sends a `POST` request with the body to `url` with a new [`Client`].
+/// Sends a `POST` request with the body to `url` with the default
+/// [`Client`] (the one [`get`] uses).
 ///
-/// This is a shortcut for `Client::new().post(url).body(body).send()`; no
+/// This is a shortcut for `post(url).body(body).send()` on that client; no
 /// `Content-Type` is set.
 ///
 /// # Errors
@@ -102,8 +103,12 @@ pub fn get<U: IntoUrl>(url: U) -> Result<Response, Error> {
 /// # }
 /// ```
 pub fn post<U: IntoUrl, B: Into<Body>>(url: U, body: B) -> Result<Response, Error> {
-    Client::new().post(url).body(body).send()
+    LazyLock::force(&DEFAULT).post(url).body(body).send()
 }
+
+// The client of get and post (as Go's DefaultClient): their connections are
+// reused, and closed after idling (a client per call left one open each).
+static DEFAULT: LazyLock<Client> = LazyLock::new(Client::new);
 
 // An idle connection.
 #[derive(Clone)]
@@ -111,6 +116,8 @@ struct Conn {
     key: String,
     stream: NetStream,
     r: &mut BufReader<NetStream>,
+    // When it was put in the pool.
+    since: Instant,
 }
 
 /// An HTTP client, to send requests with.
@@ -186,6 +193,7 @@ pub struct Client {
     user_agent: String,
     headers: HeaderMap,
     pool_max_idle: usize,
+    pool_idle_timeout: Option<Duration>,
     pool: &Pool<Conn>,
     tls_roots: Vec<Certificate>,
     tls_built_in_roots: bool,
@@ -357,6 +365,26 @@ impl ClientBuilder {
         b
     }
 
+    /// Sets how long an idle connection is kept for reuse (90 seconds by
+    /// default; `None`: until the server closes it). One idle longer is
+    /// closed when the client next takes or returns a connection.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{http::Client, time::Duration};
+    ///
+    /// let client = Client::builder()
+    ///     .pool_idle_timeout(Some(Duration::from_secs(10)))
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn pool_idle_timeout(&self, d: Option<Duration>) -> ClientBuilder {
+        let mut b = self.clone();
+        b.c.pool_idle_timeout = d;
+        b
+    }
+
     /// Adds a root certificate to trust for https, besides the system's.
     ///
     /// This lets a client talk to a server whose certificate is signed by
@@ -509,6 +537,7 @@ impl Client {
             user_agent: "navi-http/1.0".to_string(),
             headers: HeaderMap::new(),
             pool_max_idle: 32,
+            pool_idle_timeout: Some(Duration::from_secs(90)),
             pool: new_pool(),
             tls_roots: Vec::new(),
             tls_built_in_roots: true,
@@ -804,7 +833,7 @@ impl Client {
                     attempt += 1;
                     if !reused
                         || attempt > 1
-                        || req.body.as_bytes().is_none()
+                        || !replayable(req)
                         || e.kind == ErrorKind::Timeout
                     {
                         return Err(e);
@@ -914,20 +943,29 @@ impl Client {
     }
 
     fn take_idle(&self, key: &str) -> Option<Conn> {
+        let old = self.expired();
         self.pool.mu.lock();
-        defer self.pool.mu.unlock();
         let mut v = self.pool.items;
+        let mut found: Option<Conn> = None;
         let mut i = v.len();
         while i > 0 {
             i -= 1;
             if v[i].key == key {
-                return Some(v.remove(i));
+                found = Some(v.remove(i));
+                break;
             }
         }
-        None
+        self.pool.mu.unlock();
+        for c in old.iter() {
+            c.stream.close();
+        }
+        found
     }
 
     fn put_idle(&self, c: Conn) {
+        let old = self.expired();
+        let mut c = c;
+        c.since = Instant::now();
         self.pool.mu.lock();
         let kept = self.pool.items.len() < self.pool_max_idle;
         if kept {
@@ -937,6 +975,67 @@ impl Client {
         self.pool.mu.unlock();
         if !kept {
             c.stream.close();
+        }
+        for x in old.iter() {
+            x.stream.close();
+        }
+    }
+
+    // Takes out the idle connections kept longer than pool_idle_timeout
+    // (to be closed by the caller, without the lock).
+    fn expired(&self) -> Vec<Conn> {
+        let mut out: Vec<Conn> = Vec::new();
+        let limit = match self.pool_idle_timeout {
+            Some(d) => d,
+            None => return out,
+        };
+        self.pool.mu.lock();
+        defer self.pool.mu.unlock();
+        let mut v = self.pool.items;
+        let now = Instant::now();
+        let mut i = 0;
+        while i < v.len() {
+            if now.duration_since(v[i].since) >= limit {
+                out.push(v.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Closes the connections this client (and its clones) keep for reuse.
+    ///
+    /// navi has no destructor to close them when the last clone goes away:
+    /// a program done with a client can close them here (as Go's
+    /// `Client.CloseIdleConnections`); otherwise they are closed after
+    /// idling for [`ClientBuilder::pool_idle_timeout`] or by the server.
+    /// Responses still being read keep their connections.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::http::Client;
+    ///
+    /// let client = Client::new();
+    /// client.close_idle_connections();
+    /// ```
+    pub fn close_idle_connections(&self) {
+        self.pool.mu.lock();
+        let all = self.pool.items.clone();
+        let mut v = self.pool.items;
+        v.clear();
+        self.pool.mu.unlock();
+        for c in all.iter() {
+            c.stream.close();
+        }
+        // (HTTP/2 connections with streams open stay; closed ones leave
+        // the pool when it is next looked at.)
+        self.h2.mu.lock();
+        let conns = self.h2.items.clone();
+        self.h2.mu.unlock();
+        for cc in conns.iter() {
+            cc.close_if_idle();
         }
     }
 
@@ -991,6 +1090,7 @@ impl Client {
                         key: key.to_string(),
                         stream: stream.clone(),
                         r: &mut BufReader::new(stream),
+                        since: Instant::now(),
                     });
                 }
                 Err(e) => last = Some(e),
@@ -1151,6 +1251,22 @@ impl Client {
         resp.url = Some(url.clone());
         Ok(resp)
     }
+}
+
+// Whether req may be sent again after failing on a reused connection (the
+// server may have acted on it: as Go's, only for idempotent methods or
+// with an idempotency key, and a body that can be sent again).
+fn replayable(req: &Request) -> bool {
+    let m = req.method.clone();
+    let idempotent = m == Method::GET
+        || m == Method::HEAD
+        || m == Method::OPTIONS
+        || m == Method::TRACE
+        || m == Method::PUT
+        || m == Method::DELETE
+        || req.headers.contains_key("idempotency-key")
+        || req.headers.contains_key("x-idempotency-key");
+    idempotent && req.body.as_bytes().is_some()
 }
 
 // "HTTP/1.1 200 OK" -> (version, code).
