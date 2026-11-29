@@ -5,7 +5,8 @@
 use crate::{
     io,
     net::ip::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    rt::netpoll::{self, PollDesc},
+    rt::netpoll,
+    sys::{EAGAIN, EINTR, Polled, errno, from_cstr, poll_close, poll_open},
 };
 
 #[nonblocking]
@@ -29,34 +30,10 @@ extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn freeaddrinfo(res: usize);
     fn gai_strerror(code: i32) -> *const u8;
-    fn strerror(code: i32) -> *const u8;
-    fn strlen(s: *const u8) -> usize;
 }
 // May block: calls count the G as blocked (see sched::enter_blocked).
 extern "C" {
     fn getaddrinfo(node: *const u8, service: *const u8, hints: *const u8, res: *mut usize) -> i32;
-}
-
-#[cfg(target_os = "macos")]
-#[nonblocking]
-extern "C" {
-    fn __error() -> *mut i32;
-}
-
-#[cfg(target_os = "linux")]
-#[nonblocking]
-extern "C" {
-    fn __errno_location() -> *mut i32;
-}
-
-#[cfg(target_os = "macos")]
-fn errno() -> i32 {
-    unsafe { *__error() }
-}
-
-#[cfg(target_os = "linux")]
-fn errno() -> i32 {
-    unsafe { *__errno_location() }
 }
 
 pub const SOCK_STREAM: i32 = 1;
@@ -83,10 +60,6 @@ pub const SO_BROADCAST: i32 = 0x20;
 #[cfg(target_os = "linux")]
 pub const SO_BROADCAST: i32 = 6;
 #[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 4;
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0x800;
-#[cfg(target_os = "macos")]
 const SEND_FLAGS: i32 = 0;
 // MSG_NOSIGNAL: a closed peer is an error, not SIGPIPE.
 #[cfg(target_os = "linux")]
@@ -100,25 +73,9 @@ pub const IP_TTL: i32 = 4;
 pub const IP_TTL: i32 = 2;
 
 #[cfg(target_os = "macos")]
-const EAGAIN: i32 = 35;
-#[cfg(target_os = "linux")]
-const EAGAIN: i32 = 11;
-#[cfg(target_os = "macos")]
 const EINPROGRESS: i32 = 36;
 #[cfg(target_os = "linux")]
 const EINPROGRESS: i32 = 115;
-const EINTR: i32 = 4;
-
-fn cstr_owned(s: &str) -> Vec<u8> {
-    let mut v = s.as_bytes().to_vec();
-    v.push(0);
-    v
-}
-
-fn c_message(p: *const u8) -> String {
-    let n = unsafe { strlen(p) };
-    String::from_utf8_lossy(crate::rt::slice_from_raw(p, n)).to_string()
-}
 
 /// The io::Error of a C error number.
 pub fn os_error(e: i32) -> io::Error {
@@ -140,7 +97,7 @@ fn closed() -> io::Error {
 /// A socket and its timeouts (shared by the copies of a TcpStream etc.).
 pub struct Socket {
     pub fd: i32,
-    pd: *mut PollDesc,
+    poll: &mut Polled,
     /// Read and write timeouts in nanoseconds (0: none).
     pub rto: u64,
     pub wto: u64,
@@ -167,21 +124,22 @@ pub fn new_socket(a: &SocketAddr, ty: i32) -> io::Result<&mut Socket> {
 fn wrap(fd: i32) -> io::Result<&mut Socket> {
     unsafe {
         fcntl(fd, 2, 1); // F_SETFD, FD_CLOEXEC
-        let fl = fcntl(fd, 3); // F_GETFL
-        fcntl(fd, 4, fl | O_NONBLOCK); // F_SETFL
     }
     no_sigpipe(fd);
-    let pd = netpoll::open(fd);
-    if pd as usize == 0 {
-        let e = last_error();
-        unsafe {
-            close(fd);
+    // (Non-blocking, in the poller.)
+    let poll = match poll_open(fd as i64) {
+        Some(p) => p,
+        None => {
+            let e = last_error();
+            unsafe {
+                close(fd);
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
     Ok(&mut Socket {
         fd,
-        pd,
+        poll,
         rto: 0,
         wto: 0,
         state: 0,
@@ -321,7 +279,7 @@ impl Socket {
         if self.is_closed() {
             return Err(closed());
         }
-        let r = netpoll::wait(self.pd, write, dl);
+        let r = self.poll.wait(write, dl);
         if r == netpoll::TIMED_OUT {
             return Err(timed_out());
         }
@@ -684,7 +642,7 @@ impl Socket {
                 break;
             }
         }
-        netpoll::close(self.pd);
+        poll_close(self.poll);
         self.decref();
     }
 }
@@ -693,7 +651,7 @@ impl Socket {
 /// getaddrinfo, a blocking call).
 pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let mut out: Vec<SocketAddr> = Vec::new();
-    let h = cstr_owned(host);
+    let h = crate::sys::cstring(host)?;
     let mut hints = [0u8; 48];
     hints[8] = SOCK_STREAM as u8; // ai_socktype
     let mut res = 0usize;
@@ -707,7 +665,7 @@ pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     };
     if rc != 0 {
         return Err(io::Error::other(
-            `failed to lookup address information: ${c_message(unsafe { gai_strerror(rc) })}`
+            `failed to lookup address information: ${from_cstr(unsafe { gai_strerror(rc) })}`
                 .to_string()
                 .as_str(),
         ));
