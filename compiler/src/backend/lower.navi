@@ -8,10 +8,18 @@
 //! whose word at -8 holds the dictionary), RET the address of the result
 //! slot, LOC the caller location for #[track_caller]; arguments are on the
 //! caller's stack at sp+off, each rounded up to 8 bytes (the callee sees
-//! them at FP+16+off). No register survives a call. Every MIR local lives
-//! in the frame: FP-8 context, FP-16 result slot address, FP-24 caller
-//! location, FP-32 head of the defer list, then locals, the call result
-//! buffer and the staging buffer; SP+0 is the outgoing argument area.
+//! them at FP+16+off; the SSA backend passes the first words in registers,
+//! see reg_params). Functions are made from SSA (crate::ssa, ssagen): its
+//! register allocator keeps values in the saved registers (S0 on, which
+//! calls preserve: the prologue saves those used) and the caller-saved
+//! ones between calls, the rest in frame slots. The frame: FP-8 context,
+//! FP-16 result slot address, FP-24 caller location, FP-32 head of the
+//! defer list, then the locals kept in memory (address taken, aggregates),
+//! spill slots, defer records, the call result buffer and the staging
+//! buffer; SP+0 is the outgoing argument area. What SSA does not express
+//! yet (intrinsics, closures, defers, C calls) goes through the older
+//! helpers on MIR operands, with its values stored to the frame for them
+//! (ssa_bridged).
 
 use std::{
     collections::HashMap,
@@ -940,12 +948,15 @@ impl Gen {
         self.outs.push(out);
     }
 
-    /// The layout of t (cached here; computed under the lock).
+    /// The layout of t (cached here; computed under the lock: the
+    /// workers share the plan's Computer and its caches).
     pub fn lay_of(&mut self, t: &Type) -> &mut Layout {
         if let Some(l) = self.lays.get(&t.id) {
             return *l;
         }
+        self.lock.lock();
         let l = self.lay.of(t);
+        self.lock.unlock();
         self.lays.insert(t.id, l);
         l
     }
@@ -955,7 +966,9 @@ impl Gen {
         if let Some(r) = self.ftypes.get(&k) {
             return *r;
         }
+        self.lock.lock();
         let r = self.lay.field_types(t, variant);
+        self.lock.unlock();
         self.ftypes.insert(k, r);
         r
     }
@@ -1281,7 +1294,7 @@ impl Gen {
         // Locations: { file: &str, line: u32, col: u32 }.
         let loc_def = self.p.info.lang_def("Location").unwrap();
         let loc_ty = self.p.info.ctx.adt(loc_def, Vec::new());
-        let ll = self.lay.of(loc_ty);
+        let ll = self.lay_of(loc_ty);
         let mut li = 0;
         while li < self.loc_list.len() {
             let l = &self.loc_list[li];
@@ -1379,7 +1392,7 @@ impl Gen {
         }
         for d in self.p.statics.iter() {
             let ty = self.p.info.consts[&d.id].ty;
-            let l = self.lay.of(ty);
+            let l = self.lay_of(ty);
             let size = if l.size > 0 { l.size } else { 8 };
             let sym = self.statics[&d.id].clone();
             self.o.define(sym.as_str(), obj::DATA, 8, false);
@@ -1533,7 +1546,7 @@ impl Gen {
                 continue;
             }
             let t = d.ty;
-            let l = self.lay.of(t);
+            let l = self.lay_of(t);
             let name = `${t}`.to_string();
             let mut buf = zeros(40);
             put_u64(&mut buf, 0, self.desc_kind(t));
@@ -1973,15 +1986,12 @@ impl Gen {
             f,
             ltypes: Vec::new(),
             loff: Vec::new(),
-            blocks: Vec::new(),
             res_off: 0,
             asm_ret: -1,
             nfixed: -1,
             tmp_off: 0,
             stubs: HashMap::new(),
             stub_list: Vec::new(),
-            preg: Vec::new(),
-            preg2: Vec::new(),
             saved: Vec::new(),
             concs: HashMap::new(),
             frame: 0,
@@ -2061,7 +2071,6 @@ pub struct FnGen {
     pub ltypes: Vec<&Type>,
     /// FP-relative offsets of locals.
     loff: Vec<i64>,
-    blocks: Vec<Label>,
     /// The call result buffer.
     res_off: i64,
     /// The local an #[asm] call being made writes its result to (-1: the
@@ -2074,11 +2083,6 @@ pub struct FnGen {
     tmp_off: i64,
     stubs: HashMap<String, Label>,
     stub_list: Vec<Stub>,
-    /// The register of each local kept in one (-1: in the frame).
-    preg: Vec<i64>,
-    /// The second register of a promoted fat pointer (its length or
-    /// vtable), or -1.
-    preg2: Vec<i64>,
     /// The saved registers used, with their save slots.
     saved: Vec<(Reg, i64)>,
     /// conc's results, by type id.
@@ -2231,33 +2235,6 @@ impl FnGen {
 
     fn local_addr(&mut self, r: Reg, l: usize) {
         self.m.addr_of(r, FP, self.loff[l]);
-    }
-
-    /// The register holding local l as a whole value, if promoted.
-    fn promoted(&self, pl: &Place) -> Option<Reg> {
-        if pl.proj.len() == 0 && self.preg[pl.local] >= 0 {
-            return Some(self.preg[pl.local] as Reg);
-        }
-        None
-    }
-
-    /// The second register of a promoted fat pointer local.
-    fn promoted2(&self, pl: &Place) -> Option<Reg> {
-        if pl.proj.len() == 0 && self.preg2[pl.local] >= 0 {
-            return Some(self.preg2[pl.local] as Reg);
-        }
-        None
-    }
-
-    /// Stores a promoted local's registers (one or two words) at base + off.
-    fn store_promoted(&mut self, pl: &Place, size: i64, base: Reg, off: i64) {
-        let pr = self.promoted(pl).unwrap();
-        if let Some(p2) = self.promoted2(pl) {
-            self.m.store(8, pr, base, off);
-            self.m.store(8, p2, base, off + 8);
-        } else {
-            self.m.store(size, pr, base, off);
-        }
     }
 
     /// The function's stack map (for moving stacks; Go's stack maps, with
@@ -2484,26 +2461,12 @@ impl FnGen {
         let mut off = self.loff[pl.local];
         let mut ty = self.ltypes[pl.local];
         let mut variant = -1i64;
-        let mut first = true;
         let mut pi = 0;
         for pr in pl.proj.iter() {
             pi += 1;
             // The metadata of an unsized place (in RM) is needed only where
             // the place ends.
             let last = pi == pl.proj.len();
-            if first && self.preg[pl.local] >= 0 {
-                // A promoted pointer: its register is the base (and a fat
-                // one's second register the metadata).
-                first = false;
-                base = self.preg[pl.local] as Reg;
-                off = 0;
-                ty = self.reveal(ty.el());
-                if last && self.preg2[pl.local] >= 0 {
-                    m.mov(RM, self.preg2[pl.local] as Reg);
-                }
-                continue;
-            }
-            first = false;
             match pr.kind {
                 mir::P_DEREF => {
                     let elem = self.reveal(ty.el());
@@ -2534,12 +2497,8 @@ impl FnGen {
                         self.materialize(base, off);
                         RA
                     };
-                    let ix = if self.preg[pr.index] >= 0 {
-                        self.preg[pr.index] as Reg
-                    } else {
-                        m.load(8, I1, FP, self.loff[pr.index]);
-                        I1
-                    };
+                    m.load(8, I1, FP, self.loff[pr.index]);
+                    let ix = I1;
                     let es = self.size(elem);
                     if es == 1 || es == 2 || es == 4 || es == 8 {
                         m.add_scaled(
@@ -2566,9 +2525,6 @@ impl FnGen {
                 }
             }
         }
-        if pl.proj.len() == 0 && self.preg[pl.local] >= 0 {
-            panic(`lower: address of promoted local _${pl.local} in ${self.f.name}`);
-        }
         (base, off, ty)
     }
 
@@ -2581,14 +2537,6 @@ impl FnGen {
         } else {
             self.m.addr_of(RA, base, off);
         }
-    }
-
-    /// Computes the address of a place into RA (and the metadata of an
-    /// unsized place into RM). Clobbers I1, I2.
-    fn place(&mut self, pl: &Place) -> &Type {
-        let (b, o, ty) = self.place_addr(pl);
-        self.materialize(b, o);
-        ty
     }
 
     // --- Operands ------------------------------------------------------------
@@ -2623,10 +2571,6 @@ impl FnGen {
     fn load_scalar(&mut self, op: &Operand, r: Reg) -> Option<&Type> {
         let m = self.m;
         if op.kind == mir::OP_COPY {
-            if let Some(pr) = self.promoted(&op.place) {
-                m.mov(r, pr);
-                return Some(self.ltypes[op.place.local]);
-            }
             let (b, o, ty) = self.place_addr(&op.place);
             let mut size = self.size(ty);
             if size > 8 {
@@ -2699,14 +2643,8 @@ impl FnGen {
         ty
     }
 
-    /// The register holding a scalar operand: its local's register when
-    /// promoted, else scratch with the value loaded.
+    /// A scalar operand loaded into scratch (returned).
     fn opreg(&mut self, op: &Operand, scratch: Reg) -> Reg {
-        if op.kind == mir::OP_COPY {
-            if let Some(pr) = self.promoted(&op.place) {
-                return pr;
-            }
-        }
         self.load_scalar(op, scratch);
         scratch
     }
@@ -2719,11 +2657,6 @@ impl FnGen {
             return;
         }
         if op.kind == mir::OP_COPY {
-            if let Some(p2) = self.promoted2(&op.place) {
-                m.mov(V1, self.preg[op.place.local] as Reg);
-                m.mov(V2, p2);
-                return;
-            }
             let (b, o, _) = self.place_addr(&op.place);
             m.load(8, V1, b, o);
             m.load(8, V2, b, o + 8);
@@ -2905,10 +2838,6 @@ impl FnGen {
             return;
         }
         if op.kind == mir::OP_COPY {
-            if self.promoted(&op.place).is_some() {
-                self.store_promoted(&op.place, size, dst, off);
-                return;
-            }
             let (b, o, _) = self.place_addr(&op.place);
             self.copy_mem(dst, off, b, o, size);
             return;
@@ -4171,8 +4100,6 @@ impl FnGen {
             let l = self.ltypes.len();
             self.ltypes.push(t);
             self.loff.push(at);
-            self.preg.push(-1);
-            self.preg2.push(-1);
             out.push(mir::copy(mir::local_place(l)));
         }
         out
@@ -4410,13 +4337,6 @@ impl FnGen {
             None
         };
         let al = self.ssa_alloc;
-        // The old helpers look for promoted locals: none here.
-        let mut li = 0;
-        while li < f.locals.len() {
-            self.preg.push(-1);
-            self.preg2.push(-1);
-            li += 1;
-        }
         let mut bridge = 0i64;
         for b in sf.blocks.iter() {
             for v in b.values.iter() {
@@ -6570,8 +6490,6 @@ impl FnGen {
     }
 }
 
-/// Whether arm64 code for v leaves the flags alone (no compares, checks or
-/// calls): loads, stores, addresses, moves and unchecked integer ops.
 // By block: how many loops hold it (a loop: the blocks reaching a back
 // edge's source without passing its header, which dominates the source).
 fn loop_depths(f: &crate::ssa::Func) -> Vec<i32> {
@@ -6621,6 +6539,8 @@ fn loop_depths(f: &crate::ssa::Func) -> Vec<i32> {
     depth
 }
 
+/// Whether arm64 code for v leaves the flags alone (no compares, checks or
+/// calls): loads, stores, addresses, moves and unchecked integer ops.
 fn keeps_flags_arm64(v: &crate::ssa::Value) -> bool {
     match v.op {
         crate::ssa::OP_LOAD
