@@ -563,11 +563,24 @@ impl<S: Read + Write> Read for TlsStream<S> {
         if buf.len() == 0 {
             return Ok(0);
         }
+        if let Some(e) = &self.conn.read_err {
+            return Err(e.clone());
+        }
         while self.conn.app_pos >= self.conn.app.len() {
             if self.conn.eof {
                 return Ok(0);
             }
-            self.conn.read_app(&mut self.stream)?;
+            if let Err(e) = self.conn.read_app(&mut self.stream) {
+                let k = e.kind();
+                let between = !self.conn.mid_record
+                    && (k == io::ErrorKind::TimedOut
+                        || k == io::ErrorKind::WouldBlock
+                        || k == io::ErrorKind::Interrupted);
+                if !between {
+                    self.conn.read_err = Some(e.clone());
+                }
+                return Err(e);
+            }
         }
         let n = crate::cmp::min(buf.len(), self.conn.app.len() - self.conn.app_pos);
         buf[..n].copy_from_slice(&self.conn.app[self.conn.app_pos..self.conn.app_pos + n]);
@@ -584,11 +597,18 @@ impl<S: Read + Write> TlsStream<S> {
                 "tls: write after shutdown",
             ));
         }
+        if let Some(e) = &self.conn.write_err {
+            return Err(e.clone());
+        }
         let mut at = 0;
         while at < buf.len() {
             let end = crate::cmp::min(buf.len(), at + MAX_PLAINTEXT);
-            self.conn
-                .write_record(&mut self.stream, APPLICATION_DATA, &buf[at..end])?;
+            if let Err(e) = self.conn
+                .write_record(&mut self.stream, APPLICATION_DATA, &buf[at..end])
+            {
+                self.conn.write_err = Some(e.clone());
+                return Err(e);
+            }
             at = end;
         }
         Ok(buf.len())
@@ -729,6 +749,14 @@ struct Conn {
     /// Held by a write after the handshake (as Go's Conn.out): a reader
     /// answering a key update writes too, while another thread may.
     out: crate::sync::Mutex,
+    // Errors that end each direction (as Go's in.err and out.err): a
+    // write that failed may have sent part of a record, a read that failed
+    // inside a record lost its start; only a read timing out between
+    // records may go on.
+    read_err: Option<io::Error>,
+    write_err: Option<io::Error>,
+    // Bytes of the record being read have come (read_record).
+    mid_record: bool,
 }
 
 fn alert_name(code: u8) -> &str {
@@ -783,6 +811,9 @@ impl Conn {
             cache_key: String::new(),
             resumed: false,
             out: crate::sync::Mutex::new(),
+            read_err: None,
+            write_err: None,
+            mid_record: false,
         }
     }
 
@@ -875,6 +906,7 @@ impl Conn {
     // Reads one record: its content type and (decrypted) contents.
     fn read_record<S: Read>(&mut self, s: &mut S) -> Result<(u8, Vec<u8>), Error> {
         loop {
+            self.mid_record = false;
             let mut hdr = [0u8; 5];
             let n = loop {
                 match s.read(&mut hdr) {
@@ -891,6 +923,7 @@ impl Conn {
                 e.eof = true;
                 return Err(e);
             }
+            self.mid_record = true;
             read_full(s, &mut hdr[n..])?;
             let len = ((hdr[3] as usize) << 8) | (hdr[4] as usize);
             if hdr[1] != 3 {
@@ -904,6 +937,9 @@ impl Conn {
             let mut body: Vec<u8> = Vec::new();
             body.resize(len, 0);
             read_full(s, body.as_mut_slice())?;
+            // (All of it read: an error from here on is not the
+            // transport's.)
+            self.mid_record = false;
             let kind = hdr[0];
             // (Middlebox compatibility: change_cipher_spec records are
             // dropped during the handshake.)
