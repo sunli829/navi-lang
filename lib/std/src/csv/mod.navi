@@ -215,6 +215,10 @@ impl Position {
 /// with UTF-8 fields. A record read from a [`Reader`] also carries its
 /// [`Position`].
 ///
+/// As in the crate, the fields are kept one after another in one buffer,
+/// with where each one ends: reading a record into a record that was read
+/// into before (see [`Reader::read_byte_record`]) reuses its memory.
+///
 /// # Examples
 ///
 /// ```
@@ -230,7 +234,10 @@ impl Position {
 /// ```
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct ByteRecord {
-    fields: Vec<Vec<u8>>,
+    // The fields' bytes, one after another.
+    buf: Vec<u8>,
+    // Where each field ends in buf.
+    ends: Vec<usize>,
     pos: Option<Position>,
 }
 
@@ -249,14 +256,39 @@ impl ByteRecord {
         ByteRecord::default()
     }
 
+    /// Creates an empty record with room for `buffer` bytes of fields and
+    /// `fields` fields.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::with_capacity(64, 4);
+    /// record.push_field(b"a");
+    /// assert_eq(record.len(), 1);
+    /// ```
+    pub fn with_capacity(buffer: usize, fields: usize) -> ByteRecord {
+        ByteRecord {
+            buf: Vec::with_capacity(buffer),
+            ends: Vec::with_capacity(fields),
+            pos: None,
+        }
+    }
+
     /// Returns the number of fields in the record.
     pub fn len(&self) -> usize {
-        self.fields.len()
+        self.ends.len()
     }
 
     /// Returns `true` if the record has no fields.
     pub fn is_empty(&self) -> bool {
-        self.fields.len() == 0
+        self.ends.len() == 0
+    }
+
+    // Where field i starts in buf.
+    fn start(&self, i: usize) -> usize {
+        if i == 0 { 0 } else { self.ends[i - 1] }
     }
 
     /// Returns field `i` (from 0), or `None` if there is no such field.
@@ -273,8 +305,8 @@ impl ByteRecord {
     /// assert_eq(record.get(2), None);
     /// ```
     pub fn get(&self, i: usize) -> Option<&[u8]> {
-        if i < self.fields.len() {
-            Some(self.fields[i].as_slice())
+        if i < self.ends.len() {
+            Some(&self.buf[self.start(i)..self.ends[i]])
         } else {
             None
         }
@@ -294,12 +326,92 @@ impl ByteRecord {
     /// assert_eq(record.get(1), Some(&b""[..]));
     /// ```
     pub fn push_field(&mut self, f: &[u8]) {
-        self.fields.push(f.to_vec());
+        self.buf.extend_from_slice(f);
+        self.ends.push(self.buf.len());
     }
 
-    /// Removes all the fields (the position is kept).
+    /// Removes all the fields (the position is kept, and so is the memory
+    /// that held them).
     pub fn clear(&mut self) {
-        self.fields.clear();
+        self.buf.clear();
+        self.ends.clear();
+    }
+
+    /// Keeps the first `n` fields and removes the rest (nothing if the record
+    /// has `n` fields or fewer).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::new();
+    /// record.push_field(b"a");
+    /// record.push_field(b"b");
+    /// record.truncate(1);
+    /// assert_eq(record.len(), 1);
+    /// assert_eq(record.as_slice(), b"a");
+    /// ```
+    pub fn truncate(&mut self, n: usize) {
+        if n < self.ends.len() {
+            self.buf.truncate(self.start(n));
+            self.ends.truncate(n);
+        }
+    }
+
+    /// Removes the leading and trailing ASCII whitespace of every field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::csv::ByteRecord;
+    ///
+    /// let mut record = ByteRecord::new();
+    /// record.push_field(b" a ");
+    /// record.push_field(b"\tb");
+    /// record.trim();
+    /// assert_eq(record.get(0), Some(&b"a"[..]));
+    /// assert_eq(record.get(1), Some(&b"b"[..]));
+    /// ```
+    pub fn trim(&mut self) {
+        self.trim_fields(false);
+    }
+
+    // Trims every field in place: as str::trim if the fields are UTF-8
+    // (utf8, for StringRecord::trim), else as <[u8]>::trim_ascii.
+    fn trim_fields(&mut self, utf8: bool) {
+        // Fields are moved down as they are trimmed: w is where the next one
+        // goes, s where it starts (ends[i - 1] is its new end already).
+        let mut w = 0;
+        let mut s = 0;
+        let mut i = 0;
+        while i < self.ends.len() {
+            let e = self.ends[i];
+            let (from, n) = if utf8 {
+                let f = unsafe { crate::str::from_utf8_unchecked(&self.buf[s..e]) };
+                (s + f.len() - f.trim_start().len(), f.trim().len())
+            } else {
+                let f = &self.buf[s..e];
+                (
+                    s + f.len() - f.trim_ascii_start().len(),
+                    f.trim_ascii().len(),
+                )
+            };
+            // w <= from: moving the bytes down never overwrites one not yet
+            // moved.
+            if w != from {
+                let mut k = 0;
+                while k < n {
+                    self.buf[w + k] = self.buf[from + k];
+                    k += 1;
+                }
+            }
+            w += n;
+            self.ends[i] = w;
+            s = e;
+            i += 1;
+        }
+        self.buf.truncate(w);
     }
 
     /// Returns the record's position in the data it was read from, if it has
@@ -328,19 +440,17 @@ impl ByteRecord {
     /// record.push_field(b"bc");
     /// let lens: Vec<usize> = record.iter().map(|f| f.len()).collect();
     /// assert_eq(lens, Vec::from([1, 2]));
+    /// assert_eq(record.iter().next_back(), Some(&b"bc"[..]));
     /// ```
-    pub fn iter(&self) -> crate::vec::IntoIter<&[u8]> {
-        let mut v = Vec::new();
-        for f in self.fields.iter() {
-            v.push(f.as_slice());
+    pub fn iter(&self) -> ByteRecordIter {
+        ByteRecordIter {
+            rec: self,
+            front: 0,
+            back: self.ends.len(),
         }
-        v.into_iter()
     }
 
     /// Returns all the fields' bytes concatenated, without separators.
-    ///
-    /// As the crate's `ByteRecord::as_slice`, but a new `Vec` rather than a
-    /// view of the record's buffer.
     ///
     /// # Examples
     ///
@@ -350,35 +460,73 @@ impl ByteRecord {
     /// let mut record = ByteRecord::new();
     /// record.push_field(b"ab");
     /// record.push_field(b"c");
-    /// assert_eq(record.as_slice(), b"abc".to_vec());
+    /// assert_eq(record.as_slice(), b"abc");
     /// ```
-    pub fn as_slice(&self) -> Vec<u8> {
-        let mut v = Vec::new();
-        for f in self.fields.iter() {
-            v.extend_from_slice(f.as_slice());
-        }
-        v
+    pub fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
     }
 }
 
 impl Debug for ByteRecord {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let mut v: Vec<String> = Vec::new();
-        for x in self.fields.iter() {
-            v.push(String::from_utf8_lossy(x.as_slice()));
+        for x in self.iter() {
+            v.push(String::from_utf8_lossy(x));
         }
         f.write_fmt(`ByteRecord(${v:?})`)
     }
 }
 
+/// An iterator over the fields of a [`ByteRecord`].
+///
+/// It is returned by [`ByteRecord::iter`].
+pub struct ByteRecordIter {
+    rec: &ByteRecord,
+    // The fields not yet returned: front..back.
+    front: usize,
+    back: usize,
+}
+
+impl Iterator for ByteRecordIter {
+    type Item = &[u8];
+    fn next(&mut self) -> Option<&[u8]> {
+        if self.front < self.back {
+            let i = self.front;
+            self.front += 1;
+            Some(&self.rec.buf[self.rec.start(i)..self.rec.ends[i]])
+        } else {
+            None
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.back - self.front, Some(self.back - self.front))
+    }
+}
+
+impl DoubleEndedIterator for ByteRecordIter {
+    fn next_back(&mut self) -> Option<&[u8]> {
+        if self.front < self.back {
+            self.back -= 1;
+            let i = self.back;
+            Some(&self.rec.buf[self.rec.start(i)..self.rec.ends[i]])
+        } else {
+            None
+        }
+    }
+}
+
+impl ExactSizeIterator for ByteRecordIter {}
+
 /// A single CSV record of UTF-8 fields.
 ///
 /// This is what [`Reader::records`] and [`Reader::read_record`] give; a
-/// [`ByteRecord`] is the same with fields of any bytes. Fields are read
-/// with [`get`](StringRecord::get) (the crate's `&record[i]` is not
-/// available) or [`iter`](StringRecord::iter). A record can be built from a
-/// `Vec<&str>` or `Vec<String>` with `From`. A record read from a [`Reader`]
-/// also carries its [`Position`].
+/// [`ByteRecord`] is the same with fields of any bytes (and is what a
+/// `StringRecord` holds). Fields are read with [`get`](StringRecord::get)
+/// (the crate's `&record[i]` is not available) or
+/// [`iter`](StringRecord::iter). A record can be built from a `Vec<&str>` or
+/// `Vec<String>` with `From`. A record read from a [`Reader`] also carries
+/// its [`Position`].
 ///
 /// # Examples
 ///
@@ -395,8 +543,8 @@ impl Debug for ByteRecord {
 /// ```
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct StringRecord {
-    fields: Vec<String>,
-    pos: Option<Position>,
+    // Its fields are valid UTF-8, each one.
+    rec: ByteRecord,
 }
 
 impl StringRecord {
@@ -416,14 +564,22 @@ impl StringRecord {
         StringRecord::default()
     }
 
+    /// Creates an empty record with room for `buffer` bytes of fields and
+    /// `fields` fields.
+    pub fn with_capacity(buffer: usize, fields: usize) -> StringRecord {
+        StringRecord {
+            rec: ByteRecord::with_capacity(buffer, fields),
+        }
+    }
+
     /// Returns the number of fields in the record.
     pub fn len(&self) -> usize {
-        self.fields.len()
+        self.rec.len()
     }
 
     /// Returns `true` if the record has no fields.
     pub fn is_empty(&self) -> bool {
-        self.fields.len() == 0
+        self.rec.is_empty()
     }
 
     /// Returns field `i` (from 0), or `None` if there is no such field.
@@ -438,10 +594,9 @@ impl StringRecord {
     /// assert_eq(record.get(2), None);
     /// ```
     pub fn get(&self, i: usize) -> Option<&str> {
-        if i < self.fields.len() {
-            Some(self.fields[i].as_str())
-        } else {
-            None
+        match self.rec.get(i) {
+            Some(b) => Some(unsafe { crate::str::from_utf8_unchecked(b) }),
+            None => None,
         }
     }
 
@@ -458,12 +613,13 @@ impl StringRecord {
     /// assert_eq(record, StringRecord::from(Vec::from(["foo", "bar"])));
     /// ```
     pub fn push_field(&mut self, f: &str) {
-        self.fields.push(f.to_string());
+        self.rec.push_field(f.as_bytes());
     }
 
-    /// Removes all the fields (the position is kept).
+    /// Removes all the fields (the position is kept, and so is the memory
+    /// that held them).
     pub fn clear(&mut self) {
-        self.fields.clear();
+        self.rec.clear();
     }
 
     /// Keeps the first `n` fields and removes the rest (nothing if the record
@@ -479,7 +635,7 @@ impl StringRecord {
     /// assert_eq(record, StringRecord::from(Vec::from(["a"])));
     /// ```
     pub fn truncate(&mut self, n: usize) {
-        self.fields.truncate(n);
+        self.rec.truncate(n);
     }
 
     /// Returns the record's position in the data it was read from, if it has
@@ -498,15 +654,12 @@ impl StringRecord {
     /// assert_eq(pos.record(), 2);
     /// ```
     pub fn position(&self) -> Option<&Position> {
-        match &self.pos {
-            Some(p) => Some(p),
-            None => None,
-        }
+        self.rec.position()
     }
 
     /// Sets the record's position, or removes it with `None`.
     pub fn set_position(&mut self, p: Option<Position>) {
-        self.pos = p;
+        self.rec.pos = p;
     }
 
     /// Returns an iterator over the fields.
@@ -519,19 +672,15 @@ impl StringRecord {
     /// let record = StringRecord::from(Vec::from(["1", "2", "3"]));
     /// let sum: i32 = record.iter().map(|f| f.parse::<i32>().unwrap()).sum();
     /// assert_eq(sum, 6);
+    /// assert_eq(record.iter().rev().next(), Some("3"));
     /// ```
-    pub fn iter(&self) -> crate::vec::IntoIter<&str> {
-        let mut v = Vec::new();
-        for f in self.fields.iter() {
-            v.push(f.as_str());
+    pub fn iter(&self) -> StringRecordIter {
+        StringRecordIter {
+            it: self.rec.iter(),
         }
-        v.into_iter()
     }
 
     /// Returns all the fields concatenated, without separators.
-    ///
-    /// As the crate's `StringRecord::as_slice`, but a new `String` rather than
-    /// a view of the record's buffer.
     ///
     /// # Examples
     ///
@@ -541,8 +690,8 @@ impl StringRecord {
     /// let record = StringRecord::from(Vec::from(["foo", "bar"]));
     /// assert_eq(record.as_slice(), "foobar");
     /// ```
-    pub fn as_slice(&self) -> String {
-        self.fields.concat()
+    pub fn as_slice(&self) -> &str {
+        unsafe { crate::str::from_utf8_unchecked(self.rec.as_slice()) }
     }
 
     /// Removes the leading and trailing whitespace of every field.
@@ -559,14 +708,10 @@ impl StringRecord {
     /// assert_eq(record, StringRecord::from(Vec::from(["a", "b", "c"])));
     /// ```
     pub fn trim(&mut self) {
-        let mut i = 0;
-        while i < self.fields.len() {
-            self.fields[i] = self.fields[i].trim().to_string();
-            i += 1;
-        }
+        self.rec.trim_fields(true);
     }
 
-    /// Returns the record as a [`ByteRecord`] (a copy, with the same position).
+    /// Returns the record as a [`ByteRecord`] (its fields and position).
     ///
     /// # Examples
     ///
@@ -577,16 +722,26 @@ impl StringRecord {
     /// let bytes = record.as_byte_record();
     /// assert_eq(bytes.get(1), Some("é".as_bytes()));
     /// ```
-    pub fn as_byte_record(&self) -> ByteRecord {
-        let mut b = ByteRecord::new();
-        for f in self.fields.iter() {
-            b.fields.push(f.as_bytes().to_vec());
-        }
-        b.pos = self.pos.clone();
-        b
+    pub fn as_byte_record(&self) -> &ByteRecord {
+        &self.rec
     }
 
-    /// Converts a [`ByteRecord`] into a `StringRecord`, keeping its position.
+    /// Converts the record into a [`ByteRecord`] (no copy).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::csv::StringRecord;
+    ///
+    /// let bytes = StringRecord::from(Vec::from(["a"])).into_byte_record();
+    /// assert_eq(bytes.get(0), Some(&b"a"[..]));
+    /// ```
+    pub fn into_byte_record(self) -> ByteRecord {
+        self.rec
+    }
+
+    /// Converts a [`ByteRecord`] into a `StringRecord`, keeping its position
+    /// (no copy).
     ///
     /// # Errors
     ///
@@ -610,23 +765,43 @@ impl StringRecord {
     /// assert_eq(err.field(), 1);
     /// ```
     pub fn from_byte_record(b: ByteRecord) -> crate::result::Result<StringRecord, FromUtf8Error> {
-        let mut r = StringRecord::new();
-        let mut i = 0;
-        while i < b.fields.len() {
-            match crate::str::from_utf8(b.fields[i].as_slice()) {
-                Ok(s) => r.fields.push(s.to_string()),
-                Err(_) => return Err(FromUtf8Error { field: i }),
-            }
-            i += 1;
+        match utf8_field_error(&b) {
+            Some(i) => Err(FromUtf8Error { field: i }),
+            None => Ok(StringRecord { rec: b }),
         }
-        r.pos = b.pos;
-        Ok(r)
     }
+}
+
+// The first field of b that is not valid UTF-8.
+fn utf8_field_error(b: &ByteRecord) -> Option<usize> {
+    // As the crate: the whole buffer at once, then that no field ends inside
+    // a character (the byte after it is not a continuation byte).
+    if crate::str::from_utf8(b.buf.as_slice()).is_ok() {
+        let mut ok = true;
+        for e in b.ends.iter() {
+            if *e < b.buf.len() && b.buf[*e] & 0xC0 == 0x80 {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return None;
+        }
+    }
+    let mut i = 0;
+    while i < b.ends.len() {
+        if crate::str::from_utf8(&b.buf[b.start(i)..b.ends[i]]).is_err() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 impl Debug for StringRecord {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`StringRecord(${self.fields:?})`)
+        let v: Vec<&str> = self.iter().collect();
+        f.write_fmt(`StringRecord(${v:?})`)
     }
 }
 
@@ -634,7 +809,7 @@ impl From<Vec<&str>> for StringRecord {
     fn from(v: Vec<&str>) -> StringRecord {
         let mut r = StringRecord::new();
         for s in v.iter() {
-            r.fields.push(s.to_string());
+            r.push_field(s);
         }
         r
     }
@@ -642,12 +817,45 @@ impl From<Vec<&str>> for StringRecord {
 
 impl From<Vec<String>> for StringRecord {
     fn from(v: Vec<String>) -> StringRecord {
-        StringRecord {
-            fields: v,
-            pos: None,
+        let mut r = StringRecord::new();
+        for s in v.iter() {
+            r.push_field(s.as_str());
+        }
+        r
+    }
+}
+
+/// An iterator over the fields of a [`StringRecord`].
+///
+/// It is returned by [`StringRecord::iter`].
+pub struct StringRecordIter {
+    it: ByteRecordIter,
+}
+
+impl Iterator for StringRecordIter {
+    type Item = &str;
+    fn next(&mut self) -> Option<&str> {
+        match self.it.next() {
+            Some(b) => Some(unsafe { crate::str::from_utf8_unchecked(b) }),
+            None => None,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for StringRecordIter {
+    fn next_back(&mut self) -> Option<&str> {
+        match self.it.next_back() {
+            Some(b) => Some(unsafe { crate::str::from_utf8_unchecked(b) }),
+            None => None,
         }
     }
 }
+
+impl ExactSizeIterator for StringRecordIter {}
 
 /// The error of [`StringRecord::from_byte_record`]: a field is not valid
 /// UTF-8.
@@ -1347,7 +1555,7 @@ impl<R: Read> Reader<R> {
 
     // The next record's raw fields (false at the end).
     fn raw_record(&mut self, rec: &mut ByteRecord) -> Result<bool> {
-        rec.fields.clear();
+        rec.clear();
         // Blank lines and comment lines.
         loop {
             match self.peek_byte()? {
@@ -1379,13 +1587,12 @@ impl<R: Read> Reader<R> {
             line: self.line,
             record: self.record,
         });
-        let mut field: Vec<u8> = Vec::new();
         let mut state = S_START;
         loop {
             let b = match self.next_byte()? {
                 Some(b) => b,
                 None => {
-                    rec.fields.push(field);
+                    rec.ends.push(rec.buf.len());
                     break;
                 }
             };
@@ -1395,14 +1602,13 @@ impl<R: Read> Reader<R> {
                     if state == S_START && c.quoting && b == c.quote {
                         state = S_QUOTED;
                     } else if b == c.delimiter {
-                        rec.fields.push(field);
-                        field = Vec::new();
+                        rec.ends.push(rec.buf.len());
                         state = S_START;
                     } else if self.is_term(b) {
-                        rec.fields.push(field);
+                        rec.ends.push(rec.buf.len());
                         break;
                     } else {
-                        field.push(b);
+                        rec.buf.push(b);
                         state = S_FIELD;
                     }
                 }
@@ -1412,27 +1618,26 @@ impl<R: Read> Reader<R> {
                     } else if c.escape == Some(b) {
                         state = S_ESCAPE;
                     } else {
-                        field.push(b);
+                        rec.buf.push(b);
                     }
                 }
                 S_ESCAPE => {
-                    field.push(b);
+                    rec.buf.push(b);
                     state = S_QUOTED;
                 }
                 _ => {
                     // After a quote in a quoted field.
                     if c.double_quote && b == c.quote {
-                        field.push(b);
+                        rec.buf.push(b);
                         state = S_QUOTED;
                     } else if b == c.delimiter {
-                        rec.fields.push(field);
-                        field = Vec::new();
+                        rec.ends.push(rec.buf.len());
                         state = S_START;
                     } else if self.is_term(b) {
-                        rec.fields.push(field);
+                        rec.ends.push(rec.buf.len());
                         break;
                     } else {
-                        field.push(b);
+                        rec.buf.push(b);
                         state = S_FIELD;
                     }
                 }
@@ -1451,7 +1656,7 @@ impl<R: Read> Reader<R> {
             self.done = true;
             return Ok(false);
         }
-        let n = rec.fields.len() as u64;
+        let n = rec.len() as u64;
         match self.first_len {
             None => self.first_len = Some(n),
             Some(e) => {
@@ -1469,25 +1674,37 @@ impl<R: Read> Reader<R> {
         Ok(true)
     }
 
-    fn to_string_record(&self, b: ByteRecord, header: bool) -> Result<StringRecord> {
-        let pos = b.pos.clone();
-        match StringRecord::from_byte_record(b) {
-            Ok(mut r) => {
+    // The next record into rec, checked to be UTF-8 (rec is left empty if it
+    // is not) and trimmed as configured.
+    fn read_string_record(&mut self, rec: &mut StringRecord, header: bool) -> Result<bool> {
+        match self.read_checked(&mut rec.rec) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => {
+                rec.rec.clear();
+                return Err(e);
+            }
+        }
+        match utf8_field_error(&rec.rec) {
+            Some(field) => {
+                rec.rec.clear();
+                Err(Error {
+                    kind: ErrorKind::Utf8 {
+                        pos: rec.rec.pos.clone(),
+                        field,
+                    },
+                })
+            }
+            None => {
                 let t = &self.cfg.trim;
                 if *t == Trim::All
                     || (header && *t == Trim::Headers)
                     || (!header && *t == Trim::Fields)
                 {
-                    r.trim();
+                    rec.trim();
                 }
-                Ok(r)
+                Ok(true)
             }
-            Err(e) => Err(Error {
-                kind: ErrorKind::Utf8 {
-                    pos,
-                    field: e.field,
-                },
-            }),
         }
     }
 
@@ -1499,9 +1716,8 @@ impl<R: Read> Reader<R> {
         if !self.cfg.has_headers {
             return Ok(());
         }
-        let mut b = ByteRecord::new();
-        if self.read_checked(&mut b)? {
-            let r = self.to_string_record(b, true)?;
+        let mut r = StringRecord::new();
+        if self.read_string_record(&mut r, true)? {
             self.headers = Some(r);
         }
         Ok(())
@@ -1551,7 +1767,7 @@ impl<R: Read> Reader<R> {
     ///
     /// As [`headers`](Reader::headers).
     pub fn byte_headers(&mut self) -> Result<ByteRecord> {
-        Ok(self.headers()?.as_byte_record())
+        Ok(self.headers()?.into_byte_record())
     }
 
     /// Sets the header row used by [`deserialize`](Reader::deserialize) and
@@ -1595,8 +1811,9 @@ impl<R: Read> Reader<R> {
     /// Reads the next record into `rec`, returning `false` at the end of the
     /// input.
     ///
-    /// The header row, if any, is skipped. Reusing one record this way avoids
-    /// an allocation per record.
+    /// The header row, if any, is skipped. The record's fields are replaced
+    /// in place: reading every record into one record allocates nothing once
+    /// its buffer has grown to fit the longest.
     ///
     /// # Errors
     ///
@@ -1618,14 +1835,7 @@ impl<R: Read> Reader<R> {
     /// ```
     pub fn read_record(&mut self, rec: &mut StringRecord) -> Result<bool> {
         self.ensure_headers()?;
-        let mut b = ByteRecord::new();
-        if !self.read_checked(&mut b)? {
-            return Ok(false);
-        }
-        let r = self.to_string_record(b, false)?;
-        rec.fields = r.fields;
-        rec.pos = r.pos;
-        Ok(true)
+        self.read_string_record(rec, false)
     }
 
     /// Reads the next record into `rec` as bytes, returning `false` at the end
@@ -1754,6 +1964,7 @@ impl<R: Read> Reader<R> {
     pub fn deserialize<D: Deserialize>(&mut self) -> DeserializeRecordsIter<R, D> {
         DeserializeRecordsIter {
             r: self,
+            rec: StringRecord::new(),
             t: crate::marker::PhantomData,
         }
     }
@@ -1862,27 +2073,27 @@ impl<R: Read> Iterator for ByteRecordsIter<R> {
 /// It is returned by [`Reader::deserialize`].
 pub struct DeserializeRecordsIter<R: Read, D> {
     r: &mut Reader<R>,
+    // Every record is read into this one.
+    rec: StringRecord,
     t: crate::marker::PhantomData<D>,
 }
 
 impl<R: Read, D: Deserialize> Iterator for DeserializeRecordsIter<R, D> {
     type Item = Result<D>;
     fn next(&mut self) -> Option<Result<D>> {
-        let mut rec = StringRecord::new();
-        match self.r.read_record(&mut rec) {
+        match self.r.read_record(&mut self.rec) {
             Ok(true) => {}
             Ok(false) => return None,
             Err(e) => return Some(Err(e)),
         }
-        let headers = self.r.headers.clone();
         match D::deserialize(RecordReader {
-            rec: &rec,
-            headers: &headers,
+            rec: &self.rec,
+            headers: &self.r.headers,
         }) {
             Ok(v) => Some(Ok(v)),
             Err(err) => Some(Err(Error {
                 kind: ErrorKind::Deserialize {
-                    pos: rec.pos.clone(),
+                    pos: self.rec.rec.pos.clone(),
                     err,
                 },
             })),
@@ -2812,8 +3023,8 @@ impl<W: Write> Writer<W> {
     /// ```
     pub fn write_byte_record(&mut self, record: &ByteRecord) -> Result<()> {
         let only = record.len() == 1 && self.fields_in_record == 0;
-        for f in record.fields.iter() {
-            self.field(f.as_slice(), only);
+        for f in record.iter() {
+            self.field(f, only);
         }
         self.end()
     }
