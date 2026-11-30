@@ -315,11 +315,11 @@ DEFLATE、zlib、gzip 都是 std 自己实现的（没有用 miniz 或 zlib）�
 
 | 项目 | clap | navi | 原因 |
 |---|---|---|---|
-| derive API | `#[derive(Parser, Args, Subcommand, ValueEnum)]` | 相同（`std::cli` 里的派生宏，生成 builder 代码）：字段类型决定行为（`bool` 开关、`Option` 可省、`Vec` 多个、其余必填）、`///` 注释作帮助、`#[command(...)]`、`#[arg(...)]`、`#[value(name)]`；`#[command(version)]`、`#[command(about)]`、`#[command(author)]` 不写值时取包的（`std::build`，同 clap 从 Cargo 取），没写 `name` 时用包名；`ValueEnum` 同时生成 `FromStr` 和 `Display`（`get_one` 用 `FromStr` 取值） | — |
-| `value_parser!(u16).range(..)`、`["a", "b"]` | 宏和多种 `IntoResettable` | `ValueParser::i64_range(lo, hi)`、`u64_range`、`possible(&[..])`、`i64()`、`u64()`、`f64()`、`bool()`、`string()` | 没有宏 |
-| `get_one::<T>` | 返回 `Option<&T>`，值在解析时按 value_parser 转换；类型不符时 panic | 返回 `Option<T>`，取值时用 `FromStr` 转换，转换失败是 `None` | 简化（GC 语言里返回拷贝即可） |
+| derive API | `#[derive(Parser, Args, Subcommand, ValueEnum)]` | 相同（`std::cli` 里的派生宏，生成 builder 代码）：字段类型决定行为（`bool` 开关、`Option` 可省、`Vec` 多个、其余必填）、`///` 注释作帮助、`#[command(...)]`、`#[arg(...)]`、`#[value(name)]`；`#[command(version)]`、`#[command(about)]`、`#[command(author)]` 不写值时取包的（`std::build`，同 clap 从 Cargo 取），没写 `name` 时用包名；`ValueEnum` 同时生成 `FromStr` 和 `Display`（`get_one` 用 `FromStr` 取值）；每个取值的字段按其类型生成解析器 `ValueParser::of::<T>()`（同 clap 的 `value_parser!(T)`，不看类型名的文字），解析命令行时就报 `FromStr` 的错误 | — |
+| `value_parser!(T)`、`value_parser!(u16).range(..)`、`["a", "b"]` | 宏和多种 `IntoResettable` | `ValueParser::of::<T>()`（或函数 `value_parser::<T>()`，`T: FromStr`，`T::Err: Display`；解析失败的消息是 `FromStr` 的错误，8/16/32 位整数同 clap 报 `300 is not in 0..=255`）、`i64_range(lo, hi)`、`u64_range`、`possible(&[..])`、`i64()`、`u64()`、`f64()`、`bool()`、`string()` | 没有宏 |
+| `get_one::<T>` | 返回 `Option<&T>`，值在解析时按 value_parser 转换；类型不符时 panic | 返回 `Option<T>`：解析命令行时 value_parser 已检查过值（包括环境变量和默认值），取值时用 `T` 的 `FromStr` 从字符串转换；转换不了即定义与取值不符，panic（`try_get_one` 返回错误） | 没有 `Any`，不能存类型擦除的值；GC 语言里返回拷贝即可 |
 | `get_many::<T>` | `ValuesRef<T>` | `vec::IntoIter<T>` | 同上 |
-| builder 方法 | 消费 `self` | `&self`，返回修改后的拷贝 | 值语义 |
+| builder 方法 | 消费 `self` | `&mut self`，返回 `&mut Self`（同 `std::process::Command`）；`Command::arg`/`subcommand` 接受 `impl Into<Arg>`/`impl Into<Command>`，链式调用的结果（`&mut Arg`）直接加入，`&Arg` 加入其克隆；`Args::augment_args` 等 trait 方法仍按值传 `Command` | 没有 move：按值的 `self` 每次调用都复制整个 `Command`（原来 100 个参数的命令构建一次约 1.7 ms，平方级） |
 | 颜色、自动换行到终端宽度、`long_help` 与 `help` 两种格式 | 有 | 不输出颜色、不按宽度换行；`render_long_help` 同 `render_help` | 简化 |
 | 负数作为值（`allow_negative_numbers`）、`ArgGroup`、`Command::mut_arg`、补全脚本 | 有 | 没有 | 暂不需要 |
 
