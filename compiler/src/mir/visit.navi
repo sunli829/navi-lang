@@ -1,0 +1,350 @@
+//! Shared walks over MIR (docs/refactor.md D1), as rustc's MIR visitors.
+//! A Visitor sees every place and operand of a statement or terminator,
+//! with how the place is used; a Rewriter rebuilds one with its places,
+//! operands, types, positions, blocks and closures mapped. Passes write
+//! only what differs for them, so a new kind of statement or rvalue is
+//! handled in one place.
+
+use crate::{mir::*, types::Type};
+
+/// How a place is used.
+pub type Access = u8;
+/// Its value is read (an operand), or inspected (Discr, Len).
+pub const READ: Access = 0;
+/// It is assigned (as a whole or in part: Assign, SetDiscr, a call's
+/// destination).
+pub const WRITE: Access = 1;
+/// Its address is taken (Ref).
+pub const BORROW: Access = 2;
+/// Its address is taken mutably (Ref mut).
+pub const BORROW_MUT: Access = 3;
+
+pub trait Visitor {
+    /// A place used as how says.
+    fn place(&mut self, p: &Place, how: Access);
+
+    /// An operand (a copy reads its place).
+    fn operand(&mut self, o: &Operand) {
+        if o.kind == OP_COPY {
+            self.place(&o.place, READ);
+        }
+    }
+
+    /// A local moved to a heap cell (Stmt::Box).
+    fn boxed(&mut self, l: usize) {}
+
+    /// A local declared (Stmt::StorageLive).
+    fn storage_live(&mut self, l: usize) {}
+}
+
+pub fn walk_rvalue<V: Visitor>(v: &mut V, rv: &Rvalue) {
+    match rv {
+        Rvalue::Use(x)
+        | Rvalue::Un { x, .. }
+        | Rvalue::Cast { x, .. }
+        | Rvalue::Unsize { x, .. }
+        | Rvalue::MakeDyn { x, .. } => v.operand(x),
+        Rvalue::Bin { x, y, .. } => {
+            v.operand(x);
+            v.operand(y);
+        }
+        Rvalue::Aggregate { ops, .. } => {
+            for o in ops.iter() {
+                v.operand(o);
+            }
+        }
+        Rvalue::Ref { is_mut, place } => v.place(place, if *is_mut { BORROW_MUT } else { BORROW }),
+        Rvalue::Discr(p) | Rvalue::Len(p) => v.place(p, READ),
+    }
+}
+
+/// The statement's uses: an assignment's rvalue before its place.
+pub fn walk_stmt<V: Visitor>(v: &mut V, s: &Stmt) {
+    match s {
+        Stmt::Assign { place, rv } => {
+            walk_rvalue(v, rv);
+            v.place(place, WRITE);
+        }
+        Stmt::SetDiscr { place, .. } => v.place(place, WRITE),
+        Stmt::Box { local, .. } => v.boxed(*local),
+        Stmt::StorageLive(l) => v.storage_live(*l),
+        Stmt::PushDefer { fn_op, args } => {
+            v.operand(fn_op);
+            for a in args.iter() {
+                v.operand(a);
+            }
+        }
+        Stmt::PopDefer => {}
+    }
+}
+
+/// The terminator's uses: a call's operands before its destination.
+pub fn walk_term<V: Visitor>(v: &mut V, t: &Term) {
+    match t {
+        Term::Switch { x, .. } => v.operand(x),
+        Term::Call {
+            fn_op, args, dest, ..
+        } => {
+            v.operand(fn_op);
+            for a in args.iter() {
+                v.operand(a);
+            }
+            v.place(dest, WRITE);
+        }
+        Term::Assert {
+            cond, len, index, ..
+        } => {
+            v.operand(cond);
+            v.operand(len);
+            v.operand(index);
+        }
+        _ => {}
+    }
+}
+
+/// Every statement and terminator of f.
+pub fn walk_func<V: Visitor>(v: &mut V, f: &Func) {
+    for b in f.blocks.iter() {
+        for s in b.stmts.iter() {
+            walk_stmt(v, s);
+        }
+        walk_term(v, &b.term);
+    }
+}
+
+pub trait Rewriter {
+    /// A place read or borrowed.
+    fn place(&mut self, p: &Place) -> Place {
+        p.clone()
+    }
+
+    /// A place written (an assignment's, SetDiscr's or a call's).
+    fn dest(&mut self, p: &Place) -> Place {
+        self.place(p)
+    }
+
+    fn operand(&mut self, o: &Operand) -> Operand {
+        if o.kind == OP_COPY {
+            return copy(self.place(&o.place));
+        }
+        o.clone()
+    }
+
+    /// A local named by a Box or StorageLive statement.
+    fn local(&mut self, l: usize) -> usize {
+        l
+    }
+
+    fn ty(&mut self, t: &Type) -> &Type {
+        t
+    }
+
+    fn pos(&mut self, p: Pos) -> Pos {
+        p
+    }
+
+    fn block(&mut self, b: usize) -> usize {
+        b
+    }
+
+    /// The function a closure value is made of.
+    fn closure(&mut self, f: &mut Func) -> &mut Func {
+        f
+    }
+}
+
+pub fn rewrite_operands<R: Rewriter>(r: &mut R, os: &Vec<Operand>) -> Vec<Operand> {
+    let mut out = Vec::new();
+    for o in os.iter() {
+        out.push(r.operand(o));
+    }
+    out
+}
+
+pub fn rewrite_rvalue<R: Rewriter>(r: &mut R, rv: &Rvalue) -> Rvalue {
+    match rv {
+        Rvalue::Use(x) => Rvalue::Use(r.operand(x)),
+        Rvalue::Ref { is_mut, place } => Rvalue::Ref {
+            is_mut: *is_mut,
+            place: r.place(place),
+        },
+        Rvalue::Bin {
+            op,
+            x,
+            y,
+            ty,
+            pos,
+            checked,
+        } => Rvalue::Bin {
+            op: *op,
+            x: r.operand(x),
+            y: r.operand(y),
+            ty: r.ty(*ty),
+            pos: if *pos > 0 { r.pos(*pos) } else { 0 },
+            checked: *checked,
+        },
+        Rvalue::Un {
+            op,
+            x,
+            ty,
+            pos,
+            checked,
+        } => Rvalue::Un {
+            op: *op,
+            x: r.operand(x),
+            ty: r.ty(*ty),
+            pos: if *pos > 0 { r.pos(*pos) } else { 0 },
+            checked: *checked,
+        },
+        Rvalue::Cast { kind, x, from, to } => Rvalue::Cast {
+            kind: *kind,
+            x: r.operand(x),
+            from: r.ty(*from),
+            to: r.ty(*to),
+        },
+        Rvalue::Aggregate {
+            kind,
+            ty,
+            variant,
+            ops,
+            closure,
+        } => Rvalue::Aggregate {
+            kind: *kind,
+            ty: r.ty(*ty),
+            variant: *variant,
+            ops: rewrite_operands(r, ops),
+            closure: match closure {
+                Some(cf) => Some(r.closure(*cf)),
+                None => None,
+            },
+        },
+        Rvalue::Discr(p) => Rvalue::Discr(r.place(p)),
+        Rvalue::Len(p) => Rvalue::Len(r.place(p)),
+        Rvalue::Unsize { x, len, to } => Rvalue::Unsize {
+            x: r.operand(x),
+            len: *len,
+            to: r.ty(*to),
+        },
+        Rvalue::MakeDyn { x, concrete, to } => Rvalue::MakeDyn {
+            x: r.operand(x),
+            concrete: r.ty(*concrete),
+            to: r.ty(*to),
+        },
+    }
+}
+
+pub fn rewrite_stmt<R: Rewriter>(r: &mut R, s: &Stmt) -> Stmt {
+    match s {
+        Stmt::Assign { place, rv } => Stmt::Assign {
+            place: r.dest(place),
+            rv: rewrite_rvalue(r, rv),
+        },
+        Stmt::SetDiscr { place, variant } => Stmt::SetDiscr {
+            place: r.dest(place),
+            variant: *variant,
+        },
+        Stmt::Box { local, ty } => Stmt::Box {
+            local: r.local(*local),
+            ty: r.ty(*ty),
+        },
+        Stmt::PushDefer { fn_op, args } => Stmt::PushDefer {
+            fn_op: r.operand(fn_op),
+            args: rewrite_operands(r, args),
+        },
+        Stmt::StorageLive(l) => Stmt::StorageLive(r.local(*l)),
+        Stmt::PopDefer => Stmt::PopDefer,
+    }
+}
+
+/// The terminator rebuilt (Return stays Return).
+pub fn rewrite_term<R: Rewriter>(r: &mut R, t: &Term) -> Term {
+    match t {
+        Term::None => Term::None,
+        Term::Goto(b) => Term::Goto(r.block(*b)),
+        Term::Switch {
+            x,
+            ty,
+            vals,
+            targets,
+            els,
+        } => {
+            let x = r.operand(x);
+            let mut ts = Vec::new();
+            for b in targets.iter() {
+                ts.push(r.block(*b));
+            }
+            Term::Switch {
+                x,
+                ty: r.ty(*ty),
+                vals: vals.clone(),
+                targets: ts,
+                els: r.block(*els),
+            }
+        }
+        Term::Return => Term::Return,
+        Term::Unreachable => Term::Unreachable,
+        Term::Call {
+            fn_op,
+            args,
+            dest,
+            target,
+            pos,
+        } => {
+            let fn_op = r.operand(fn_op);
+            let args = rewrite_operands(r, args);
+            Term::Call {
+                fn_op,
+                args,
+                dest: r.dest(dest),
+                target: if *target < 0 {
+                    *target
+                } else {
+                    r.block(*target as usize) as i64
+                },
+                pos: r.pos(*pos),
+            }
+        }
+        Term::Assert {
+            cond,
+            msg,
+            target,
+            pos,
+            bounds,
+            len,
+            index,
+        } => Term::Assert {
+            cond: r.operand(cond),
+            msg: msg.clone(),
+            target: r.block(*target),
+            pos: r.pos(*pos),
+            bounds: *bounds,
+            len: r.operand(len),
+            index: r.operand(index),
+        },
+    }
+}
+
+// The operands of a statement or terminator, in order.
+struct Operands {
+    out: Vec<Operand>,
+}
+
+impl Visitor for Operands {
+    fn place(&mut self, p: &Place, how: Access) {}
+
+    fn operand(&mut self, o: &Operand) {
+        self.out.push(o.clone());
+    }
+}
+
+pub fn stmt_operands(s: &Stmt) -> Vec<Operand> {
+    let v = &mut Operands { out: Vec::new() };
+    walk_stmt(v, s);
+    v.out
+}
+
+pub fn term_operands(t: &Term) -> Vec<Operand> {
+    let v = &mut Operands { out: Vec::new() };
+    walk_term(v, t);
+    v.out
+}

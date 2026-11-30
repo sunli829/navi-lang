@@ -9,7 +9,10 @@
 
 use std::collections::HashMap;
 
-use crate::mir::*;
+use crate::mir::{
+    visit::{Rewriter, Visitor},
+    *,
+};
 
 /// What is wrong in funcs after pass (none: nothing).
 pub fn check_all(funcs: &Vec<&mut Func>, pass: &str) -> Vec<String> {
@@ -39,23 +42,49 @@ pub fn check_all(funcs: &Vec<&mut Func>, pass: &str) -> Vec<String> {
     out
 }
 
-fn each_rv_op(rv: &Rvalue, op: fn(&Operand)) {
-    match rv {
-        Rvalue::Use(x)
-        | Rvalue::Un { x, .. }
-        | Rvalue::Cast { x, .. }
-        | Rvalue::Unsize { x, .. }
-        | Rvalue::MakeDyn { x, .. } => op(x),
-        Rvalue::Bin { x, y, .. } => {
-            op(x);
-            op(y);
+// The places and operands of one block.
+struct Uses {
+    f: &Func,
+    at: String,
+    out: Vec<String>,
+}
+
+impl visit::Visitor for Uses {
+    fn place(&mut self, p: &Place, how: visit::Access) {
+        let nl = self.f.locals.len();
+        let at = self.at;
+        if p.local >= nl {
+            self.out
+                .push(`${at}: local _${p.local} does not exist`.to_string());
         }
-        Rvalue::Aggregate { ops, .. } => {
-            for o in ops.iter() {
-                op(o);
+        for pr in p.proj.iter() {
+            if pr.kind == P_INDEX {
+                if pr.index >= nl {
+                    self.out
+                        .push(`${at}: index local _${pr.index} does not exist`.to_string());
+                } else if self.f.locals[pr.index].boxed {
+                    // (An index is read as a plain value.)
+                    self.out
+                        .push(`${at}: index local _${pr.index} is boxed`.to_string());
+                }
             }
         }
-        _ => {}
+    }
+
+    fn operand(&mut self, o: &Operand) {
+        if o.kind == OP_COPY {
+            self.place(&o.place, visit::READ);
+        } else if o.cnst.is_none() {
+            self.out
+                .push(`${self.at}: constant operand without a constant`.to_string());
+        }
+    }
+
+    fn boxed(&mut self, l: usize) {
+        if l >= self.f.locals.len() {
+            self.out
+                .push(`${self.at}: local _${l} does not exist`.to_string());
+        }
     }
 }
 
@@ -67,136 +96,54 @@ pub fn check(f: &Func) -> Vec<String> {
     if f.nargs >= nl && nl > 0 {
         out.push(`${f.nargs} arguments but ${nl} locals`.to_string());
     }
-    let mut place = |p: &Place, at: String| {
-        if p.local >= nl {
-            out.push(`${at}: local _${p.local} does not exist`.to_string());
-        }
-        for pr in p.proj.iter() {
-            if pr.kind == P_INDEX {
-                if pr.index >= nl {
-                    out.push(`${at}: index local _${pr.index} does not exist`.to_string());
-                } else if f.locals[pr.index].boxed {
-                    // (An index is read as a plain value.)
-                    out.push(`${at}: index local _${pr.index} is boxed`.to_string());
-                }
-            }
-        }
-    };
-    let mut operand = |o: &Operand, at: String| {
-        if o.kind == OP_COPY {
-            place(&o.place, at);
-        } else if o.cnst.is_none() {
-            out.push(`${at}: constant operand without a constant`.to_string());
-        }
-    };
     let reach = crate::mir::cfg::reachable(f);
     let cyclic = crate::mir::cfg::loop_blocks(f);
     let mut bi = 0;
     while bi < nb {
         let b = f.blocks[bi];
         let at = `bb${bi}`.to_string();
+        let u = &mut Uses {
+            f,
+            at: at.clone(),
+            out: Vec::new(),
+        };
         for s in b.stmts.iter() {
-            match s {
-                Stmt::Assign { place: p, rv } => {
-                    place(p, at.clone());
-                    match rv {
-                        Rvalue::Ref { place: q, .. } | Rvalue::Discr(q) | Rvalue::Len(q) => {
-                            place(q, at.clone())
-                        }
-                        _ => each_rv_op(rv, |o: &Operand| operand(o, at.clone())),
+            visit::walk_stmt(u, s);
+            if let Stmt::StorageLive(local) = s {
+                let l = *local;
+                if l >= nl {
+                    out.push(`${at}: local _${l} does not exist`.to_string());
+                } else {
+                    // Escape analysis's loop rule (Local::depth): a
+                    // local is at least as deep as where it is declared
+                    // (deeper only boxes more), and one declared again
+                    // round a cycle is deeper than 0.
+                    let d = f.locals[l].depth;
+                    if d < b.depth {
+                        out.push(
+                            `${at}: local _${l} of depth ${d} declared in a block of depth ${b.depth}`
+                                .to_string(),
+                        );
+                    }
+                    if cyclic[bi] && d == 0 {
+                        out.push(`${at}: local _${l} declared in a cycle at depth 0`.to_string());
                     }
                 }
-                Stmt::SetDiscr { place: p, .. } => place(p, at.clone()),
-                Stmt::Box { local, .. } => {
-                    if *local >= nl {
-                        out.push(`${at}: local _${*local} does not exist`.to_string());
-                    }
-                }
-                Stmt::StorageLive(local) => {
-                    let l = *local;
-                    if l >= nl {
-                        out.push(`${at}: local _${l} does not exist`.to_string());
-                    } else {
-                        // Escape analysis's loop rule (Local::depth): a
-                        // local is at least as deep as where it is declared
-                        // (deeper only boxes more), and one declared again
-                        // round a cycle is deeper than 0.
-                        let d = f.locals[l].depth;
-                        if d < b.depth {
-                            out.push(
-                                `${at}: local _${l} of depth ${d} declared in a block of depth ${b.depth}`
-                                    .to_string(),
-                            );
-                        }
-                        if cyclic[bi] && d == 0 {
-                            out.push(
-                                `${at}: local _${l} declared in a cycle at depth 0`.to_string(),
-                            );
-                        }
-                    }
-                }
-                Stmt::PushDefer { fn_op, args } => {
-                    operand(fn_op, at.clone());
-                    for a in args.iter() {
-                        operand(a, at.clone());
-                    }
-                }
-                Stmt::PopDefer => {}
             }
         }
-        let mut goes = |t: usize| {
-            if t >= nb {
-                out.push(`${at}: goes to bb${t}, which does not exist`.to_string());
+        visit::walk_term(u, &b.term);
+        for e in u.out.iter() {
+            out.push(e.clone());
+        }
+        if let Term::None = &b.term {
+            if reach[bi] {
+                out.push(`${at}: reachable, without a terminator`.to_string());
             }
-        };
-        match &b.term {
-            Term::None => {
-                if reach[bi] {
-                    out.push(`${at}: reachable, without a terminator`.to_string());
-                }
+        }
+        for t in crate::mir::cfg::successors(&b.term).iter() {
+            if *t >= nb {
+                out.push(`${at}: goes to bb${*t}, which does not exist`.to_string());
             }
-            Term::Goto(t) => goes(*t),
-            Term::Switch {
-                x, targets, els, ..
-            } => {
-                operand(x, at.clone());
-                for t in targets.iter() {
-                    goes(*t);
-                }
-                goes(*els);
-            }
-            Term::Call {
-                fn_op,
-                args,
-                dest,
-                target,
-                ..
-            } => {
-                operand(fn_op, at.clone());
-                for a in args.iter() {
-                    operand(a, at.clone());
-                }
-                place(dest, at.clone());
-                if *target >= 0 {
-                    goes(*target as usize);
-                }
-            }
-            Term::Assert {
-                cond,
-                target,
-                len,
-                index,
-                bounds,
-                ..
-            } => {
-                operand(cond, at.clone());
-                if *bounds {
-                    operand(len, at.clone());
-                    operand(index, at.clone());
-                }
-                goes(*target);
-            }
-            Term::Return | Term::Unreachable => {}
         }
         bi += 1;
     }

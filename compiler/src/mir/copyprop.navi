@@ -5,7 +5,10 @@
 //! they cannot panic. Run on a function whose blocks are its own (after
 //! simplify).
 
-use crate::mir::*;
+use crate::mir::{
+    visit::{Rewriter, Visitor},
+    *,
+};
 
 // What the scan learns about each local.
 struct Info {
@@ -33,12 +36,6 @@ impl Info {
         }
     }
 
-    fn read(&mut self, o: &Operand) {
-        if o.kind == OP_COPY {
-            self.read_place(&o.place);
-        }
-    }
-
     // A write to place: a definition of its local when the place is the
     // local's own storage, else a read of the pointer it goes through.
     fn write_place(&mut self, p: &Place) {
@@ -56,6 +53,23 @@ impl Info {
         } else {
             self.read_place(p);
         }
+    }
+}
+
+impl visit::Visitor for Info {
+    fn place(&mut self, p: &Place, how: visit::Access) {
+        if how == visit::WRITE {
+            self.write_place(p);
+            return;
+        }
+        if how != visit::READ && own_storage(p) {
+            self.pinned[p.local] = true;
+        }
+        self.read_place(p);
+    }
+
+    fn boxed(&mut self, l: usize) {
+        self.pinned[l] = true;
     }
 }
 
@@ -84,71 +98,20 @@ fn scan(f: &Func) -> Info {
     }
     for b in f.blocks.iter() {
         for s in b.stmts.iter() {
-            match s {
-                Stmt::Assign { place, rv } => {
-                    match rv {
-                        Rvalue::Use(x) => info.read(x),
-                        Rvalue::Ref { place: p, .. } => {
-                            if own_storage(p) {
-                                info.pinned[p.local] = true;
-                            }
-                            info.read_place(p);
-                        }
-                        Rvalue::Bin { x, y, .. } => {
-                            info.read(x);
-                            info.read(y);
-                        }
-                        Rvalue::Un { x, .. }
-                        | Rvalue::Cast { x, .. }
-                        | Rvalue::Unsize { x, .. }
-                        | Rvalue::MakeDyn { x, .. } => info.read(x),
-                        Rvalue::Aggregate { ops, .. } => {
-                            for o in ops.iter() {
-                                info.read(o);
-                            }
-                        }
-                        Rvalue::Discr(p) | Rvalue::Len(p) => info.read_place(p),
-                    }
-                    info.write_place(place);
-                    if place.proj.len() == 0 {
-                        if let Rvalue::Use(x) = rv {
-                            if x.kind == OP_CONST || x.place.proj.len() == 0 {
-                                info.value[place.local] = Some(x.clone());
-                            }
+            visit::walk_stmt(&mut info, s);
+            if let Stmt::Assign { place, rv } = s {
+                if place.proj.len() == 0 {
+                    if let Rvalue::Use(x) = rv {
+                        if x.kind == OP_CONST || x.place.proj.len() == 0 {
+                            info.value[place.local] = Some(x.clone());
                         }
                     }
                 }
-                Stmt::SetDiscr { place, .. } => info.write_place(place),
-                Stmt::Box { local, .. } => info.pinned[*local] = true,
-                Stmt::PushDefer { fn_op, args } => {
-                    info.read(fn_op);
-                    for a in args.iter() {
-                        info.read(a);
-                    }
-                }
-                _ => {}
             }
         }
-        match &b.term {
-            Term::Switch { x, .. } => info.read(x),
-            Term::Call {
-                fn_op, args, dest, ..
-            } => {
-                info.read(fn_op);
-                for a in args.iter() {
-                    info.read(a);
-                }
-                info.write_place(dest);
-            }
-            Term::Assert {
-                cond, len, index, ..
-            } => {
-                info.read(cond);
-                info.read(len);
-                info.read(index);
-            }
-            Term::Return => info.uses[0] += 1,
-            _ => {}
+        visit::walk_term(&mut info, &b.term);
+        if let Term::Return = &b.term {
+            info.uses[0] += 1;
         }
     }
     info
@@ -170,7 +133,9 @@ impl Rw {
             l
         }
     }
+}
 
+impl visit::Rewriter for Rw {
     fn place(&mut self, p: &Place) -> Place {
         let nl = self.loc(p.local);
         let mut idx_change = false;
@@ -206,7 +171,7 @@ impl Rw {
         }
     }
 
-    fn op(&mut self, o: &Operand) -> Operand {
+    fn operand(&mut self, o: &Operand) -> Operand {
         if o.kind != OP_COPY {
             return Operand {
                 kind: o.kind,
@@ -231,14 +196,6 @@ impl Rw {
             }
         }
         copy(self.place(&o.place))
-    }
-
-    fn ops(&mut self, os: &Vec<Operand>) -> Vec<Operand> {
-        let mut v = Vec::new();
-        for o in os.iter() {
-            v.push(self.op(o));
-        }
-        v
     }
 
     // A written place keeps its local (only index locals change).
@@ -270,75 +227,6 @@ impl Rw {
         Place {
             local: p.local,
             proj: ps,
-        }
-    }
-
-    fn rv(&mut self, rv: &Rvalue) -> Rvalue {
-        match rv {
-            Rvalue::Use(x) => Rvalue::Use(self.op(x)),
-            Rvalue::Ref { is_mut, place } => Rvalue::Ref {
-                is_mut: *is_mut,
-                place: self.place(place),
-            },
-            Rvalue::Bin {
-                op,
-                x,
-                y,
-                ty,
-                pos,
-                checked,
-            } => Rvalue::Bin {
-                op: *op,
-                x: self.op(x),
-                y: self.op(y),
-                ty: *ty,
-                pos: *pos,
-                checked: *checked,
-            },
-            Rvalue::Un {
-                op,
-                x,
-                ty,
-                pos,
-                checked,
-            } => Rvalue::Un {
-                op: *op,
-                x: self.op(x),
-                ty: *ty,
-                pos: *pos,
-                checked: *checked,
-            },
-            Rvalue::Cast { kind, x, from, to } => Rvalue::Cast {
-                kind: *kind,
-                x: self.op(x),
-                from: *from,
-                to: *to,
-            },
-            Rvalue::Aggregate {
-                kind,
-                ty,
-                variant,
-                ops,
-                closure,
-            } => Rvalue::Aggregate {
-                kind: *kind,
-                ty: *ty,
-                variant: *variant,
-                ops: self.ops(ops),
-                closure: *closure,
-            },
-            Rvalue::Discr(p) => Rvalue::Discr(self.place(p)),
-            Rvalue::Len(p) => Rvalue::Len(self.place(p)),
-            Rvalue::Unsize { x, len, to } => Rvalue::Unsize {
-                x: self.op(x),
-                len: *len,
-                to: *to,
-            },
-            Rvalue::MakeDyn { x, concrete, to } => Rvalue::MakeDyn {
-                x: self.op(x),
-                concrete: *concrete,
-                to: *to,
-            },
         }
     }
 }
@@ -770,53 +658,33 @@ fn forward_dest(f: &mut Func) {
 }
 
 // Whether the block reads or writes a replaced local.
-fn touched(b: &Block, rw: &Rw) -> bool {
-    let hit = |l: usize| -> bool { rw.to_local[l] >= 0 || rw.to_const[l].is_some() };
-    let pl = |p: &Place| -> bool {
+struct Touch {
+    rw: &Rw,
+    hit: bool,
+}
+
+impl visit::Visitor for Touch {
+    fn place(&mut self, p: &Place, how: visit::Access) {
+        let rw = self.rw;
+        let hit = |l: usize| -> bool { rw.to_local[l] >= 0 || rw.to_const[l].is_some() };
         if hit(p.local) {
-            return true;
+            self.hit = true;
         }
         for pr in p.proj.iter() {
             if pr.kind == P_INDEX && hit(pr.index) {
-                return true;
+                self.hit = true;
             }
         }
-        false
-    };
-    let op = |o: &Operand| -> bool { o.kind == OP_COPY && pl(&o.place) };
+    }
+}
+
+fn touched(b: &Block, rw: &Rw) -> bool {
+    let t = &mut Touch { rw, hit: false };
     for s in b.stmts.iter() {
-        let t = match s {
-            Stmt::Assign { place, rv } => {
-                pl(place)
-                    || match rv {
-                        Rvalue::Use(x)
-                        | Rvalue::Un { x, .. }
-                        | Rvalue::Cast { x, .. }
-                        | Rvalue::Unsize { x, .. }
-                        | Rvalue::MakeDyn { x, .. } => op(x),
-                        Rvalue::Ref { place: p, .. } | Rvalue::Discr(p) | Rvalue::Len(p) => pl(p),
-                        Rvalue::Bin { x, y, .. } => op(x) || op(y),
-                        Rvalue::Aggregate { ops, .. } => ops.iter().any(|o| op(o)),
-                    }
-            }
-            Stmt::SetDiscr { place, .. } => pl(place),
-            Stmt::PushDefer { fn_op, args } => op(fn_op) || args.iter().any(|o| op(o)),
-            _ => false,
-        };
-        if t {
-            return true;
-        }
+        visit::walk_stmt(t, s);
     }
-    match &b.term {
-        Term::Switch { x, .. } => op(x),
-        Term::Call {
-            fn_op, args, dest, ..
-        } => op(fn_op) || args.iter().any(|o| op(o)) || pl(dest),
-        Term::Assert {
-            cond, len, index, ..
-        } => op(cond) || op(len) || op(index),
-        _ => false,
-    }
+    visit::walk_term(t, &b.term);
+    t.hit
 }
 
 fn rewrite(f: &mut Func, rw: &mut Rw) {
@@ -829,69 +697,9 @@ fn rewrite(f: &mut Func, rw: &mut Rw) {
         }
         let mut stmts: Vec<Stmt> = Vec::new();
         for s in b.stmts.iter() {
-            let ns = match s {
-                Stmt::Assign { place, rv } => Stmt::Assign {
-                    place: rw.dest(place),
-                    rv: rw.rv(rv),
-                },
-                Stmt::SetDiscr { place, variant } => Stmt::SetDiscr {
-                    place: rw.dest(place),
-                    variant: *variant,
-                },
-                Stmt::PushDefer { fn_op, args } => Stmt::PushDefer {
-                    fn_op: rw.op(fn_op),
-                    args: rw.ops(args),
-                },
-                _ => s.clone(),
-            };
-            stmts.push(ns);
+            stmts.push(visit::rewrite_stmt(rw, s));
         }
-        let term = match &b.term {
-            Term::Switch {
-                x,
-                ty,
-                vals,
-                targets,
-                els,
-            } => Term::Switch {
-                x: rw.op(x),
-                ty: *ty,
-                vals: vals.clone(),
-                targets: targets.clone(),
-                els: *els,
-            },
-            Term::Call {
-                fn_op,
-                args,
-                dest,
-                target,
-                pos,
-            } => Term::Call {
-                fn_op: rw.op(fn_op),
-                args: rw.ops(args),
-                dest: rw.dest(dest),
-                target: *target,
-                pos: *pos,
-            },
-            Term::Assert {
-                cond,
-                msg,
-                target,
-                pos,
-                bounds,
-                len,
-                index,
-            } => Term::Assert {
-                cond: rw.op(cond),
-                msg: msg.clone(),
-                target: *target,
-                pos: *pos,
-                bounds: *bounds,
-                len: rw.op(len),
-                index: rw.op(index),
-            },
-            _ => b.term.clone(),
-        };
+        let term = visit::rewrite_term(rw, &b.term);
         // Blocks may be shared with other functions (inlined copies): a new
         // one.
         f.blocks[bi] = &mut Block {

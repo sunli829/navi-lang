@@ -7,7 +7,7 @@
 //! registers.
 
 use crate::{
-    mir::*,
+    mir::{visit::Rewriter, *},
     types::{
         self, Type,
         collect::Info,
@@ -87,82 +87,23 @@ impl Split {
         }
         copy(self.place(p))
     }
+}
 
-    fn ops(&self, f: &mut Func, os: &Vec<Operand>, pre: &mut Vec<Stmt>) -> Vec<Operand> {
-        let mut out: Vec<Operand> = Vec::new();
-        for o in os.iter() {
-            out.push(self.op(f, o, pre));
-        }
-        out
+// The rewriting of one statement or terminator: what reassembles split
+// locals used whole goes to pre, before it.
+struct SplitRw {
+    sp: &Split,
+    f: &mut Func,
+    pre: Vec<Stmt>,
+}
+
+impl visit::Rewriter for SplitRw {
+    fn place(&mut self, p: &Place) -> Place {
+        self.sp.place(p)
     }
 
-    fn rv(&self, f: &mut Func, rv: &Rvalue, pre: &mut Vec<Stmt>) -> Rvalue {
-        match rv {
-            Rvalue::Use(x) => Rvalue::Use(self.op(f, x, pre)),
-            Rvalue::Ref { is_mut, place } => Rvalue::Ref {
-                is_mut: *is_mut,
-                place: self.place(place),
-            },
-            Rvalue::Bin {
-                op,
-                x,
-                y,
-                ty,
-                pos,
-                checked,
-            } => Rvalue::Bin {
-                op: *op,
-                x: self.op(f, x, pre),
-                y: self.op(f, y, pre),
-                ty: *ty,
-                pos: *pos,
-                checked: *checked,
-            },
-            Rvalue::Un {
-                op,
-                x,
-                ty,
-                pos,
-                checked,
-            } => Rvalue::Un {
-                op: *op,
-                x: self.op(f, x, pre),
-                ty: *ty,
-                pos: *pos,
-                checked: *checked,
-            },
-            Rvalue::Cast { kind, x, from, to } => Rvalue::Cast {
-                kind: *kind,
-                x: self.op(f, x, pre),
-                from: *from,
-                to: *to,
-            },
-            Rvalue::Aggregate {
-                kind,
-                ty,
-                variant,
-                ops,
-                closure,
-            } => Rvalue::Aggregate {
-                kind: *kind,
-                ty: *ty,
-                variant: *variant,
-                ops: self.ops(f, ops, pre),
-                closure: *closure,
-            },
-            Rvalue::Discr(p) => Rvalue::Discr(self.place(p)),
-            Rvalue::Len(p) => Rvalue::Len(self.place(p)),
-            Rvalue::Unsize { x, len, to } => Rvalue::Unsize {
-                x: self.op(f, x, pre),
-                len: *len,
-                to: *to,
-            },
-            Rvalue::MakeDyn { x, concrete, to } => Rvalue::MakeDyn {
-                x: self.op(f, x, pre),
-                concrete: *concrete,
-                to: *to,
-            },
-        }
+    fn operand(&mut self, o: &Operand) -> Operand {
+        self.sp.op(self.f, o, &mut self.pre)
     }
 }
 
@@ -414,7 +355,11 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
         bi += 1;
         let mut out: Vec<Stmt> = Vec::new();
         for s in b.stmts.iter() {
-            let mut pre: Vec<Stmt> = Vec::new();
+            let rw = &mut SplitRw {
+                sp,
+                f,
+                pre: Vec::new(),
+            };
             match s {
                 Stmt::Assign { place, rv } => {
                     if sp.fl[place.local].len() > 0 && place.proj.len() == 0 {
@@ -425,7 +370,7 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
                         while i < fs.len() {
                             let r = match rv {
                                 Rvalue::Aggregate { ops, .. } => {
-                                    Rvalue::Use(sp.op(f, &ops[i], &mut pre))
+                                    Rvalue::Use(sp.op(f, &ops[i], &mut rw.pre))
                                 }
                                 Rvalue::Use(x) => {
                                     if x.kind == OP_COPY {
@@ -436,95 +381,39 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
                                 }
                                 _ => Rvalue::Use(const_op(cnst(C_ZERO, Some(ftv[i])))),
                             };
-                            pre.push(Stmt::Assign {
+                            rw.pre.push(Stmt::Assign {
                                 place: local_place(fs[i]),
                                 rv: r,
                             });
                             i += 1;
                         }
                     } else {
-                        let r = sp.rv(f, rv, &mut pre);
-                        pre.push(Stmt::Assign {
-                            place: sp.place(place),
-                            rv: r,
-                        });
+                        rw.pre.push(visit::rewrite_stmt(rw, s));
                     }
-                }
-                Stmt::SetDiscr { place, variant } => {
-                    pre.push(Stmt::SetDiscr {
-                        place: sp.place(place),
-                        variant: *variant,
-                    });
-                }
-                Stmt::PushDefer { fn_op, args } => {
-                    let fo = sp.op(f, fn_op, &mut pre);
-                    let a = sp.ops(f, args, &mut pre);
-                    pre.push(Stmt::PushDefer { fn_op: fo, args: a });
                 }
                 Stmt::StorageLive(x) => {
                     if sp.fl[*x].len() > 0 {
                         for y in sp.fl[*x].iter() {
-                            pre.push(Stmt::StorageLive(*y));
+                            rw.pre.push(Stmt::StorageLive(*y));
                         }
                     } else {
-                        pre.push(Stmt::StorageLive(*x));
+                        rw.pre.push(Stmt::StorageLive(*x));
                     }
                 }
-                _ => pre.push(s.clone()),
+                _ => rw.pre.push(visit::rewrite_stmt(rw, s)),
             }
-            for p in pre.iter() {
+            for p in rw.pre.iter() {
                 out.push(p.clone());
             }
         }
         // The terminator's operands (reassembled before it).
-        let mut pre: Vec<Stmt> = Vec::new();
-        let t = match &b.term {
-            Term::Switch {
-                x,
-                ty,
-                vals,
-                targets,
-                els,
-            } => Term::Switch {
-                x: sp.op(f, x, &mut pre),
-                ty: *ty,
-                vals: vals.clone(),
-                targets: targets.clone(),
-                els: *els,
-            },
-            Term::Call {
-                fn_op,
-                args,
-                dest,
-                target,
-                pos,
-            } => Term::Call {
-                fn_op: sp.op(f, fn_op, &mut pre),
-                args: sp.ops(f, args, &mut pre),
-                dest: sp.place(dest),
-                target: *target,
-                pos: *pos,
-            },
-            Term::Assert {
-                cond,
-                msg,
-                target,
-                pos,
-                bounds,
-                len,
-                index,
-            } => Term::Assert {
-                cond: sp.op(f, cond, &mut pre),
-                msg: msg.clone(),
-                target: *target,
-                pos: *pos,
-                bounds: *bounds,
-                len: sp.op(f, len, &mut pre),
-                index: sp.op(f, index, &mut pre),
-            },
-            other => other.clone(),
+        let rw = &mut SplitRw {
+            sp,
+            f,
+            pre: Vec::new(),
         };
-        for p in pre.iter() {
+        let t = visit::rewrite_term(rw, &b.term);
+        for p in rw.pre.iter() {
             out.push(p.clone());
         }
         b.stmts = out;
