@@ -1,24 +1,29 @@
 //! Lowering in parallel: worker threads lower the functions (a FuncOut
 //! each, naming its strings and locations by index) and the main thread
 //! places them in the object in order (merge), so that the object does
-//! not depend on the threads; emit_func places a function made on the
-//! main thread.
+//! not depend on the threads. The functions the main thread makes itself
+//! (rtgen) are placed the same way, as soon as each is made (emit_func).
 
-use std::{collections::HashMap, sync::mpmc::Sender};
+use std::{
+    collections::HashMap,
+    sync::mpmc::{Sender, channel},
+    thread,
+};
 
 use crate::{
     backend::{lower::*, machine::*},
     codegen::Group,
     layout,
-    mir::Func,
+    mir::{Func, Rvalue, Stmt},
     obj,
     syntax::source::File,
 };
 
-/// A function lowered by a worker, waiting to be placed in the object. Its
-/// relocations name the strings and locations it uses as %S<i> and %L<i>
-/// (indexes into strs and locs): they get their symbols when the functions
-/// are merged in order, so the object does not depend on the threads.
+/// A function lowered, waiting to be placed in the object (merge). A
+/// worker's relocations name the strings and locations it uses as %S<i>
+/// and %L<i> (indexes into strs and locs): they get their symbols when the
+/// functions are merged in order, so the object does not depend on the
+/// threads. (The main thread's name their symbols.)
 // A relocation of a worker's function: against symbol number id (numbered
 // before the workers started), else by name (strings, locations and the
 // rest get their numbers when merged).
@@ -34,6 +39,8 @@ struct OutReloc {
 
 pub(crate) struct FuncOut {
     sym: String,
+    /// Whether sym is global (an entry point).
+    global: bool,
     /// The prologue's offset in code (-1: none; see Code::frame).
     frame: i64,
     /// Where the register entry (sym.r) starts in code.
@@ -109,11 +116,52 @@ pub(crate) fn run_jobs(
         while k < start + CHUNK && k < jobs.len() {
             let j = order[k];
             let job = &mut jobs[j];
-            w.gen_func(job.grp, job.f, job.sym.clone());
-            done.push((j, w.outs.pop().unwrap()));
+            done.push((j, w.gen_func(job.grp, job.f, job.sym.clone())));
             k += 1;
         }
         let _ = tx.send(done);
+    }
+}
+
+// The order the jobs are taken in: the largest functions first (as Go
+// does): a large one taken last would keep the others waiting.
+fn job_order(jobs: &Vec<Job>) -> Vec<usize> {
+    let mut sizes: Vec<(usize, usize)> = Vec::new();
+    let mut ji = 0;
+    while ji < jobs.len() {
+        let mut n = 0;
+        for b in jobs[ji].f.blocks.iter() {
+            n += b.stmts.len() + 1;
+        }
+        sizes.push((n, ji));
+        ji += 1;
+    }
+    sizes.sort_by(|a, b| {
+        if a.0 != b.0 {
+            b.0.cmp(&a.0)
+        } else {
+            a.1.cmp(&b.1)
+        }
+    });
+    let mut order: Vec<usize> = Vec::new();
+    for (_, j) in sizes.iter() {
+        order.push(*j);
+    }
+    order
+}
+
+fn collect_closures(f: &Func, todo: &mut Vec<&mut Func>) {
+    for b in f.blocks.iter() {
+        for s in b.stmts.iter() {
+            if let Stmt::Assign { rv, .. } = s {
+                if let Rvalue::Aggregate { closure, .. } = rv {
+                    if let Some(c) = closure {
+                        todo.push(*c);
+                        collect_closures(*c, todo);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -133,6 +181,117 @@ fn placeholder_index(s: &String) -> (u8, usize) {
 }
 
 impl Gen {
+    /// Every function to lower with its symbol, in the order of the
+    /// object (a group's closures are numbered within the group).
+    pub(crate) fn jobs(&mut self) -> Vec<Job> {
+        let p = self.p;
+        let mut jobs: Vec<Job> = Vec::new();
+        for gp in p.groups.iter() {
+            let grp = *gp;
+            // (A separately compiled crate's: in its object.)
+            if grp.external {
+                continue;
+            }
+            let mut todo: Vec<&mut Func> = Vec::new();
+            collect_closures(grp.rep.func, &mut todo);
+            jobs.push(Job {
+                grp,
+                f: grp.rep.func,
+                sym: grp.sym.clone(),
+            });
+            let mut k = 0;
+            for c in todo.iter() {
+                let s = `${grp.sym}_c${k}`.to_string();
+                self.closure
+                    .insert(`${grp.sym}/${c.id}`.to_string(), s.clone());
+                jobs.push(Job { grp, f: *c, sym: s });
+                k += 1;
+            }
+        }
+        jobs
+    }
+
+    /// Numbers the symbols functions refer to, so that workers give their
+    /// relocations numbers (the linker then looks nothing up by name).
+    pub(crate) fn number_symbols(&mut self, jobs: &Vec<Job>) {
+        let p = self.p;
+        for grp in p.groups.iter() {
+            self.o.id(grp.sym.as_str());
+        }
+        for j in jobs.iter() {
+            self.o.id(j.sym.as_str());
+        }
+        for v in p.vtable_list.iter() {
+            self.o.id(v.sym.as_str());
+        }
+        for (_, sym) in self.statics.iter() {
+            self.o.id(sym.as_str());
+        }
+        for sym in RUNTIME_SYMS.iter() {
+            self.o.id(*sym);
+        }
+    }
+
+    /// Lowers the jobs on as many threads as can run at once
+    /// (std::thread::available_parallelism), placing each function in the
+    /// object in order.
+    pub(crate) fn lower_all(
+        &mut self,
+        jobs: &mut Vec<Job>,
+        new_m: &mut dyn FnMut() -> &mut dyn Machine,
+        arch: &str,
+    ) {
+        let p = self.p;
+        let mut nw = match thread::available_parallelism() {
+            Ok(n) => n,
+            Err(_) => 1,
+        };
+        if nw > jobs.len() / CHUNK {
+            nw = jobs.len() / CHUNK;
+        }
+        let next = &std::sync::atomic::AtomicUsize::new(0);
+        let order = job_order(jobs);
+        // Functions are placed in the order they are taken, each as soon as
+        // it is done (while the workers lower the rest).
+        let ids = self.o.ids.clone();
+        let (tx, rx) = channel::<Vec<(usize, &mut FuncOut)>>();
+        let mut hs = Vec::new();
+        if nw > 1 {
+            p.info.ctx.enter_threads();
+        }
+        let mut k = 0;
+        while k < nw || k == 0 {
+            let w = self.worker_gen(new_m(), arch, ids);
+            if nw <= 1 {
+                run_jobs(w, jobs, &order, next, tx);
+            } else {
+                hs.push(thread::spawn(|| run_jobs(w, jobs, &order, next, tx)));
+            }
+            k += 1;
+        }
+        // The start of the text (the stack map table counts from it).
+        self.o.define("_navi_text0", obj::TEXT, 4, false);
+        let mut outs: Vec<Option<&mut FuncOut>> = Vec::new();
+        for _ in jobs.iter() {
+            outs.push(None);
+        }
+        for j in order.iter() {
+            while outs[*j].is_none() {
+                for (d, o) in rx.recv().unwrap().iter() {
+                    outs[*d] = Some(*o);
+                }
+            }
+            self.merge(outs[*j].unwrap());
+            outs[*j] = None;
+        }
+        for h in hs.iter() {
+            h.join().unwrap();
+        }
+        if nw > 1 {
+            p.info.ctx.leave_threads();
+        }
+    }
+
     /// A generator for a worker thread (sharing the plan, the statics and
     /// the closure symbols, read only).
     pub(crate) fn worker_gen(
@@ -162,7 +321,8 @@ impl Gen {
         w
     }
 
-    /// Places a worker's function in the text section.
+    /// Places a function in the text section: a worker's in the order of
+    /// the object, the main thread's when made.
     pub(crate) fn merge(&mut self, out: &mut FuncOut) {
         for e in out.errs.iter() {
             self.errorf(e.clone());
@@ -211,7 +371,9 @@ impl Gen {
         } else {
             4
         };
-        let off = self.o.define(out.sym.as_str(), obj::TEXT, align, false);
+        let off = self
+            .o
+            .define(out.sym.as_str(), obj::TEXT, align, out.global);
         let rsym = `${out.sym}.r`.to_string();
         self.o
             .define_at(rsym.as_str(), obj::TEXT, off + out.reg_off as u64, false);
@@ -266,8 +428,10 @@ impl Gen {
         }
     }
 
-    /// A worker's emit_func: the function goes to outs.
-    fn emit_out(&mut self, sym: &str) {
+    /// The machine's current function, to be placed by merge (global:
+    /// whether sym is global). A worker's collects what lowering it named
+    /// (strings, locations, C symbols) and its errors.
+    pub(crate) fn func_out(&mut self, sym: &str, global: bool) -> &mut FuncOut {
         let c = self.m.finish();
         let name = if self.cur_name.len() > 0 {
             self.cur_name.clone()
@@ -307,8 +471,11 @@ impl Gen {
         self.cur_reg_off = 0;
         let c_off = self.cur_c_off;
         self.cur_c_off = -1;
+        // (The main thread's errors are its own: in self.errs already.)
+        let errs = if self.worker { self.errs } else { Vec::new() };
         let out = &mut FuncOut {
             sym: sym.to_string(),
+            global,
             frame: c.frame,
             reg_off,
             c_off,
@@ -322,7 +489,7 @@ impl Gen {
             locs: self.flocs,
             undef: self.fundef,
             libs: self.flibs,
-            errs: self.errs,
+            errs,
             failed: false,
         };
         if c.err.len() > 0 {
@@ -344,75 +511,16 @@ impl Gen {
         self.floc_pos = HashMap::new();
         self.fundef = Vec::new();
         self.flibs = Vec::new();
-        self.errs = Vec::new();
-        self.outs.push(out);
+        if self.worker {
+            self.errs = Vec::new();
+        }
+        out
     }
 
-    /// Places the machine's current function in the text section.
+    /// Places the machine's current function (the main thread's) in the
+    /// text section.
     pub(crate) fn emit_func(&mut self, sym: &str, global: bool) {
-        if self.worker {
-            self.emit_out(sym);
-            return;
-        }
-        let c = self.m.finish();
-        if c.err.len() > 0 {
-            self.errorf(`${sym}: ${c.err}`.to_string());
-            return;
-        }
-        let align = if self.o.arch == "amd64" {
-            16
-        } else if self.o.arch == "wasm32" {
-            1
-        } else {
-            4
-        };
-        let off = self.o.define(sym, obj::TEXT, align, global);
-        let rsym = `${sym}.r`.to_string();
-        self.o.define_at(
-            rsym.as_str(),
-            obj::TEXT,
-            off + self.cur_reg_off as u64,
-            false,
-        );
-        self.cur_reg_off = 0;
-        if self.cur_c_off >= 0 {
-            let csym = `${sym}.c`.to_string();
-            self.o
-                .define_at(csym.as_str(), obj::TEXT, off + self.cur_c_off as u64, false);
-            self.cur_c_off = -1;
-        }
-        self.o.append(obj::TEXT, c.code.as_slice());
-        if c.frame >= 0 {
-            self.o
-                .frames
-                .push((off, c.code.len() as u64, c.frame as u64));
-        }
-        if self.dwarf {
-            let name = if self.cur_name.len() > 0 {
-                self.cur_name.clone()
-            } else {
-                sym.to_string()
-            };
-            self.o.funcs.push(obj::FuncRange {
-                name,
-                off,
-                size: c.code.len() as u64,
-            });
-            for (o, f, pos) in self.cur_lines.iter() {
-                let fi = self.o.file_id(&f.name);
-                self.o.lines.push(obj::Line {
-                    off: off + *o as u64,
-                    file: fi,
-                    line: f.line_of(*pos),
-                });
-            }
-            self.cur_lines = Vec::new();
-            self.cur_file = None;
-            self.cur_name = String::new();
-        }
-        for r in c.relocs.iter() {
-            self.o
-                .reloc(obj::TEXT, off as u32 + r.off, r.kind, r.sym.as_str());
-        }
+        let out = self.func_out(sym, global);
+        self.merge(out);
     }
 }

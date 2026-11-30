@@ -21,17 +21,13 @@
 //! helpers on MIR operands, with its values stored to the frame for them
 //! (ssa_bridged).
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, mpmc::channel},
-    thread,
-};
+use std::{collections::HashMap, sync::Mutex};
 
 use crate::{
     backend::{fngen::*, machine::*, parallel::*},
     codegen::{Group, Inst, Plan},
     layout::{Computer, Layout},
-    mir::{Func, Rvalue, Stmt},
+    mir::Func,
     obj::{self, Object},
     resolve::{Def, Module, Node},
     syntax::{
@@ -154,10 +150,9 @@ pub struct Gen {
     /// Field types by (type id, variant).
     ftypes: HashMap<u64, Vec<&Type>>,
     pub(crate) loc_ty: &Type,
-    /// A worker lowers functions into outs; the current function's strings,
-    /// locations and C symbols are collected for its FuncOut.
+    /// A worker's functions go to the main thread (FuncOut); the current
+    /// function's strings, locations and C symbols are collected for it.
     pub(crate) worker: bool,
-    pub(crate) outs: Vec<&mut FuncOut>,
     pub(crate) fstrs: Vec<Vec<u8>>,
     pub(crate) fstr_ix: HashMap<Vec<u8>, usize>,
     pub(crate) flocs: Vec<LocData>,
@@ -229,7 +224,6 @@ pub(crate) fn new_gen(
         ftypes: HashMap::new(),
         loc_ty,
         worker: false,
-        outs: Vec::new(),
         fstrs: Vec::new(),
         fstr_ix: HashMap::new(),
         flocs: Vec::new(),
@@ -309,165 +303,16 @@ fn generate_dyn(
     let loc_def = p.info.lang_def("Location").unwrap();
     let loc_ty = p.info.ctx.adt(loc_def, Vec::new());
     let g = new_gen(p, arch, new_m(), tgt.clone(), dwarf, lock, loc_ty);
-    let mut i = 0;
-    while i < p.statics.len() {
-        let d = p.statics[i];
-        g.statics.insert(
-            d.id,
-            crate::symbols::symbol(
-                "_navi_s_",
-                d.name.as_str(),
-                crate::symbols::def_id(d).as_str(),
-            ),
-        );
-        i += 1;
-    }
-    for d in p.ext_statics.iter() {
-        g.statics.insert(
-            d.id,
-            crate::symbols::symbol(
-                "_navi_s_",
-                d.name.as_str(),
-                crate::symbols::def_id(*d).as_str(),
-            ),
-        );
-    }
-    // Every function with its symbol (a group's closures are numbered
-    // within the group).
-    let mut jobs: Vec<Job> = Vec::new();
-    for gp in p.groups.iter() {
-        let grp = *gp;
-        // (A separately compiled crate's: in its object.)
-        if grp.external {
-            continue;
-        }
-        let mut todo: Vec<&mut Func> = Vec::new();
-        collect_closures(grp.rep.func, &mut todo);
-        jobs.push(Job {
-            grp,
-            f: grp.rep.func,
-            sym: grp.sym.clone(),
-        });
-        let mut k = 0;
-        for c in todo.iter() {
-            let s = `${grp.sym}_c${k}`.to_string();
-            g.closure
-                .insert(`${grp.sym}/${c.id}`.to_string(), s.clone());
-            jobs.push(Job { grp, f: *c, sym: s });
-            k += 1;
-        }
-    }
-    // Number the symbols functions refer to, so that workers give their
-    // relocations numbers (the linker then looks nothing up by name).
-    for grp in p.groups.iter() {
-        g.o.id(grp.sym.as_str());
-    }
-    for j in jobs.iter() {
-        g.o.id(j.sym.as_str());
-    }
-    for v in p.vtable_list.iter() {
-        g.o.id(v.sym.as_str());
-    }
-    for (_, sym) in g.statics.iter() {
-        g.o.id(sym.as_str());
-    }
-    for sym in RUNTIME_SYMS.iter() {
-        g.o.id(*sym);
-    }
-    let mut nw = match thread::available_parallelism() {
-        Ok(n) => n,
-        Err(_) => 1,
-    };
-    if nw > jobs.len() / CHUNK {
-        nw = jobs.len() / CHUNK;
-    }
-    let next = &std::sync::atomic::AtomicUsize::new(0);
-    // The largest functions first (as Go does): a large one taken last
-    // would keep the others waiting.
-    let mut sizes: Vec<(usize, usize)> = Vec::new();
-    let mut ji = 0;
-    while ji < jobs.len() {
-        let mut n = 0;
-        for b in jobs[ji].f.blocks.iter() {
-            n += b.stmts.len() + 1;
-        }
-        sizes.push((n, ji));
-        ji += 1;
-    }
-    sizes.sort_by(|a, b| {
-        if a.0 != b.0 {
-            b.0.cmp(&a.0)
-        } else {
-            a.1.cmp(&b.1)
-        }
-    });
-    let mut order: Vec<usize> = Vec::new();
-    for (_, j) in sizes.iter() {
-        order.push(*j);
-    }
-    // Functions are placed in the order they are taken, each as soon as
-    // it is done (while the workers lower the rest).
-    let ids = g.o.ids.clone();
-    let (tx, rx) = channel::<Vec<(usize, &mut FuncOut)>>();
-    let mut hs = Vec::new();
-    if nw > 1 {
-        p.info.ctx.enter_threads();
-    }
-    let mut k = 0;
-    while k < nw || k == 0 {
-        let w = g.worker_gen(new_m(), arch, ids);
-        if nw <= 1 {
-            run_jobs(w, &mut jobs, &order, next, tx);
-        } else {
-            hs.push(thread::spawn(|| run_jobs(w, &mut jobs, &order, next, tx)));
-        }
-        k += 1;
-    }
-    // The start of the text (the stack map table counts from it).
-    g.o.define("_navi_text0", obj::TEXT, 4, false);
-    let mut outs: Vec<Option<&mut FuncOut>> = Vec::new();
-    for _ in jobs.iter() {
-        outs.push(None);
-    }
-    for j in order.iter() {
-        while outs[*j].is_none() {
-            for (d, o) in rx.recv().unwrap().iter() {
-                outs[*d] = Some(*o);
-            }
-        }
-        g.merge(outs[*j].unwrap());
-        outs[*j] = None;
-    }
-    for h in hs.iter() {
-        h.join().unwrap();
-    }
-    if nw > 1 {
-        p.info.ctx.leave_threads();
-    }
-    if p.library.len() == 0 {
-        g.gen_main();
-        g.gen_run_defers();
-        g.gen_sched();
-        if g.tgt.wasm {
-            g.gen_idle();
-        }
-    } else {
-        g.gen_crate_init();
-    }
+    g.name_statics();
+    let mut jobs = g.jobs();
+    g.number_symbols(&jobs);
+    g.lower_all(&mut jobs, new_m, arch);
+    g.gen_runtime();
     g.gen_data();
     if g.errs.len() > 0 {
         return Err(g.errs.join("\n"));
     }
-    if g.ssa_check > 0 {
-        let (ok, not) = crate::backend::ssagen::counts();
-        eprintln(`ssa: ${ok} functions built, ${not} not`);
-    }
-    if g.ssa_time {
-        let ms = |i: usize| crate::backend::ssagen::time(i) / 1000000;
-        eprintln(
-            `ssa: build ${ms(0)} ms, optimize ${ms(1)} ms, allocate ${ms(2)} ms, emit ${ms(3)} ms (cpu, all threads)`,
-        );
-    }
+    g.report_ssa();
     Ok(g.o)
 }
 
@@ -545,6 +390,34 @@ fn add_file_mods(m: &Module, out: &mut HashMap<String, String>) {
 impl Gen {
     pub(crate) fn errorf(&mut self, msg: String) {
         self.errs.push(msg);
+    }
+
+    /// The statics' symbols.
+    fn name_statics(&mut self) {
+        let p = self.p;
+        let mut i = 0;
+        while i < p.statics.len() {
+            let d = p.statics[i];
+            self.statics.insert(
+                d.id,
+                crate::symbols::symbol(
+                    "_navi_s_",
+                    d.name.as_str(),
+                    crate::symbols::def_id(d).as_str(),
+                ),
+            );
+            i += 1;
+        }
+        for d in p.ext_statics.iter() {
+            self.statics.insert(
+                d.id,
+                crate::symbols::symbol(
+                    "_navi_s_",
+                    d.name.as_str(),
+                    crate::symbols::def_id(*d).as_str(),
+                ),
+            );
+        }
     }
 
     /// The layout of t (cached here; computed under the lock: the
@@ -787,7 +660,8 @@ impl Gen {
         }
     }
 
-    pub(crate) fn gen_func(&mut self, grp: &mut Group, f: &mut Func, sym: String) {
+    /// A worker's function lowered, to be placed by merge.
+    pub(crate) fn gen_func(&mut self, grp: &mut Group, f: &mut Func, sym: String) -> &mut FuncOut {
         // (A function too long for a conditional branch to reach its
         // label is made again with long ones: making one changes only the
         // current function's state.)
@@ -798,7 +672,7 @@ impl Gen {
             self.gen_func_once(grp, f);
         }
         self.m.long_branches(false);
-        self.emit_func(sym.as_str(), false);
+        self.func_out(sym.as_str(), false)
     }
 
     fn gen_func_once(&mut self, grp: &mut Group, f: &mut Func) {
@@ -868,21 +742,6 @@ pub(crate) fn c_entry(d: Option<&mut Def>) -> bool {
     match &d.node {
         Node::Item(Item::Fn(f)) => f.abi == "C" && f.body.is_some(),
         _ => false,
-    }
-}
-
-fn collect_closures(f: &Func, todo: &mut Vec<&mut Func>) {
-    for b in f.blocks.iter() {
-        for s in b.stmts.iter() {
-            if let Stmt::Assign { rv, .. } = s {
-                if let Rvalue::Aggregate { closure, .. } = rv {
-                    if let Some(c) = closure {
-                        todo.push(*c);
-                        collect_closures(*c, todo);
-                    }
-                }
-            }
-        }
     }
 }
 
