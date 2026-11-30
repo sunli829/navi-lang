@@ -1,11 +1,11 @@
 //! Turns the code generation plan into machine code and data for any
 //! architecture: lowers MIR to the abstract operations of a Machine and
-//! lays out dictionaries, vtables, locations, statics and strings in a
+//! lays out vtables, locations, statics and strings in a
 //! format-neutral object.
 //!
 //! Internal calling convention (all navi functions, closures and shims):
-//! CTX is the dictionary of the instance (for closures the environment,
-//! whose word at -8 holds the dictionary), RET the address of the result
+//! CTX is a closure's environment (other functions ignore it), RET the
+//! address of the result
 //! slot, LOC the caller location for #[track_caller]; arguments are on the
 //! caller's stack at sp+off, each rounded up to 8 bytes (the callee sees
 //! them at FP+16+off; the SSA backend passes the first words in registers,
@@ -32,7 +32,7 @@ use std::{
 
 use crate::{
     backend::machine::*,
-    codegen::{self, DictEntry, Group, Inst, Plan, Target, Vtable},
+    codegen::{self, Group, Inst, Plan, Target, Vtable},
     layout::{self, Computer, Layout},
     mir::{self, Const, Func, Operand, Place, Rvalue, Stmt, Term},
     obj::{self, Object},
@@ -482,9 +482,6 @@ pub fn generate(
     // relocations numbers (the linker then looks nothing up by name).
     for grp in p.groups.iter() {
         g.o.id(grp.sym.as_str());
-        for inst in grp.insts.iter() {
-            g.o.id(inst.dict.as_str());
-        }
     }
     for j in jobs.iter() {
         g.o.id(j.sym.as_str());
@@ -638,9 +635,6 @@ fn check_symbols(p: &Plan) -> Result<(), String> {
             continue;
         }
         add(&g.sym)?;
-        for i in g.insts.iter() {
-            add(&i.dict)?;
-        }
     }
     for d in p.desc_list.iter() {
         add(&d.sym)?;
@@ -1279,7 +1273,7 @@ impl Gen {
         fm
     }
 
-    /// Writes strings, locations, dictionaries, vtables and statics.
+    /// Writes strings, locations, vtables and statics.
     fn gen_data(&mut self) {
         // The stack maps by code address: [count, the text's start, where
         // the maps start (from the table), then for each function by
@@ -1354,34 +1348,6 @@ impl Gen {
                 fs.as_str(),
             );
             li += 1;
-        }
-        // Dictionaries: [code, ctx] per slot (vtables: [vtable, 0]).
-        for grp in self.p.groups.iter() {
-            if grp.external {
-                continue;
-            }
-            for inst in grp.insts.iter() {
-                let off = self.o.define(inst.dict.as_str(), obj::DATA_CONST, 8, false);
-                let n = grp.nslots as i64;
-                if n == 0 {
-                    self.o.zeros(obj::DATA_CONST, 8);
-                    continue;
-                }
-                self.o.zeros(obj::DATA_CONST, 16 * n);
-                let entries = self.p.dict_entries(*inst);
-                let mut i = 0;
-                while i < entries.len() {
-                    let at = off as u32 + (16 * i) as u32;
-                    match &entries[i] {
-                        DictEntry::Target(t) => self.target_words(at, *t),
-                        DictEntry::Vtable(v) => {
-                            self.o
-                                .reloc(obj::DATA_CONST, at, obj::ABS64, v.sym.as_str())
-                        }
-                    }
-                    i += 1;
-                }
-            }
         }
         // Vtables: [code, ctx] per dyn method.
         let mut vts: Vec<&mut Vtable> = self.p.vtable_list.clone();
@@ -1664,8 +1630,6 @@ impl Gen {
                 let i = t.inst.unwrap();
                 self.o
                     .reloc(obj::DATA_CONST, at, obj::ABS64, i.grp().sym.as_str());
-                self.o
-                    .reloc(obj::DATA_CONST, at + 8, obj::ABS64, i.dict.as_str());
             }
             codegen::T_INTRINSIC => {
                 if t.intrinsic == "type_desc" || t.intrinsic == "type_info" {
@@ -1687,7 +1651,7 @@ impl Gen {
                 }
             }
             _ => {
-                self.errorf("virtual call target in a dictionary".to_string());
+                self.errorf("virtual call target in a vtable".to_string());
             }
         }
     }
@@ -1748,7 +1712,7 @@ impl Gen {
             };
             m.adr_sym(RET, &self.statics[&d.id]);
             m.adr_sym(LOC, &main_loc);
-            m.adr_sym(CTX, &inst.dict);
+            m.mov_imm(CTX, 0);
             m.call(&inst.grp().sym);
         }
         let set_args = self.p.runtime[&"set_args".to_string()];
@@ -1760,13 +1724,13 @@ impl Gen {
         m.store(8, V1, SP, 8);
         m.addr_of(RET, SP, 16);
         m.adr_sym(LOC, &main_loc);
-        m.adr_sym(CTX, &set_args.dict);
+        m.mov_imm(CTX, 0);
         m.call(&set_args.grp().sym);
         // Create the main green thread and continue on its stack.
         let init = self.p.runtime[&"sched_init".to_string()];
         m.addr_of(RET, SP, 0);
         m.adr_sym(LOC, &main_loc);
-        m.adr_sym(CTX, &init.dict);
+        m.mov_imm(CTX, 0);
         m.call(&init.grp().sym);
         m.load(8, V1, SP, 0);
         m.adr_sym(I1, &"_navi_os_sp".to_string());
@@ -1793,18 +1757,18 @@ impl Gen {
             };
             m.adr_sym(RET, &self.statics[&d.id]);
             m.adr_sym(LOC, &main_loc);
-            m.adr_sym(CTX, &inst.dict);
+            m.mov_imm(CTX, 0);
             m.call(&inst.grp().sym);
         }
         m.addr_of(RET, SP, 0);
         m.adr_sym(LOC, &main_loc);
-        m.adr_sym(CTX, &main.dict);
+        m.mov_imm(CTX, 0);
         m.call(&main.grp().sym);
         // The standard output's buffer goes out first (Rust's at exit).
         let fl = self.p.runtime[&"exit_flush".to_string()];
         m.addr_of(RET, SP, 0);
         m.adr_sym(LOC, &main_loc);
-        m.adr_sym(CTX, &fl.dict);
+        m.mov_imm(CTX, 0);
         m.call(&fl.grp().sym);
         // The main G may finish on another OS thread: exit from here.
         m.mov_imm(V1, 0);
@@ -1829,12 +1793,12 @@ impl Gen {
         let rt_loc = self.loc_at("<runtime>", 0, 0);
         let ms = self.p.runtime[&"morestack".to_string()];
         m.begin();
-        m.morestack(ms.grp().sym.as_str(), ms.dict.as_str(), rt_loc.as_str());
+        m.morestack(ms.grp().sym.as_str(), rt_loc.as_str());
         self.emit_func("_navi_morestack", false);
 
         let mst = self.p.runtime[&"mstart".to_string()];
         m.begin();
-        m.mstart(mst.grp().sym.as_str(), mst.dict.as_str(), rt_loc.as_str());
+        m.mstart(mst.grp().sym.as_str(), rt_loc.as_str());
         self.emit_func("_navi_mstart", false);
 
         m.begin();
@@ -1867,7 +1831,7 @@ impl Gen {
         m.addr_of(RET, SP, 0);
         let tl = self.loc_at("<thread>", 0, 0);
         m.adr_sym(LOC, &tl);
-        m.adr_sym(CTX, &gm.dict);
+        m.mov_imm(CTX, 0);
         m.call(&gm.grp().sym);
         m.trap();
         self.emit_func("_navi_gstart", false);
@@ -1913,7 +1877,7 @@ impl Gen {
         m.prologue(32);
         m.addr_of(RET, SP, 0);
         m.adr_sym(LOC, &loc);
-        m.adr_sym(CTX, &cb.dict);
+        m.mov_imm(CTX, 0);
         m.call(&cb.grp().sym);
         m.ret();
         self.emit_func("_navi_jscb", true);
@@ -1948,7 +1912,7 @@ impl Gen {
             m.prologue(32);
             m.adr_sym(RET, &self.statics[&d.id]);
             m.adr_sym(LOC, &loc);
-            m.adr_sym(CTX, &inst.dict);
+            m.mov_imm(CTX, 0);
             m.call(&inst.grp().sym);
             m.ret();
             let si = static_init_sym(self.statics[&d.id].as_str());
@@ -2326,9 +2290,6 @@ impl FnGen {
                     bits[i / 64] = bits[i / 64] | 1u64 << (i % 64) as u32;
                 }
             };
-            if self.keeps_ctx() {
-                set(SLOT_CTX);
-            }
             if self.keeps_ret() {
                 set(SLOT_RET);
             }
@@ -2741,13 +2702,7 @@ impl FnGen {
     /// Materializes a function constant as (code, ctx).
     fn fn_value(&mut self, c: &Const, code: Reg, ctx: Reg) {
         let m = self.m;
-        let (t, slot) = self.g.p.site_target(self.inst, c);
-        if slot >= 0 {
-            m.load(8, I1, FP, SLOT_CTX);
-            m.load(8, code, I1, 16 * slot);
-            m.load(8, ctx, I1, 16 * slot + 8);
-            return;
-        }
+        let t = self.g.p.site_target(self.inst, c);
         match t.kind {
             codegen::T_INST => {
                 let i = t.inst.unwrap();
@@ -2759,7 +2714,7 @@ impl FnGen {
                     return;
                 }
                 m.adr_sym(code, &i.grp().sym);
-                m.adr_sym(ctx, &i.dict);
+                m.mov_imm(ctx, 0);
             }
             codegen::T_INTRINSIC => {
                 if t.intrinsic == "extern" {
@@ -2850,12 +2805,9 @@ impl FnGen {
         let loc = self.g.loc_at("<C callback>", 0, 0);
         let cb = &CCallback {
             sym: self.grp.sym.clone(),
-            dict: self.inst.dict.clone(),
             loc,
             enter: enter.grp().sym.clone(),
-            enter_dict: enter.dict.clone(),
             exit: exit.grp().sym.clone(),
-            exit_dict: exit.dict.clone(),
             tls_get,
             abort,
             args,
@@ -3067,7 +3019,7 @@ impl FnGen {
         m.addr_of(RET, FP, self.res_off);
         let l = self.g.loc_at("<runtime>", 0, 0);
         m.adr_sym(LOC, &l);
-        m.adr_sym(CTX, &inst.dict);
+        m.mov_imm(CTX, 0);
         m.call(&inst.grp().sym);
     }
 
@@ -3158,18 +3110,12 @@ impl FnGen {
 
     // A closure value (code in V1, environment in V2): ops[0] is the
     // environment's address (a local tuple, in the frame or a heap cell:
-    // the dictionary's word, then the captures, docs/closures.md).
+    // an unused word (it held a dictionary: docs/mono.md), then the
+    // captures, docs/closures.md).
     fn closure(&mut self, ops: &Vec<Operand>, cf: &Func) {
         let m = self.m;
         self.load_scalar(&ops[0], BASE);
-        // The closure's dictionary: this function's (none kept: none read).
-        // (Static data: no barrier.)
-        if self.keeps_ctx() {
-            m.load(8, T1, FP, SLOT_CTX);
-            m.store(8, T1, BASE, 0);
-        } else {
-            m.store_zero(8, BASE, 0);
-        }
+        m.store_zero(8, BASE, 0);
         let s = self.g.closure_sym(self.grp, cf);
         m.adr_sym(V1, &s);
         m.addr_of(V2, BASE, 8);
@@ -3264,12 +3210,6 @@ impl FnGen {
     }
 
     // --- Terminators ---------------------------------------------------------
-
-    /// Whether the function reads its dictionary (CTX): a closure's
-    /// environment, or a generic group with dictionary slots.
-    fn keeps_ctx(&self) -> bool {
-        self.f.closure || self.inst.grp().nslots > 0
-    }
 
     /// Whether the function reads its caller's location (LOC):
     /// #[track_caller] and shims.
@@ -3713,7 +3653,7 @@ impl FnGen {
     // (its first argument the receiver).
     fn defer_virtual(&mut self, fn_op: &Operand) -> bool {
         if fn_op.kind == mir::OP_CONST && fn_op.cnst.unwrap().kind == mir::C_FN {
-            let (t, _) = self.g.p.site_target(self.inst, fn_op.cnst.unwrap());
+            let t = self.g.p.site_target(self.inst, fn_op.cnst.unwrap());
             return t.kind == codegen::T_VIRTUAL;
         }
         false
@@ -3731,7 +3671,7 @@ impl FnGen {
         let mut is_virtual = false;
         let mut ret_ty: Option<&Type> = None;
         if fn_op.kind == mir::OP_CONST && fn_op.cnst.unwrap().kind == mir::C_FN {
-            let (t, _) = self.g.p.site_target(self.inst, fn_op.cnst.unwrap());
+            let t = self.g.p.site_target(self.inst, fn_op.cnst.unwrap());
             match t.kind {
                 codegen::T_VIRTUAL => {
                     is_virtual = true;
@@ -3796,7 +3736,7 @@ impl FnGen {
         };
         let mut tgt: Option<&mut Target> = None;
         if fn_op.kind == mir::OP_CONST && fn_op.cnst.unwrap().kind == mir::C_FN {
-            let (t, _) = self.g.p.site_target(self.inst, fn_op.cnst.unwrap());
+            let t = self.g.p.site_target(self.inst, fn_op.cnst.unwrap());
             tgt = Some(t);
         }
         m.addr_of(BASE, FP, slot);
@@ -4076,13 +4016,8 @@ impl FnGen {
                 let bi = (v.aux_int >> 32) as usize;
                 let si = (v.aux_int & 0xffffffff) as usize;
                 let key = codegen::dyn_site(self.f, bi, si);
-                let (vt, slot) = self.g.p.site_vtable(self.inst, &key);
-                if slot >= 0 {
-                    m.load(8, r, FP, SLOT_CTX);
-                    m.load(8, r, r, 16 * slot);
-                } else {
-                    m.adr_sym(r, &vt.sym);
-                }
+                let vt = self.g.p.site_vtable(self.inst, &key);
+                m.adr_sym(r, &vt.sym);
             }
             crate::ssa::OP_CLOSURECODE => {
                 if let crate::ssa::Aux::Rv(rv) = &v.aux {
@@ -4214,7 +4149,7 @@ impl FnGen {
             }
         };
         match &v.aux {
-            crate::ssa::Aux::Call(t, _, _) => {
+            crate::ssa::Aux::Call(t, _) => {
                 if let Term::Call { fn_op, args, .. } = *t {
                     let mut fo: Vec<Operand> = Vec::new();
                     fo.push(fn_op.clone());
@@ -4390,7 +4325,7 @@ impl FnGen {
                     || v.op == crate::ssa::OP_CLOSURE
                     || v.op == crate::ssa::OP_DEFER;
                 if v.op == crate::ssa::OP_CALL {
-                    if let crate::ssa::Aux::Call(_, None, _) = &v.aux {
+                    if let crate::ssa::Aux::Call(_, None) = &v.aux {
                         bridged = true;
                     }
                 }
@@ -4584,10 +4519,6 @@ impl FnGen {
             if !sf.is_var[1] {
                 m.store(8, CTX, FP, self.loff[1]);
             }
-            m.load(8, I1, CTX, -8);
-            m.store(8, I1, FP, SLOT_CTX);
-        } else if self.keeps_ctx() {
-            m.store(8, CTX, FP, SLOT_CTX);
         }
         if self.keeps_ret() {
             m.store(8, RET, FP, SLOT_RET);
@@ -5650,8 +5581,8 @@ impl FnGen {
             }
             crate::ssa::OP_CALL => self.ssa_call(v),
             crate::ssa::OP_INTRINSIC => {
-                let (t, tg, slot) = match &v.aux {
-                    crate::ssa::Aux::Call(t, Some(tg), slot) => (*t, *tg, *slot),
+                let (t, tg) = match &v.aux {
+                    crate::ssa::Aux::Call(t, Some(tg)) => (*t, *tg),
                     _ => return,
                 };
                 let (args, dest, target, pos) = match t {
@@ -5664,12 +5595,6 @@ impl FnGen {
                     } => (args, dest, *target, *pos),
                     _ => return,
                 };
-                if slot >= 0 {
-                    // type_desc in shared code: from the dictionary.
-                    m.load(8, V1, FP, SLOT_CTX);
-                    m.load(8, V1, V1, 16 * slot);
-                    return;
-                }
                 let dt = self.place_type(dest);
                 if tg.intrinsic == "asm" {
                     // The arguments' words straight to the outgoing area.
@@ -6222,8 +6147,8 @@ impl FnGen {
     /// A call: the arguments to the outgoing area, then the call as call's.
     fn ssa_call(&mut self, v: &mut crate::ssa::Value) {
         let m = self.m;
-        let (t, tgt, slot) = match &v.aux {
-            crate::ssa::Aux::Call(t, tg, slot) => (*t, *tg, *slot),
+        let (t, tgt) = match &v.aux {
+            crate::ssa::Aux::Call(t, tg) => (*t, *tg),
             _ => return,
         };
         let (fn_op, args, pos) = match t {
@@ -6254,7 +6179,7 @@ impl FnGen {
             }
         }
         let thin_recv = match tgt {
-            Some(tt) => slot < 0 && tt.kind == codegen::T_VIRTUAL,
+            Some(tt) => tt.kind == codegen::T_VIRTUAL,
             None => false,
         };
         // The SSA arguments: the callee's words (not constant), then each
@@ -6270,7 +6195,7 @@ impl FnGen {
         let mut vtable: Option<&mut crate::ssa::Value> = None;
         // Direct calls take their words in registers (to the .r entry).
         let direct = match tgt {
-            Some(tt) => slot < 0 && tt.kind == codegen::T_INST,
+            Some(tt) => tt.kind == codegen::T_INST,
             None => false,
         };
 
@@ -6381,14 +6306,7 @@ impl FnGen {
                 m.call_reg(BASE);
             }
             Some(tt) => {
-                if slot >= 0 {
-                    m.load(8, BASE, FP, SLOT_CTX);
-                    m.load(8, CTX, BASE, 16 * slot + 8);
-                    m.load(8, BASE, BASE, 16 * slot);
-                    self.pass_loc(pos);
-                    self.ssa_ret_addr(v);
-                    m.call_reg(BASE);
-                } else if tt.kind == codegen::T_VIRTUAL {
+                if tt.kind == codegen::T_VIRTUAL {
                     let mut vt = self.ssa_in(vtable.unwrap(), V2);
                     if vt == CTX {
                         m.mov(V2, vt);
@@ -6412,9 +6330,6 @@ impl FnGen {
                         m.mov_imm(RET, 0);
                     } else {
                         self.ssa_ret_addr(v);
-                    }
-                    if !direct || ins.grp().nslots > 0 || ins.func.closure {
-                        m.adr_sym(CTX, &ins.dict);
                     }
                     // Register arguments enter at .r, stack ones at the stub.
                     let entry = if direct {
