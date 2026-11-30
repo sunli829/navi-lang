@@ -303,6 +303,16 @@ mkdir -p "$d"
 printf 'extern "C" {\n    fn qsort(base: *mut u8, n: usize, size: usize, cmp: extern "C" fn(*const u8, *const u8) -> i32);\n}\nextern "C" fn cmp(a: *const u8, b: *const u8) -> i32 {\n    defer println("callback defer");\n    if unsafe { *(a as *const i32) } == 3 { panic("boom in callback"); }\n    0\n}\nfn main() {\n    defer println("main defer");\n    let mut v = [5i32, 3, 1, 4];\n    unsafe { qsort(&mut v as *mut [i32; 4] as *mut u8, 4, 4, cmp); }\n    println("after");\n}\n' > "$d/main.navi"
 c=0; o=$(cd "$d" && "$navi" run main.navi 2>&1) || c=$?
 if [ "$c" = 101 ] && echo "$o" | grep -q "boom in callback" && ! echo "$o" | grep -q "main defer\|after"; then echo "ok   panic in a C callback"; else echo "FAIL panic in a C callback (exit $c)"; echo "$o" | tail -5; fail=1; fi
+# A log record's target is the module path the compiler gives the caller
+# (it was derived from the file's path: the directory's name, not the
+# package's).
+d=$tmp/logdir/not-the-name
+mkdir -p "$d/src/net"
+printf '[package]\nname = "app"\n' > "$d/navi.toml"
+printf 'mod net;\nuse std::log::{self, LevelFilter, Log, Metadata, Record};\nstruct P;\nimpl Log for P {\n    fn enabled(&self, m: &Metadata) -> bool { true }\n    fn log(&self, r: &Record) { println(r.target()); }\n    fn flush(&self) {}\n}\nfn main() { log::set_logger(&P).unwrap(); log::set_max_level(LevelFilter::Trace); log::info("a"); net::go(); }\n' > "$d/src/main.navi"
+printf 'pub fn go() { std::log::info("b"); }\n' > "$d/src/net/mod.navi"
+o=$(cd "$d" && "$navi" run 2>&1 | tr '\n' ' ')
+if [ "$o" = "app app::net " ]; then echo "ok   log targets are module paths"; else echo "FAIL log targets are module paths: $o"; fail=1; fi
 # Test functions' signatures and #[should_panic] are checked with the
 # crate: every one wrong reported at its position (the driver printed the
 # first, without one).
