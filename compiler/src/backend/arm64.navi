@@ -4,6 +4,7 @@
 
 use crate::{
     backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RT_ABI, RtRoutines},
+    enc::arm64 as e,
     obj::{self, Reloc},
 };
 
@@ -22,30 +23,17 @@ const X14: R = 14;
 const X15: R = 15;
 const X16: R = 16;
 const X17: R = 17;
-const XFP: R = 29;
-const LR: R = 30;
-const XSP: R = 31;
-const ZR: R = 31;
+const XFP: R = e::FP;
+const LR: R = e::LR;
+const XSP: R = e::SP;
+const ZR: R = e::ZR;
 
 /// A condition code.
-pub type C = u32;
-const CEQ: C = 0;
-const CNE: C = 1;
-const HS: C = 2;
-const LO: C = 3;
-const MI: C = 4;
-const VS: C = 6;
-const HI: C = 8;
-const LS: C = 9;
-const CGE: C = 10;
-const CLT: C = 11;
-const CGT: C = 12;
-const CLE: C = 13;
+pub type C = e::Cond;
 
 const FIX_B: u8 = 0;
 const FIX_BCOND: u8 = 1;
 const FIX_CB: u8 = 2;
-const FIX_ADR: u8 = 3;
 
 struct Fixup {
     at: usize,
@@ -53,7 +41,8 @@ struct Fixup {
     kind: u8,
 }
 
-/// The instructions of one function.
+/// The instructions of one function (encoded by enc::arm64), with labels
+/// and relocations.
 pub struct Asm {
     code: Vec<u32>,
     labels: Vec<i64>,
@@ -78,32 +67,14 @@ fn new_asm() -> &mut Asm {
     }
 }
 
-fn r3(base: u32, rd: R, rn: R, rm: R) -> u32 {
-    base | (rm & 31) << 16 | (rn & 31) << 5 | (rd & 31)
-}
-
-fn ftype(f64: bool) -> u32 {
-    if f64 { 1 << 22 } else { 0 }
-}
-
-fn ldr_scaled(size: i64, store: bool) -> u32 {
+// log2 of an access size (1, 2, 4 or 8 bytes).
+fn size_log2(size: i64) -> u32 {
     match size {
-        1 => return if store { 0x39000000 } else { 0x39400000 },
-        2 => return if store { 0x79000000 } else { 0x79400000 },
-        4 => return if store { 0xB9000000 } else { 0xB9400000 },
-        _ => {}
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        _ => 3,
     }
-    if store { 0xF9000000 } else { 0xF9400000 }
-}
-
-fn ldr_unscaled(size: i64, store: bool) -> u32 {
-    match size {
-        1 => return if store { 0x38000000 } else { 0x38400000 },
-        2 => return if store { 0x78000000 } else { 0x78400000 },
-        4 => return if store { 0xB8000000 } else { 0xB8400000 },
-        _ => {}
-    }
-    if store { 0xF8000000 } else { 0xF8400000 }
 }
 
 impl Asm {
@@ -127,21 +98,20 @@ impl Asm {
             if to < 0 {
                 return "arm64: unbound label".to_string();
             }
-            let d = (to - f.at as i64) as i32;
+            let d = to - f.at as i64;
             let mut w = self.code[f.at];
             match f.kind {
                 FIX_B => {
-                    w = w | ((d as u32) & 0x3ffffff);
+                    w = w | e::imm26(d);
                 }
                 FIX_BCOND | FIX_CB => {
                     if d >= 1 << 18 || d < -(1 << 18) {
                         return "arm64: conditional branch out of range".to_string();
                     }
-                    w = w | (((d as u32) & 0x7ffff) << 5);
+                    w = w | e::imm19(d);
                 }
                 _ => {
-                    let bd = (d * 4) as u32;
-                    w = w | (bd & 3) << 29 | ((bd >> 2) & 0x7ffff) << 5;
+                    w = w | e::adr_field(d * 4);
                 }
             }
             self.code[f.at] = w;
@@ -171,108 +141,96 @@ impl Asm {
     // --- Arithmetic ----------------------------------------------------------
 
     fn add_imm(&mut self, rd: R, rn: R, imm: i64) {
-        self.add_sub_imm(0x91000000, rd, rn, imm);
+        self.add_sub_imm(true, false, false, rd, rn, imm);
     }
     fn sub_imm(&mut self, rd: R, rn: R, imm: i64) {
-        self.add_sub_imm(0xD1000000, rd, rn, imm);
+        self.add_sub_imm(true, true, false, rd, rn, imm);
     }
     fn cmp_imm(&mut self, rn: R, imm: i64) {
-        self.add_sub_imm(0xF1000000, ZR, rn, imm);
+        self.add_sub_imm(true, true, true, ZR, rn, imm);
     }
     fn subs_imm(&mut self, rd: R, rn: R, imm: i64) {
-        self.add_sub_imm(0xF1000000, rd, rn, imm);
+        self.add_sub_imm(true, true, true, rd, rn, imm);
     }
     fn cmn_imm(&mut self, rn: R, imm: i64) {
-        self.add_sub_imm(0xB1000000, ZR, rn, imm);
+        self.add_sub_imm(true, false, true, ZR, rn, imm);
     }
 
-    fn add_sub_imm(&mut self, base: u32, rd: R, rn: R, imm0: i64) {
+    // imm: 12 bits, or 12 bits shifted by 12.
+    fn add_sub_imm(&mut self, x64: bool, sub: bool, setf: bool, rd: R, rn: R, imm0: i64) {
         let mut imm = imm0;
         if imm < 0 || imm >= 1 << 24 || imm >= 4096 && imm & 0xfff != 0 {
             panic(`arm64: immediate ${imm} out of range`);
         }
-        let mut sh = 0u32;
-        if imm >= 4096 {
-            sh = 1;
+        let sh = imm >= 4096;
+        if sh {
             imm = imm >> 12;
         }
-        self.emit(base | sh << 22 | (imm as u32) << 10 | (rn & 31) << 5 | (rd & 31));
+        self.emit(e::add_sub_imm(x64, sub, setf, sh, imm as u32, rn, rd));
     }
 
     fn add(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x8B000000, rd, rn, rm));
+        self.emit(e::add_sub_shifted(
+            true,
+            false,
+            false,
+            e::LSL,
+            rm,
+            0,
+            rn,
+            rd,
+        ));
     }
     fn sub(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0xCB000000, rd, rn, rm));
+        self.emit(e::add_sub_shifted(true, true, false, e::LSL, rm, 0, rn, rd));
     }
     fn adds(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0xAB000000, rd, rn, rm));
+        self.emit(e::add_sub_shifted(true, false, true, e::LSL, rm, 0, rn, rd));
     }
     fn subs(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0xEB000000, rd, rn, rm));
+        self.emit(e::add_sub_shifted(true, true, true, e::LSL, rm, 0, rn, rd));
     }
     fn cmp(&mut self, rn: R, rm: R) {
         self.subs(ZR, rn, rm);
     }
     /// cmp rn, rm, asr #63.
     fn cmp_asr63(&mut self, rn: R, rm: R) {
-        self.emit(r3(0xEB000000, ZR, rn, rm) | 2 << 22 | 63 << 10);
+        self.emit(e::add_sub_shifted(true, true, true, e::ASR, rm, 63, rn, ZR));
     }
     /// add rd, rn, rm (uxtx), usable with SP as rd/rn.
     fn add_ext(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x8B200000, rd, rn, rm) | 3 << 13);
+        self.emit(e::add_sub_ext(true, false, false, rm, e::UXTX, 0, rn, rd));
     }
     /// sub rd, rn, rm (uxtx), usable with SP as rd/rn.
     fn sub_ext(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0xCB200000, rd, rn, rm) | 3 << 13);
+        self.emit(e::add_sub_ext(true, true, false, rm, e::UXTX, 0, rn, rd));
     }
     fn mul(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x9B000000, rd, rn, rm) | 31 << 10);
+        self.emit(e::data3(true, e::MADD, rm, ZR, rn, rd));
     }
     /// rd = ra + rn*rm.
     fn madd(&mut self, rd: R, rn: R, rm: R, ra: R) {
-        self.emit(r3(0x9B000000, rd, rn, rm) | ra << 10);
+        self.emit(e::data3(true, e::MADD, rm, ra, rn, rd));
     }
     /// rd = ra - rn*rm.
     fn msub(&mut self, rd: R, rn: R, rm: R, ra: R) {
-        self.emit(r3(0x9B008000, rd, rn, rm) | ra << 10);
+        self.emit(e::data3(true, e::MSUB, rm, ra, rn, rd));
     }
     fn smulh(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x9B400000, rd, rn, rm) | 31 << 10);
-    }
-    fn sdiv(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x9AC00C00, rd, rn, rm));
-    }
-    fn udiv(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x9AC00800, rd, rn, rm));
+        self.emit(e::data3(true, e::SMULH, rm, ZR, rn, rd));
     }
     fn umulh(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x9BC00000, rd, rn, rm) | 31 << 10);
+        self.emit(e::data3(true, e::UMULH, rm, ZR, rn, rd));
     }
-    fn lslv(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x9AC02000, rd, rn, rm));
+    fn data2(&mut self, opcode: u32, rd: R, rn: R, rm: R) {
+        self.emit(e::data2(true, opcode, rm, rn, rd));
     }
-    fn lsrv(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x9AC02400, rd, rn, rm));
-    }
-    fn asrv(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x9AC02800, rd, rn, rm));
-    }
-    fn and(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0x8A000000, rd, rn, rm));
-    }
-    fn orr(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0xAA000000, rd, rn, rm));
-    }
-    fn eor(&mut self, rd: R, rn: R, rm: R) {
-        self.emit(r3(0xCA000000, rd, rn, rm));
-    }
-    fn mvn(&mut self, rd: R, rm: R) {
-        self.emit(r3(0xAA200000, rd, ZR, rm));
+    fn logical(&mut self, opc: u32, invert: bool, rd: R, rn: R, rm: R) {
+        self.emit(e::logical_shifted(true, opc, invert, e::LSL, rm, 0, rn, rd));
     }
     /// Copies a register (not SP).
     fn mov(&mut self, rd: R, rm: R) {
-        self.orr(rd, ZR, rm);
+        self.logical(e::ORR, false, rd, ZR, rm);
     }
     /// mov rd, rn where either may be SP.
     fn mov_sp(&mut self, rd: R, rn: R) {
@@ -280,17 +238,17 @@ impl Asm {
     }
     /// rd = cond ? rn : rm.
     fn csel(&mut self, rd: R, rn: R, rm: R, c: C) {
-        self.emit(r3(0x9A800000, rd, rn, rm) | c << 12);
+        self.emit(e::cond_select(true, e::CSEL, rm, c, rn, rd));
     }
     /// rd = cond ? 1 : 0.
     fn cset(&mut self, rd: R, c: C) {
-        self.emit(r3(0x9A800400, rd, ZR, ZR) | (c ^ 1) << 12);
+        self.emit(e::cond_select(true, e::CSINC, ZR, c ^ 1, ZR, rd));
     }
     fn sbfm(&mut self, rd: R, rn: R, immr: u32, imms: u32) {
-        self.emit(0x93400000 | immr << 16 | imms << 10 | rn << 5 | rd);
+        self.emit(e::bitfield(true, e::SBFM, immr, imms, rn, rd));
     }
     fn ubfm(&mut self, rd: R, rn: R, immr: u32, imms: u32) {
-        self.emit(0xD3400000 | immr << 16 | imms << 10 | rn << 5 | rd);
+        self.emit(e::bitfield(true, e::UBFM, immr, imms, rn, rd));
     }
 
     /// Sign-extends the low size bytes of rn into rd.
@@ -326,12 +284,12 @@ impl Asm {
     fn mov_imm(&mut self, rd: R, v: i64) {
         let u = v as u64;
         if u == 0 {
-            self.emit(0xD2800000 | rd);
+            self.emit(e::move_wide(true, e::MOVZ, 0, 0, rd));
             return;
         }
         // movn for values with mostly ones.
         if !u < 1 << 16 {
-            self.emit(0x92800000 | ((!u & 0xffff) as u32) << 5 | rd);
+            self.emit(e::move_wide(true, e::MOVN, 0, (!u & 0xffff) as u32, rd));
             return;
         }
         let mut first = true;
@@ -339,12 +297,9 @@ impl Asm {
         while hw < 4 {
             let part = ((u >> (16 * hw)) & 0xffff) as u32;
             if part != 0 {
-                if first {
-                    self.emit(0xD2800000 | hw << 21 | part << 5 | rd);
-                    first = false;
-                } else {
-                    self.emit(0xF2800000 | hw << 21 | part << 5 | rd);
-                }
+                let opc = if first { e::MOVZ } else { e::MOVK };
+                self.emit(e::move_wide(true, opc, hw, part, rd));
+                first = false;
             }
             hw += 1;
         }
@@ -361,37 +316,38 @@ impl Asm {
 
     /// Offsets that do not fit an instruction use X17 as a temporary.
     fn ldst(&mut self, size: i64, rt: R, rn: R, off: i64, store: bool) {
-        self.ldst_v(size, rt, rn, off, store, 0);
+        self.ldst_v(size, rt, rn, off, store, false);
     }
 
-    /// v: 1 << 26 for a SIMD&FP register (ldr/str st, dt).
-    fn ldst_v(&mut self, size: i64, rt: R, rn: R, off: i64, store: bool, v: u32) {
+    /// simd: a SIMD&FP register (ldr/str st, dt).
+    fn ldst_v(&mut self, size: i64, rt: R, rn: R, off: i64, store: bool, simd: bool) {
+        let (sz, opc) = e::ldst_fields(size_log2(size), simd, !store);
         if off >= 0 && off % size == 0 && off / size < 4096 {
-            self.emit(ldr_scaled(size, store) | v | ((off / size) as u32) << 10 | rn << 5 | rt);
+            self.emit(e::ldst_uimm(sz, simd, opc, (off / size) as u32, rn, rt));
         } else if off >= -256 && off < 256 {
-            self.emit(ldr_unscaled(size, store) | v | ((off as u32) & 0x1ff) << 12 | rn << 5 | rt);
+            self.emit(e::ldst_imm9(sz, simd, opc, off, e::UNSCALED, rn, rt));
         } else {
-            if rn == X17 || (v == 0 && rt == X17) {
+            if rn == X17 || (!simd && rt == X17) {
                 panic("arm64: X17 used with a large offset");
             }
             self.addr_of(X17, rn, off);
-            self.emit(ldr_scaled(size, store) | v | X17 << 5 | rt);
+            self.emit(e::ldst_uimm(sz, simd, opc, 0, X17, rt));
         }
     }
 
     // ldr xt, [xn, xm{, lsl #3}] and ldrb wt, [xn, xm].
     fn ldr_reg(&mut self, rt: R, rn: R, rm: R, scaled: bool) {
-        self.emit(0xF8606800 | (if scaled { 1u32 } else { 0u32 }) << 12 | rm << 16 | rn << 5 | rt);
+        self.emit(e::ldst_reg(3, false, 1, rm, e::UXTX, scaled, rn, rt));
     }
     fn ldrb_reg(&mut self, rt: R, rn: R, rm: R) {
-        self.emit(0x38606800 | rm << 16 | rn << 5 | rt);
+        self.emit(e::ldst_reg(0, false, 1, rm, e::UXTX, false, rn, rt));
     }
 
     fn ldr_post(&mut self, rt: R, rn: R, off: i64) {
-        self.emit(0xF8400400 | ((off as u32) & 0x1ff) << 12 | rn << 5 | rt);
+        self.emit(e::ldst_imm9(3, false, 1, off, e::POST, rn, rt));
     }
     fn str_post(&mut self, rt: R, rn: R, off: i64) {
-        self.emit(0xF8000400 | ((off as u32) & 0x1ff) << 12 | rn << 5 | rt);
+        self.emit(e::ldst_imm9(3, false, 0, off, e::POST, rn, rt));
     }
 
     /// rd = rn + off for any offset (rn may be SP).
@@ -409,11 +365,22 @@ impl Asm {
         }
     }
 
+    // stp/ldp of x registers (fp: d registers) at rn + off.
+    fn pair(&mut self, fp: bool, mode: u32, load: bool, rt: R, rt2: R, rn: R, off: i64) {
+        let opc = if fp { 1 } else { 2 };
+        self.emit(e::ldst_pair(opc, fp, mode, load, off / 8, rt2, rn, rt));
+    }
     fn stp_pre(&mut self, rt: R, rt2: R, rn: R, off: i64) {
-        self.emit(0xA9800000 | (((off / 8) as u32) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt);
+        self.pair(false, e::PAIR_PRE, false, rt, rt2, rn, off);
     }
     fn ldp_post(&mut self, rt: R, rt2: R, rn: R, off: i64) {
-        self.emit(0xA8C00000 | (((off / 8) as u32) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt);
+        self.pair(false, e::PAIR_POST, true, rt, rt2, rn, off);
+    }
+    fn stp(&mut self, rt: R, rt2: R, rn: R, off: i64) {
+        self.pair(false, e::PAIR_OFFSET, false, rt, rt2, rn, off);
+    }
+    fn ldp(&mut self, rt: R, rt2: R, rn: R, off: i64) {
+        self.pair(false, e::PAIR_OFFSET, true, rt, rt2, rn, off);
     }
 
     // --- Control flow --------------------------------------------------------
@@ -428,35 +395,32 @@ impl Asm {
 
     fn b(&mut self, l: usize) {
         self.fix(l, FIX_B);
-        self.emit(0x14000000);
+        self.emit(e::b(0));
     }
     // (Long: the inverse branch over the next instruction, then b.)
     fn bcond(&mut self, c: C, l: usize) {
         if self.long {
-            self.emit(0x54000000 | 2 << 5 | (c ^ 1));
+            self.emit(e::b_cond(c ^ 1, 2));
             self.b(l);
             return;
         }
         self.fix(l, FIX_BCOND);
-        self.emit(0x54000000 | c);
+        self.emit(e::b_cond(c, 0));
     }
     fn cbz(&mut self, rt: R, l: usize) {
-        if self.long {
-            self.emit(0xB5000000 | 2 << 5 | rt);
-            self.b(l);
-            return;
-        }
-        self.fix(l, FIX_CB);
-        self.emit(0xB4000000 | rt);
+        self.cb(false, rt, l);
     }
     fn cbnz(&mut self, rt: R, l: usize) {
+        self.cb(true, rt, l);
+    }
+    fn cb(&mut self, nz: bool, rt: R, l: usize) {
         if self.long {
-            self.emit(0xB4000000 | 2 << 5 | rt);
+            self.emit(e::cbz(true, !nz, 2, rt));
             self.b(l);
             return;
         }
         self.fix(l, FIX_CB);
-        self.emit(0xB5000000 | rt);
+        self.emit(e::cbz(true, nz, 0, rt));
     }
 
     // Whether every conditional branch reaches its (bound) label.
@@ -490,12 +454,12 @@ impl Asm {
     /// Calls a symbol.
     fn bl(&mut self, sym: &String) {
         self.reloc(obj::BRANCH26, sym);
-        self.emit(0x94000000);
+        self.emit(e::bl(0));
         self.note_call();
     }
 
     fn blr(&mut self, rn: R) {
-        self.emit(0xD63F0000 | rn << 5);
+        self.emit(e::blr(rn));
         self.note_call();
     }
 
@@ -504,79 +468,54 @@ impl Asm {
             .push(((4 * self.code.len()) as u64) << 32 | (self.tag + 1) as u64);
     }
     fn ret(&mut self) {
-        self.emit(0xD65F03C0);
+        self.emit(e::ret(LR));
     }
     fn brk(&mut self, n: u32) {
-        self.emit(0xD4200000 | (n & 0xffff) << 5);
+        self.emit(e::brk(n));
     }
 
     /// Loads the 8-byte word at a symbol (adrp + ldr).
     fn ldr_sym(&mut self, rd: R, sym: &String) {
         self.reloc(obj::PAGE21, sym);
-        self.emit(0x90000000 | rd);
+        self.emit(e::adrp(0, rd));
         self.reloc(obj::PAGE_OFF12_LD64, sym);
-        self.emit(0xF9400000 | rd << 5 | rd);
+        self.emit(e::ldst_uimm(3, false, 1, 0, rd, rd));
     }
 
     /// Loads the address of a symbol (adrp + add).
     fn adr_sym(&mut self, rd: R, sym: &String) {
         self.reloc(obj::PAGE21, sym);
-        self.emit(0x90000000 | rd);
+        self.emit(e::adrp(0, rd));
         self.reloc(obj::PAGE_OFF12, sym);
-        self.emit(0x91000000 | rd << 5 | rd);
+        self.emit(e::add_sub_imm(true, false, false, false, 0, rd, rd));
     }
 
     // --- Floating point ------------------------------------------------------
 
     fn fmov_to_f(&mut self, rd: R, rn: R, f64: bool) {
-        if f64 {
-            self.emit(0x9E670000 | rn << 5 | rd);
-        } else {
-            self.emit(0x1E270000 | rn << 5 | rd);
-        }
+        self.emit(e::fp_int(f64, f64, e::FMOV_FROM_GP, rn, rd));
     }
     fn fmov_from_f(&mut self, rd: R, rn: R, f64: bool) {
-        if f64 {
-            self.emit(0x9E660000 | rn << 5 | rd);
-        } else {
-            self.emit(0x1E260000 | rn << 5 | rd);
-        }
+        self.emit(e::fp_int(f64, f64, e::FMOV_TO_GP, rn, rd));
     }
-    fn fadd(&mut self, rd: R, rn: R, rm: R, f64: bool) {
-        self.emit(r3(0x1E202800 | ftype(f64), rd, rn, rm));
-    }
-    fn fsub(&mut self, rd: R, rn: R, rm: R, f64: bool) {
-        self.emit(r3(0x1E203800 | ftype(f64), rd, rn, rm));
-    }
-    fn fmul(&mut self, rd: R, rn: R, rm: R, f64: bool) {
-        self.emit(r3(0x1E200800 | ftype(f64), rd, rn, rm));
-    }
-    fn fdiv(&mut self, rd: R, rn: R, rm: R, f64: bool) {
-        self.emit(r3(0x1E201800 | ftype(f64), rd, rn, rm));
+    fn fp2(&mut self, opcode: u32, rd: R, rn: R, rm: R, f64: bool) {
+        self.emit(e::fp2(f64, opcode, rm, rn, rd));
     }
     fn fneg(&mut self, rd: R, rn: R, f64: bool) {
-        self.emit(r3(0x1E214000 | ftype(f64), rd, rn, 0));
+        self.emit(e::fp1(f64, e::FNEG, rn, rd));
     }
     fn fcmp(&mut self, rn: R, rm: R, f64: bool) {
-        self.emit(r3(0x1E202000 | ftype(f64), 0, rn, rm));
+        self.emit(e::fcmp(f64, rm, rn));
     }
     fn fcvt_ds(&mut self, rd: R, rn: R) {
-        self.emit(0x1E22C000 | rn << 5 | rd);
+        self.emit(e::fp1(false, e::FCVT_D, rn, rd));
     }
     fn fcvt_sd(&mut self, rd: R, rn: R) {
-        self.emit(0x1E624000 | rn << 5 | rd);
+        self.emit(e::fp1(true, e::FCVT_S, rn, rd));
     }
-    fn scvtf(&mut self, rd: R, rn: R, f64: bool) {
-        self.emit(0x9E220000 | ftype(f64) | rn << 5 | rd);
-    }
-    fn ucvtf(&mut self, rd: R, rn: R, f64: bool) {
-        self.emit(0x9E230000 | ftype(f64) | rn << 5 | rd);
-    }
-    fn fcvtzs(&mut self, rd: R, rn: R, f64: bool) {
-        self.emit(0x9E380000 | ftype(f64) | rn << 5 | rd);
-    }
-    fn fcvtzu(&mut self, rd: R, rn: R, f64: bool) {
-        self.emit(0x9E390000 | ftype(f64) | rn << 5 | rd);
+    // scvtf/ucvtf/fcvtzs/fcvtzu with an x register.
+    fn fp_int(&mut self, op: u32, rd: R, rn: R, f64: bool) {
+        self.emit(e::fp_int(true, f64, op, rn, rd));
     }
 }
 
@@ -629,7 +568,18 @@ fn r(x: lm::Reg) -> R {
     REGS[x as usize]
 }
 
-const CONDS: [C; 10] = [CEQ, CNE, CLT, CLE, CGT, CGE, LO, LS, HI, HS];
+const CONDS: [C; 10] = [
+    e::EQ,
+    e::NE,
+    e::LT,
+    e::LE,
+    e::GT,
+    e::GE,
+    e::LO,
+    e::LS,
+    e::HI,
+    e::HS,
+];
 
 fn cond(c: lm::Cond) -> C {
     CONDS[c as usize]
@@ -820,20 +770,20 @@ impl Machine for Arm64 {
     }
     fn fload(&mut self, size: i64, f: lm::Reg, base: lm::Reg, off: i64) {
         match self.sp_off(size, base, off) {
-            Some(so) => self.a.ldst_v(size, r(f), XSP, so, false, 1 << 26),
-            None => self.a.ldst_v(size, r(f), r(base), off, false, 1 << 26),
+            Some(so) => self.a.ldst_v(size, r(f), XSP, so, false, true),
+            None => self.a.ldst_v(size, r(f), r(base), off, false, true),
         }
     }
     fn fstore(&mut self, size: i64, f: lm::Reg, base: lm::Reg, off: i64) {
         match self.sp_off(size, base, off) {
-            Some(so) => self.a.ldst_v(size, r(f), XSP, so, true, 1 << 26),
-            None => self.a.ldst_v(size, r(f), r(base), off, true, 1 << 26),
+            Some(so) => self.a.ldst_v(size, r(f), XSP, so, true, true),
+            None => self.a.ldst_v(size, r(f), r(base), off, true, true),
         }
     }
     // fmov dd, dn.
     fn fmov(&mut self, dst: lm::Reg, src: lm::Reg) {
         if dst != src {
-            self.a.emit(0x1E604000 | r(src) << 5 | r(dst));
+            self.a.emit(e::fp1(true, e::FMOV, r(src), r(dst)));
         }
     }
     fn shift_imm(&mut self, op: lm::Op, dst: lm::Reg, src: lm::Reg, n: i64) {
@@ -848,14 +798,22 @@ impl Machine for Arm64 {
     }
     // add dst, base, index, uxtx #shift (base may be SP).
     fn add_scaled(&mut self, dst: lm::Reg, base: lm::Reg, index: lm::Reg, shift: i64) {
-        self.a
-            .emit(r3(0x8B200000, r(dst), r(base), r(index)) | 3 << 13 | (shift as u32) << 10);
+        self.a.emit(e::add_sub_ext(
+            true,
+            false,
+            false,
+            r(index),
+            e::UXTX,
+            shift as u32,
+            r(base),
+            r(dst),
+        ));
     }
     fn neg(&mut self, dst: lm::Reg, src: lm::Reg) {
         self.a.sub(r(dst), ZR, r(src));
     }
     fn not(&mut self, dst: lm::Reg, src: lm::Reg) {
-        self.a.mvn(r(dst), r(src));
+        self.a.logical(e::ORR, true, r(dst), ZR, r(src));
     }
     fn cmp(&mut self, x: lm::Reg, y: lm::Reg) {
         self.a.cmp(r(x), r(y));
@@ -867,26 +825,31 @@ impl Machine for Arm64 {
     fn carry_in(&mut self, c: lm::Reg, sub: bool) {
         // subs zr, c, #1: C = c >= 1; subs zr, zr, c: C = c == 0.
         if sub {
-            self.a.emit(r3(0xEB000000, ZR, ZR, r(c)));
+            self.a.subs(ZR, ZR, r(c));
         } else {
-            self.a.emit(0xF1000400 | ((r(c) as u32 & 31) << 5) | 31);
+            self.a.subs_imm(ZR, r(c), 1);
         }
     }
     fn add_carry(&mut self, dst: lm::Reg, a: lm::Reg, b: lm::Reg, carried: bool, sub: bool) {
         // adds, adcs, subs, sbcs.
-        let base: u32 = if sub {
-            if carried { 0xFA000000 } else { 0xEB000000 }
-        } else if carried {
-            0xBA000000
+        if carried {
+            self.a.emit(e::adc_sbc(true, sub, true, r(b), r(a), r(dst)));
         } else {
-            0xAB000000
-        };
-        self.a.emit(r3(base, r(dst), r(a), r(b)));
+            self.a.emit(e::add_sub_shifted(
+                true,
+                sub,
+                true,
+                e::LSL,
+                r(b),
+                0,
+                r(a),
+                r(dst),
+            ));
+        }
     }
     // cset dst, cs (add) or cc (sub).
     fn carry_out(&mut self, dst: lm::Reg, sub: bool) {
-        self.a
-            .emit(r3(0x9A800400, r(dst), ZR, ZR) | (if sub { 2u32 } else { 3u32 }) << 12);
+        self.a.cset(r(dst), if sub { e::LO } else { e::HS });
     }
     fn branch_if(&mut self, c: lm::Cond, l: LLabel) {
         self.a.bcond(cond(c), l);
@@ -923,20 +886,14 @@ impl Machine for Arm64 {
     }
 
     fn int_to_float(&mut self, f: lm::Reg, x: lm::Reg, signed: bool, f64: bool) {
-        if signed {
-            self.a.scvtf(r(f), r(x), f64);
-        } else {
-            self.a.ucvtf(r(f), r(x), f64);
-        }
+        self.a
+            .fp_int(if signed { e::SCVTF } else { e::UCVTF }, r(f), r(x), f64);
     }
 
     // fcvtzs/fcvtzu already saturate and map NaN to 0.
     fn float_to_int(&mut self, x: lm::Reg, f: lm::Reg, signed: bool, f64: bool) {
-        if signed {
-            self.a.fcvtzs(r(x), r(f), f64);
-        } else {
-            self.a.fcvtzu(r(x), r(f), f64);
-        }
+        self.a
+            .fp_int(if signed { e::FCVTZS } else { e::FCVTZU }, r(x), r(f), f64);
     }
 
     fn float_conv(&mut self, dst: lm::Reg, src: lm::Reg, to_f64: bool) {
@@ -970,28 +927,28 @@ impl Machine for Arm64 {
         } else if op == lm::MUL {
             a.mul(d, n, k);
         } else if op == lm::AND {
-            a.and(d, n, k);
+            a.logical(e::AND, false, d, n, k);
         } else if op == lm::OR {
-            a.orr(d, n, k);
+            a.logical(e::ORR, false, d, n, k);
         } else if op == lm::XOR {
-            a.eor(d, n, k);
+            a.logical(e::EOR, false, d, n, k);
         } else if op == lm::SHL {
-            a.lslv(d, n, k);
+            a.data2(e::LSLV, d, n, k);
         } else if op == lm::SHR_U {
-            a.lsrv(d, n, k);
+            a.data2(e::LSRV, d, n, k);
         } else if op == lm::SHR_S {
-            a.asrv(d, n, k);
+            a.data2(e::ASRV, d, n, k);
         } else if op == lm::DIV_S {
-            a.sdiv(d, n, k);
+            a.data2(e::SDIV, d, n, k);
         } else if op == lm::DIV_U {
-            a.udiv(d, n, k);
+            a.data2(e::UDIV, d, n, k);
         } else if op == lm::MULHI_U {
             a.umulh(d, n, k);
         } else if op == lm::REM_S {
-            a.sdiv(X17, n, k);
+            a.data2(e::SDIV, X17, n, k);
             a.msub(d, X17, k, n);
         } else if op == lm::REM_U {
-            a.udiv(X17, n, k);
+            a.data2(e::UDIV, X17, n, k);
             a.msub(d, X17, k, n);
         }
     }
@@ -1013,17 +970,17 @@ impl Machine for Arm64 {
             lm::ADD => {
                 a.adds(d, n, k);
                 if signed {
-                    a.bcond(VS, ovf);
+                    a.bcond(e::VS, ovf);
                 } else {
-                    a.bcond(HS, ovf);
+                    a.bcond(e::HS, ovf);
                 }
             }
             lm::SUB => {
                 a.subs(d, n, k);
                 if signed {
-                    a.bcond(VS, ovf);
+                    a.bcond(e::VS, ovf);
                 } else {
-                    a.bcond(LO, ovf);
+                    a.bcond(e::LO, ovf);
                 }
             }
             lm::MUL => {
@@ -1031,7 +988,7 @@ impl Machine for Arm64 {
                 if signed {
                     a.smulh(X14, n, k);
                     a.cmp_asr63(X14, X17);
-                    a.bcond(CNE, ovf);
+                    a.bcond(e::NE, ovf);
                 } else {
                     a.umulh(X14, n, k);
                     a.cbnz(X14, ovf);
@@ -1053,14 +1010,13 @@ impl Machine for Arm64 {
         ovf: LLabel,
     ) {
         let a = self.a;
-        // (sf clear: the 32-bit forms.)
-        let w = if size == 4 { 0x80000000 } else { 0 };
+        // (The 32-bit forms for size 4.)
         if op == lm::ADD {
-            a.add_sub_imm(0xB1000000 & !w, r(dst), r(x), c);
-            a.bcond(if signed { VS } else { HS }, ovf);
+            a.add_sub_imm(size != 4, false, true, r(dst), r(x), c);
+            a.bcond(if signed { e::VS } else { e::HS }, ovf);
         } else {
-            a.add_sub_imm(0xF1000000 & !w, r(dst), r(x), c);
-            a.bcond(if signed { VS } else { LO }, ovf);
+            a.add_sub_imm(size != 4, true, true, r(dst), r(x), c);
+            a.bcond(if signed { e::VS } else { e::LO }, ovf);
         }
     }
 
@@ -1074,24 +1030,33 @@ impl Machine for Arm64 {
         ovf: LLabel,
     ) {
         let a = self.a;
-        if op == lm::ADD {
-            a.emit(r3(0x2B000000, r(dst), r(x), r(y)));
-            a.bcond(if signed { VS } else { HS }, ovf);
+        let sub = op != lm::ADD;
+        a.emit(e::add_sub_shifted(
+            false,
+            sub,
+            true,
+            e::LSL,
+            r(y),
+            0,
+            r(x),
+            r(dst),
+        ));
+        if sub {
+            a.bcond(if signed { e::VS } else { e::LO }, ovf);
         } else {
-            a.emit(r3(0x6B000000, r(dst), r(x), r(y)));
-            a.bcond(if signed { VS } else { LO }, ovf);
+            a.bcond(if signed { e::VS } else { e::HS }, ovf);
         }
     }
 
     fn farith(&mut self, op: lm::Op, dst: lm::Reg, x: lm::Reg, y: lm::Reg, f64: bool) {
         if op == lm::ADD {
-            self.a.fadd(r(dst), r(x), r(y), f64);
+            self.a.fp2(e::FADD, r(dst), r(x), r(y), f64);
         } else if op == lm::SUB {
-            self.a.fsub(r(dst), r(x), r(y), f64);
+            self.a.fp2(e::FSUB, r(dst), r(x), r(y), f64);
         } else if op == lm::MUL {
-            self.a.fmul(r(dst), r(x), r(y), f64);
+            self.a.fp2(e::FMUL, r(dst), r(x), r(y), f64);
         } else if op == lm::FDIV {
-            self.a.fdiv(r(dst), r(x), r(y), f64);
+            self.a.fp2(e::FDIV, r(dst), r(x), r(y), f64);
         }
     }
 
@@ -1100,19 +1065,19 @@ impl Machine for Arm64 {
     fn fcompare(&mut self, dst: lm::Reg, c: lm::Cond, x: lm::Reg, y: lm::Reg, f64: bool) {
         self.a.fcmp(r(x), r(y), f64);
         let fc = if c == lm::EQ {
-            CEQ
+            e::EQ
         } else if c == lm::NE {
-            CNE
+            e::NE
         } else if c == lm::LT {
-            MI
+            e::MI
         } else if c == lm::LE {
-            LS
+            e::LS
         } else if c == lm::GT {
-            CGT
+            e::GT
         } else if c == lm::GE {
-            CGE
+            e::GE
         } else {
-            CEQ
+            e::EQ
         };
         self.a.cset(r(dst), fc);
     }
@@ -1218,9 +1183,9 @@ impl Machine for Arm64 {
         }
         k = 0;
         while k < 8 {
-            a.ldst_v(8, 8 + k, XSP, (80 + 8 * k) as i64, true, 1 << 26);
+            a.ldst_v(8, 8 + k, XSP, (80 + 8 * k) as i64, true, true);
             a.str(8, k, XSP, (144 + 8 * k) as i64);
-            a.ldst_v(8, k, XSP, (208 + 8 * k) as i64, true, 1 << 26);
+            a.ldst_v(8, k, XSP, (208 + 8 * k) as i64, true, true);
             k += 1;
         }
         // The thread's M, its callback G (x28, the G register), whose stack
@@ -1280,7 +1245,7 @@ impl Machine for Arm64 {
             a.ldr(8, X0, XSP, 144);
         }
         if cb.ret == 2 {
-            a.ldst_v(8, 0, XSP, 144, false, 1 << 26);
+            a.ldst_v(8, 0, XSP, 144, false, true);
         }
         k = 0;
         while k < 10 {
@@ -1289,7 +1254,7 @@ impl Machine for Arm64 {
         }
         k = 0;
         while k < 8 {
-            a.ldst_v(8, 8 + k, XSP, (80 + 8 * k) as i64, false, 1 << 26);
+            a.ldst_v(8, 8 + k, XSP, (80 + 8 * k) as i64, false, true);
             k += 1;
         }
         a.add_imm(XSP, XSP, 272);
@@ -1309,24 +1274,23 @@ impl Machine for Arm64 {
         a.ldr_post(X14, r(src), 8);
         a.str_post(X14, r(dst), 8);
         a.subs_imm(X13, X13, 1);
-        a.bcond(CNE, lp);
+        a.bcond(e::NE, lp);
     }
 
     // Without LSE: x5-x7 (not used by the lowering) are the loop's.
     fn atomic_cas(&mut self, old: lm::Reg, new: lm::Reg, addr: lm::Reg) {
         if self.lse {
-            self.a
-                .emit(0xC8E0FC00 | r(old) << 16 | r(addr) << 5 | r(new)); // casal
+            self.a.emit(e::casal(true, r(old), r(addr), r(new)));
             return;
         }
         let a = self.a;
         let lp = a.new_label();
         let done = a.new_label();
         a.bind(lp);
-        a.emit(0xC85FFC00 | r(addr) << 5 | 7); // ldaxr x7, [addr]
+        a.emit(e::ldaxr(true, r(addr), 7));
         a.cmp(7, r(old));
-        a.bcond(CNE, done);
-        a.emit(0xC800FC00 | 6 << 16 | r(addr) << 5 | r(new)); // stlxr w6, new, [addr]
+        a.bcond(e::NE, done);
+        a.emit(e::stlxr(true, 6, r(addr), r(new)));
         a.cbnz(6, lp);
         a.bind(done);
         a.mov(r(old), 7);
@@ -1334,27 +1298,26 @@ impl Machine for Arm64 {
 
     fn atomic_add(&mut self, dst: lm::Reg, delta: lm::Reg, addr: lm::Reg) {
         if self.lse {
-            self.a
-                .emit(0xF8E00000 | r(delta) << 16 | r(addr) << 5 | r(dst)); // ldaddal
+            self.a.emit(e::ldaddal(true, r(delta), r(addr), r(dst)));
             return;
         }
         let a = self.a;
         let lp = a.new_label();
         a.bind(lp);
-        a.emit(0xC85FFC00 | r(addr) << 5 | 7); // ldaxr x7, [addr]
+        a.emit(e::ldaxr(true, r(addr), 7));
         a.add(6, 7, r(delta));
-        a.emit(0xC800FC00 | 5 << 16 | r(addr) << 5 | 6); // stlxr w5, x6, [addr]
+        a.emit(e::stlxr(true, 5, r(addr), 6));
         a.cbnz(5, lp);
         a.mov(r(dst), 7);
     }
 
     fn atomic_load(&mut self, dst: lm::Reg, addr: lm::Reg) {
-        self.a.emit(0xC8DFFC00 | r(addr) << 5 | r(dst));
-    } // ldar
+        self.a.emit(e::ldar(true, r(addr), r(dst)));
+    }
 
     fn atomic_store(&mut self, src: lm::Reg, addr: lm::Reg) {
-        self.a.emit(0xC89FFC00 | r(addr) << 5 | r(src));
-    } // stlr
+        self.a.emit(e::stlr(true, r(addr), r(src)));
+    }
 
     fn call_morestack(&mut self) {
         let a = self.a;
@@ -1370,8 +1333,9 @@ impl Machine for Arm64 {
     // ldr x16, [x28]; cmp sp, x16; b.lo slow.
     fn poll_check(&mut self, slow: LLabel) {
         self.a.ldr(8, X16, 28, 0);
-        self.a.emit(0xEB2063FF | X16 << 16);
-        self.a.bcond(LO, slow);
+        self.a
+            .emit(e::add_sub_ext(true, true, true, X16, e::UXTX, 0, XSP, ZR));
+        self.a.bcond(e::LO, slow);
     }
 }
 
@@ -1409,7 +1373,7 @@ impl RtRoutines for Arm64 {
         a.ldr_post(X14, X16, 8);
         a.str_post(X14, X17, 8);
         a.subs_imm(X13, X13, 1);
-        a.bcond(CNE, copy_loop);
+        a.bcond(e::NE, copy_loop);
         a.bind(copied);
         a.add_ext(X8, XSP, X10);
         a.ldr(8, X9, 19, 40);
@@ -1437,15 +1401,15 @@ impl RtRoutines for Arm64 {
         a.sub_imm(XSP, XSP, 256);
         let mut k = 0u32;
         while k < 16 {
-            a.emit(0xA9000000 | (k & 0x7f) << 15 | (k + 1) << 10 | XSP << 5 | k); // stp xk, xk+1, [sp, #8k]
+            a.stp(k, k + 1, XSP, (8 * k) as i64);
             k += 2;
         }
         k = 0;
         while k < 10 {
-            a.emit(0xA9000000 | ((16 + k) & 0x7f) << 15 | (20 + k) << 10 | XSP << 5 | (19 + k));
+            a.stp(19 + k, 20 + k, XSP, (8 * (16 + k)) as i64);
             k += 2;
         }
-        a.emit(0xA9000000 | 26 << 15 | 17 << 10 | XSP << 5 | 16); // stp x16, x17, [sp, #208]
+        a.stp(X16, X17, XSP, 208);
         // The G's fifth word counts the morestacks it is in: one entered
         // from inside another (the collector poisoned the limit again)
         // must not overwrite the outer one's SP and need.
@@ -1470,15 +1434,15 @@ impl RtRoutines for Arm64 {
         a.ldr(8, X16, XSP, 240);
         a.add_ext(XSP, XSP, X16);
         a.add(XFP, XFP, X16);
-        a.emit(0xA9400000 | 26 << 15 | 17 << 10 | XSP << 5 | 16); // ldp x16, x17, [sp, #208]
+        a.ldp(X16, X17, XSP, 208);
         k = 0;
         while k < 16 {
-            a.emit(0xA9400000 | (k & 0x7f) << 15 | (k + 1) << 10 | XSP << 5 | k);
+            a.ldp(k, k + 1, XSP, (8 * k) as i64);
             k += 2;
         }
         k = 0;
         while k < 10 {
-            a.emit(0xA9400000 | ((16 + k) & 0x7f) << 15 | (20 + k) << 10 | XSP << 5 | (19 + k));
+            a.ldp(19 + k, 20 + k, XSP, (8 * (16 + k)) as i64);
             k += 2;
         }
         a.mov_sp(XSP, XFP);
@@ -1494,17 +1458,33 @@ impl RtRoutines for Arm64 {
         let regs = [2u32, 4, 6, 16, 18, 20, 22, 24, 26, 28, 30];
         let mut k = 0;
         while k < 11 {
-            a.emit(0x6D000000 | (2 * k as u32) << 15 | (regs[k] + 1) << 10 | XSP << 5 | regs[k]); // stp dN, dN+1, [sp, #16k]
+            a.pair(
+                true,
+                e::PAIR_OFFSET,
+                false,
+                regs[k],
+                regs[k] + 1,
+                XSP,
+                (16 * k) as i64,
+            );
             k += 1;
         }
         a.str(8, LR, XSP, 176);
-        a.emit(0xD2800000 | X16); // movz x16, #0: the need (a poll)
+        a.mov_imm(X16, 0); // the need (a poll)
         a.stp_pre(XFP, LR, XSP, -16);
         a.bl(&"_navi_morestack".to_string());
         a.ldp_post(XFP, LR, XSP, 16);
         k = 0;
         while k < 11 {
-            a.emit(0x6D400000 | (2 * k as u32) << 15 | (regs[k] + 1) << 10 | XSP << 5 | regs[k]); // ldp
+            a.pair(
+                true,
+                e::PAIR_OFFSET,
+                true,
+                regs[k],
+                regs[k] + 1,
+                XSP,
+                (16 * k) as i64,
+            );
             k += 1;
         }
         a.ldr(8, LR, XSP, 176);
@@ -1530,13 +1510,7 @@ impl RtRoutines for Arm64 {
         let a = self.a;
         let mut k = 0;
         while k < 6 {
-            a.emit(
-                0xA9000000
-                    | ((2 * k) as u32 & 0x7f) << 15
-                    | (20 + 2 * k as u32) << 10
-                    | X0 << 5
-                    | (19 + 2 * k as u32),
-            );
+            a.stp(19 + 2 * k as u32, 20 + 2 * k as u32, X0, (16 * k) as i64);
             k += 1;
         }
         a.mov_sp(X16, XSP);
@@ -1550,13 +1524,7 @@ impl RtRoutines for Arm64 {
         let a = self.a;
         let mut k = 0;
         while k < 6 {
-            a.emit(
-                0xA9400000
-                    | ((2 * k) as u32 & 0x7f) << 15
-                    | (20 + 2 * k as u32) << 10
-                    | X0 << 5
-                    | (19 + 2 * k as u32),
-            );
+            a.ldp(19 + 2 * k as u32, 20 + 2 * k as u32, X0, (16 * k) as i64);
             k += 1;
         }
         a.ldr(8, X16, X0, 96);
@@ -1584,12 +1552,12 @@ impl RtRoutines for Arm64 {
         a.bind(lp);
         a.add_imm(10, X0, 8);
         a.cmp(10, 1);
-        a.bcond(HI, done);
+        a.bcond(e::HI, done);
         a.ldr(8, 11, X0, 0); // w
         a.mov(X0, 10);
         a.lsr_imm(12, 11, 26); // its arena
         a.cmp(12, 3);
-        a.bcond(HS, lp);
+        a.bcond(e::HS, lp);
         a.ldr_reg(12, 2, 12, true); // the arena's span table
         a.cbz(12, lp);
         a.ubfm(16, 11, 13, 25); // the page in the arena
@@ -1597,11 +1565,11 @@ impl RtRoutines for Arm64 {
         a.cbz(12, lp);
         a.ldr(8, 16, 12, 0); // its seq (offset 0)
         a.cmp(16, 4);
-        a.bcond(HS, lp);
+        a.bcond(e::HS, lp);
         a.ldr_reg(13, 12, 7, false); // n
         a.ldr_reg(14, 12, 6, false); // start
         a.cmp_imm(13, 1);
-        a.bcond(CEQ, one);
+        a.bcond(e::EQ, one);
         a.sub(15, 11, 14);
         a.ldr_reg(16, 12, 8, false);
         a.mul(15, 15, 16);
@@ -1611,7 +1579,7 @@ impl RtRoutines for Arm64 {
         a.mov(15, ZR);
         a.bind(have);
         a.cmp(15, 13);
-        a.bcond(HS, lp);
+        a.bcond(e::HS, lp);
         a.ldr_reg(16, 12, 9, false); // bits
         a.ldrb_reg(17, 16, 15);
         a.cbz(17, lp); // free
@@ -1637,9 +1605,9 @@ impl RtRoutines for Arm64 {
         a.bind(lp);
         a.cbz(1, done);
         // To the next set bit: rbit, clz (its index), then past it.
-        a.emit(0xDAC00000 | 1 << 5 | 10);
-        a.emit(0xDAC01000 | 10 << 5 | 10);
-        a.lsrv(1, 1, 10);
+        a.emit(e::data1(true, e::RBIT, 1, 10));
+        a.emit(e::data1(true, e::CLZ, 10, 10));
+        a.data2(e::LSRV, 1, 1, 10);
         a.lsl_imm(10, 10, 3);
         a.add(X0, X0, 10);
         a.ldr(8, 11, X0, 0); // w
@@ -1647,7 +1615,7 @@ impl RtRoutines for Arm64 {
         a.lsr_imm(1, 1, 1);
         a.lsr_imm(12, 11, 26); // its arena
         a.cmp(12, 3);
-        a.bcond(HS, lp);
+        a.bcond(e::HS, lp);
         a.ldr_reg(12, 2, 12, true); // the arena's span table
         a.cbz(12, lp);
         a.ubfm(16, 11, 13, 25); // the page in the arena
@@ -1655,11 +1623,11 @@ impl RtRoutines for Arm64 {
         a.cbz(12, lp);
         a.ldr(8, 16, 12, 0); // its seq (offset 0)
         a.cmp(16, 4);
-        a.bcond(HS, lp);
+        a.bcond(e::HS, lp);
         a.ldr_reg(13, 12, 7, false); // n
         a.ldr_reg(14, 12, 6, false); // start
         a.cmp_imm(13, 1);
-        a.bcond(CEQ, one);
+        a.bcond(e::EQ, one);
         a.sub(15, 11, 14);
         a.ldr_reg(16, 12, 8, false);
         a.mul(15, 15, 16);
@@ -1669,7 +1637,7 @@ impl RtRoutines for Arm64 {
         a.mov(15, ZR);
         a.bind(have);
         a.cmp(15, 13);
-        a.bcond(HS, lp);
+        a.bcond(e::HS, lp);
         a.ldr_reg(16, 12, 9, false); // bits
         a.ldrb_reg(17, 16, 15);
         a.cbz(17, lp); // free
@@ -1687,13 +1655,7 @@ impl RtRoutines for Arm64 {
         a.sub_imm(XSP, XSP, 80);
         let mut k = 0;
         while k < 5 {
-            a.emit(
-                0xA9000000
-                    | ((2 * k) as u32 & 0x7f) << 15
-                    | (20 + 2 * k as u32) << 10
-                    | XSP << 5
-                    | (19 + 2 * k as u32),
-            );
+            a.stp(19 + 2 * k as u32, 20 + 2 * k as u32, XSP, (16 * k) as i64);
             k += 1;
         }
         a.mov_sp(X16, XSP);
@@ -1706,13 +1668,7 @@ impl RtRoutines for Arm64 {
         a.ldr(8, LR, X1, 16);
         k = 0;
         while k < 5 {
-            a.emit(
-                0xA9400000
-                    | ((2 * k) as u32 & 0x7f) << 15
-                    | (20 + 2 * k as u32) << 10
-                    | XSP << 5
-                    | (19 + 2 * k as u32),
-            );
+            a.ldp(19 + 2 * k as u32, 20 + 2 * k as u32, XSP, (16 * k) as i64);
             k += 1;
         }
         a.add_imm(XSP, XSP, 80);

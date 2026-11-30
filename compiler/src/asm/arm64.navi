@@ -1,12 +1,15 @@
 //! The arm64 assembler (GNU syntax): the general purpose instructions a
 //! leaf function needs, loads and stores in every addressing mode, branches
 //! to local labels, and the SIMD and cryptography instructions (ld1/st1,
-//! aese/aesmc, pmull, ext, eor...). Every instruction is 4 bytes.
+//! aese/aesmc, pmull, ext, eor...), and the floating point and atomic
+//! instructions the backend uses (so tools/asmcheck.py checks enc::arm64,
+//! which both encode with, against clang). Every instruction is 4 bytes.
 
 use std::collections::HashMap;
 
 use crate::{
     asm::{Error, Func, Stmt, data, functions, int, is_local},
+    enc::arm64 as e,
     obj::Reloc,
 };
 
@@ -242,94 +245,6 @@ fn vlist(s: &str) -> Option<(u32, u32, String)> {
     Some((first.n, parts.len() as u32, first.arr))
 }
 
-// A vector arrangement's size field and Q bit.
-fn arr_bits(a: &str) -> Option<(u32, u32)> {
-    match a {
-        "8b" => Some((0, 0)),
-        "16b" => Some((0, 1)),
-        "4h" => Some((1, 0)),
-        "8h" => Some((1, 1)),
-        "2s" => Some((2, 0)),
-        "4s" => Some((2, 1)),
-        "1d" => Some((3, 0)),
-        "2d" => Some((3, 1)),
-        _ => None,
-    }
-}
-
-fn cond(s: &str) -> Option<u32> {
-    match s {
-        "eq" => Some(0),
-        "ne" => Some(1),
-        "cs" | "hs" => Some(2),
-        "cc" | "lo" => Some(3),
-        "mi" => Some(4),
-        "pl" => Some(5),
-        "vs" => Some(6),
-        "vc" => Some(7),
-        "hi" => Some(8),
-        "ls" => Some(9),
-        "ge" => Some(10),
-        "lt" => Some(11),
-        "gt" => Some(12),
-        "le" => Some(13),
-        "al" => Some(14),
-        _ => None,
-    }
-}
-
-// The N:immr:imms of a logical immediate (a repeated rotated run of ones),
-// for a register of width bits.
-fn bitmask(v: u64, width: u32) -> Option<u32> {
-    let mut x = v;
-    if width == 32 {
-        x = x & 0xffffffff;
-        x = x | (x << 32);
-    }
-    if x == 0 || x == 0xffffffffffffffff {
-        return None;
-    }
-    // The element size: the smallest that repeats.
-    let mut size = 64u32;
-    while size > 2 {
-        let half = size / 2;
-        let mask = if half == 64 {
-            0xffffffffffffffff
-        } else {
-            (1u64 << half) - 1
-        };
-        if (x & mask) != ((x >> half) & mask) {
-            break;
-        }
-        size = half;
-    }
-    let emask = if size == 64 {
-        0xffffffffffffffff
-    } else {
-        (1u64 << size) - 1
-    };
-    let e = x & emask;
-    // Rotate e right until its ones are at the bottom, contiguous.
-    let mut r = 0u32;
-    while r < size {
-        let rot = if r == 0 {
-            e
-        } else {
-            ((e >> r) | (e << (size - r))) & emask
-        };
-        // rot is 0..01..1?
-        if rot != 0 && (rot & (rot + 1)) == 0 {
-            let ones = (rot.count_ones()) as u32;
-            let immr = (size - r) % size;
-            let nbit = if size == 64 { 1u32 } else { 0u32 };
-            let imms = ((!(size * 2 - 1)) & 0x3f) | (ones - 1);
-            return Some((nbit << 12) | (immr << 6) | (imms & 0x3f));
-        }
-        r += 1;
-    }
-    None
-}
-
 // The assembler's state: label offsets (local ones keyed by their
 // function), the code.
 struct Asm {
@@ -482,7 +397,7 @@ fn encode(a: &mut Asm, s: &Stmt, pc: i64) -> Vec<u8> {
             let mut pad = (n - pc % n) % n;
             // nop between instructions, zeros otherwise.
             while pad >= 4 && pc % 4 == 0 {
-                out.extend_from_slice(word(0xd503201f).as_slice());
+                out.extend_from_slice(word(e::NOP).as_slice());
                 pad -= 4;
             }
             while pad > 0 {
@@ -537,10 +452,6 @@ fn vec(s: &str) -> Result<R, String> {
     Ok(r)
 }
 
-fn sf(r: &R) -> u32 {
-    if r.kind == X { 1u32 << 31 } else { 0 }
-}
-
 fn imm_of(s: &str) -> Result<i64, String> {
     match imm(s) {
         Some(v) => Ok(v),
@@ -563,56 +474,91 @@ fn shift(s: &str) -> Result<(u32, u32), String> {
     Ok((k, imm_of(rest)? as u32))
 }
 
+fn cond(s: &str) -> Result<u32, String> {
+    match e::cond_of(s.trim()) {
+        Some(c) => Ok(c),
+        None => Err("bad condition".to_string()),
+    }
+}
+
+fn arrangement(a: &str) -> Result<(u32, u32), String> {
+    match e::arrangement(a) {
+        Some(x) => Ok(x),
+        None => Err("bad arrangement".to_string()),
+    }
+}
+
+// A 64-bit general purpose register (else 32-bit).
+fn x64(r: &R) -> bool {
+    r.kind == X
+}
+
+// A floating point register, d (double) or s.
+fn fpr(s: &str) -> Result<R, String> {
+    let r = r_of(s)?;
+    if r.kind != D && r.kind != S {
+        return Err(`${s} is not a d or s register`.to_string());
+    }
+    Ok(r)
+}
+
+// The base register of [xn] (an address without an offset).
+fn base_only(s: &str) -> Result<u32, String> {
+    match mem(s) {
+        Some(m) if m.off == 0 && m.index < 0 && !m.pre => Ok(m.base),
+        _ => Err(`bad address ${s} (expected [xn])`.to_string()),
+    }
+}
+
 fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
     let args = &s.args;
     let op = s.op.as_str();
     if op.starts_with("b.") {
-        let c = match cond(&op[2..]) {
-            Some(c) => c,
-            None => return Err("bad condition".to_string()),
-        };
+        let c = cond(&op[2..])?;
         want(args, 1)?;
         let off = a.target(s.line, args[0].as_str(), pc);
-        return Ok(0x54000000 | ((((off >> 2) as u32) & 0x7ffff) << 5) | c);
+        return Ok(e::b_cond(c, off >> 2));
     }
     match op {
-        "nop" => Ok(0xd503201f),
+        "nop" => Ok(e::NOP),
         "ret" => {
             if args.len() == 0 {
-                return Ok(0xd65f03c0);
+                return Ok(e::ret(e::LR));
             }
-            Ok(0xd65f0000 | (gp(args[0].as_str())?.n << 5))
+            Ok(e::ret(gp(args[0].as_str())?.n))
+        }
+        "br" | "blr" => {
+            want(args, 1)?;
+            let n = gp(args[0].as_str())?.n;
+            Ok(if op == "br" { e::br(n) } else { e::blr(n) })
+        }
+        "brk" => {
+            want(args, 1)?;
+            Ok(e::brk(imm_of(args[0].as_str())? as u32))
         }
         "b" => {
             want(args, 1)?;
             let off = a.target(s.line, args[0].as_str(), pc);
-            Ok(0x14000000 | (((off >> 2) as u32) & 0x3ffffff))
+            Ok(e::b(off >> 2))
         }
         "cbz" | "cbnz" => {
             want(args, 2)?;
             let r = gp(args[0].as_str())?;
             let off = a.target(s.line, args[1].as_str(), pc);
-            let base: u32 = if op == "cbz" { 0x34000000 } else { 0x35000000 };
-            Ok(base | sf(&r) | ((((off >> 2) as u32) & 0x7ffff) << 5) | r.n)
+            Ok(e::cbz(x64(&r), op == "cbnz", off >> 2, r.n))
         }
         "tbz" | "tbnz" => {
             want(args, 3)?;
             let r = gp(args[0].as_str())?;
             let bit = imm_of(args[1].as_str())? as u32;
             let off = a.target(s.line, args[2].as_str(), pc);
-            let base: u32 = if op == "tbz" { 0x36000000 } else { 0x37000000 };
-            Ok(base
-                | ((bit >> 5) << 31)
-                | ((bit & 31) << 19)
-                | ((((off >> 2) as u32) & 0x3fff) << 5)
-                | r.n)
+            Ok(e::tbz(op == "tbnz", bit, off >> 2, r.n))
         }
         "adr" => {
             want(args, 2)?;
             let r = gp(args[0].as_str())?;
             let off = a.target(s.line, args[1].as_str(), pc);
-            let v = off as u32;
-            Ok(0x10000000 | ((v & 3) << 29) | (((v >> 2) & 0x7ffff) << 5) | r.n)
+            Ok(e::adr(off, r.n))
         }
         "mov" => mov(args),
         "movz" | "movk" | "movn" => {
@@ -625,14 +571,17 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             if args.len() == 3 {
                 hw = shift(args[2].as_str())?.1 / 16;
             }
-            let base: u32 = if op == "movz" {
-                0x52800000
+            if hw > (if x64(&r) { 3 } else { 1 }) {
+                return Err("shift out of range".to_string());
+            }
+            let opc = if op == "movz" {
+                e::MOVZ
             } else if op == "movk" {
-                0x72800000
+                e::MOVK
             } else {
-                0x12800000
+                e::MOVN
             };
-            Ok(base | sf(&r) | (hw << 21) | ((v & 0xffff) << 5) | r.n)
+            Ok(e::move_wide(x64(&r), opc, hw, v, r.n))
         }
         "add" | "sub" | "adds" | "subs" => {
             if args.len() > 0 && reg(args[0].as_str()).map(|r| r.kind == V).unwrap_or(false) {
@@ -708,70 +657,74 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             want(args, 3)?;
             let d = gp(args[0].as_str())?;
             let n = gp(args[1].as_str())?;
+            let k: u32 = match op {
+                "lsl" => e::LSL,
+                "lsr" => e::LSR,
+                "asr" => e::ASR,
+                _ => e::ROR,
+            };
             if let Some(m) = reg(args[2].as_str()) {
-                let k: u32 = match op {
-                    "lsl" => 0,
-                    "lsr" => 1,
-                    "asr" => 2,
-                    _ => 3,
-                };
-                return Ok(0x1ac02000 | sf(&d) | (m.n << 16) | (k << 10) | (n.n << 5) | d.n);
+                return Ok(e::data2(x64(&d), e::LSLV + k, m.n, n.n, d.n));
             }
             let sh = imm_of(args[2].as_str())? as u32;
             let width: u32 = if d.kind == X { 64 } else { 32 };
             if sh >= width {
                 return Err("shift too large".to_string());
             }
-            let nbit: u32 = if d.kind == X { 1 << 22 } else { 0 };
             match op {
-                "lsl" => Ok(0x53000000
-                    | sf(&d)
-                    | nbit
-                    | (((width - sh) % width) << 16)
-                    | ((width - 1 - sh) << 10)
-                    | (n.n << 5)
-                    | d.n),
-                "lsr" => Ok(0x53000000
-                    | sf(&d)
-                    | nbit
-                    | (sh << 16)
-                    | ((width - 1) << 10)
-                    | (n.n << 5)
-                    | d.n),
-                "asr" => Ok(0x13000000
-                    | sf(&d)
-                    | nbit
-                    | (sh << 16)
-                    | ((width - 1) << 10)
-                    | (n.n << 5)
-                    | d.n),
+                "lsl" => Ok(e::bitfield(
+                    x64(&d),
+                    e::UBFM,
+                    (width - sh) % width,
+                    width - 1 - sh,
+                    n.n,
+                    d.n,
+                )),
+                "lsr" => Ok(e::bitfield(x64(&d), e::UBFM, sh, width - 1, n.n, d.n)),
+                "asr" => Ok(e::bitfield(x64(&d), e::SBFM, sh, width - 1, n.n, d.n)),
                 // ror: extr d, n, n, #sh
-                _ => Ok(0x13800000 | sf(&d) | nbit | (n.n << 16) | (sh << 10) | (n.n << 5) | d.n),
+                _ => Ok(e::extr(x64(&d), n.n, sh, n.n, d.n)),
             }
+        }
+        "sbfm" | "bfm" | "ubfm" => {
+            want(args, 4)?;
+            let d = gp(args[0].as_str())?;
+            let n = gp(args[1].as_str())?;
+            let immr = imm_of(args[2].as_str())? as u32;
+            let imms = imm_of(args[3].as_str())? as u32;
+            let opc = match op {
+                "sbfm" => e::SBFM,
+                "bfm" => e::BFM,
+                _ => e::UBFM,
+            };
+            Ok(e::bitfield(x64(&d), opc, immr, imms, n.n, d.n))
+        }
+        "extr" => {
+            want(args, 4)?;
+            let d = gp(args[0].as_str())?;
+            let n = gp(args[1].as_str())?;
+            let m = gp(args[2].as_str())?;
+            let lsb = imm_of(args[3].as_str())? as u32;
+            Ok(e::extr(x64(&d), m.n, lsb, n.n, d.n))
         }
         "mul" | "udiv" | "sdiv" => {
             want(args, 3)?;
             let d = gp(args[0].as_str())?;
             let n = gp(args[1].as_str())?;
             let m = gp(args[2].as_str())?;
-            let base: u32 = match op {
-                "mul" => 0x1b007c00,
-                "udiv" => 0x1ac00800,
-                _ => 0x1ac00c00,
-            };
-            Ok(base | sf(&d) | (m.n << 16) | (n.n << 5) | d.n)
+            Ok(match op {
+                "mul" => e::data3(x64(&d), e::MADD, m.n, e::ZR, n.n, d.n),
+                "udiv" => e::data2(x64(&d), e::UDIV, m.n, n.n, d.n),
+                _ => e::data2(x64(&d), e::SDIV, m.n, n.n, d.n),
+            })
         }
         "umulh" | "smulh" => {
             want(args, 3)?;
             let d = gp(args[0].as_str())?;
             let n = gp(args[1].as_str())?;
             let m = gp(args[2].as_str())?;
-            let base: u32 = if op == "umulh" {
-                0x9bc07c00
-            } else {
-                0x9b407c00
-            };
-            Ok(base | (m.n << 16) | (n.n << 5) | d.n)
+            let o = if op == "umulh" { e::UMULH } else { e::SMULH };
+            Ok(e::data3(true, o, m.n, e::ZR, n.n, d.n))
         }
         // With carry: d = n + m + C, d = n - m - !C (the s forms set the flags).
         "adc" | "adcs" | "sbc" | "sbcs" => {
@@ -779,24 +732,22 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             let d = gp(args[0].as_str())?;
             let n = gp(args[1].as_str())?;
             let m = gp(args[2].as_str())?;
-            let base: u32 = match op {
-                "adc" => 0x1a000000,
-                "adcs" => 0x3a000000,
-                "sbc" => 0x5a000000,
-                _ => 0x7a000000,
-            };
-            Ok(base | sf(&d) | (m.n << 16) | (n.n << 5) | d.n)
+            Ok(e::adc_sbc(
+                x64(&d),
+                op.starts_with("sbc"),
+                op.ends_with("s"),
+                m.n,
+                n.n,
+                d.n,
+            ))
         }
         // cset d, c = csinc d, zr, zr, !c; csetm d, c = csinv d, zr, zr, !c.
         "cset" | "csetm" => {
             want(args, 2)?;
             let d = gp(args[0].as_str())?;
-            let c = match cond(args[1].trim()) {
-                Some(c) => c,
-                None => return Err("bad condition".to_string()),
-            };
-            let base: u32 = if op == "cset" { 0x1a800400 } else { 0x5a800000 };
-            Ok(base | sf(&d) | (31 << 16) | ((c ^ 1) << 12) | (31 << 5) | d.n)
+            let c = cond(args[1].as_str())?;
+            let o = if op == "cset" { e::CSINC } else { e::CSINV };
+            Ok(e::cond_select(x64(&d), o, e::ZR, c ^ 1, e::ZR, d.n))
         }
         "madd" | "msub" => {
             want(args, 4)?;
@@ -804,60 +755,83 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             let n = gp(args[1].as_str())?;
             let m = gp(args[2].as_str())?;
             let ac = gp(args[3].as_str())?;
-            let base: u32 = if op == "madd" { 0x1b000000 } else { 0x1b008000 };
-            Ok(base | sf(&d) | (m.n << 16) | (ac.n << 10) | (n.n << 5) | d.n)
+            let o = if op == "madd" { e::MADD } else { e::MSUB };
+            Ok(e::data3(x64(&d), o, m.n, ac.n, n.n, d.n))
         }
-        "csel" | "csinc" => {
+        "csel" | "csinc" | "csinv" | "csneg" => {
             want(args, 4)?;
             let d = gp(args[0].as_str())?;
             let n = gp(args[1].as_str())?;
             let m = gp(args[2].as_str())?;
-            let c = match cond(args[3].trim()) {
-                Some(c) => c,
-                None => return Err("bad condition".to_string()),
+            let c = cond(args[3].as_str())?;
+            let o = match op {
+                "csel" => e::CSEL,
+                "csinc" => e::CSINC,
+                "csinv" => e::CSINV,
+                _ => e::CSNEG,
             };
-            let base: u32 = if op == "csel" { 0x1a800000 } else { 0x1a800400 };
-            Ok(base | sf(&d) | (m.n << 16) | (c << 12) | (n.n << 5) | d.n)
+            Ok(e::cond_select(x64(&d), o, m.n, c, n.n, d.n))
         }
         "rbit"
             if args.len() == 2 && reg(args[0].as_str()).map(|r| r.kind == V).unwrap_or(false) =>
         {
             let d = vec(args[0].as_str())?;
             let n = vec(args[1].as_str())?;
-            let q: u32 = if d.arr == "16b" { 1 << 30 } else { 0 };
-            Ok(0x2e605800 | q | (n.n << 5) | d.n)
+            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
+            Ok(e::simd2misc(q, 1, 1, 5, n.n, d.n))
         }
         "clz" | "rbit" | "rev" => {
             want(args, 2)?;
             let d = gp(args[0].as_str())?;
             let n = gp(args[1].as_str())?;
-            let w: u32 = match op {
-                "clz" => 0x5ac01000,
-                "rbit" => 0x5ac00000,
+            let o = match op {
+                "clz" => e::CLZ,
+                "rbit" => e::RBIT,
                 _ => {
                     if d.kind == X {
-                        0x5ac00c00
+                        e::REV64
                     } else {
-                        0x5ac00800
+                        e::REV32
                     }
                 }
             };
-            Ok(w | sf(&d) | (n.n << 5) | d.n)
+            Ok(e::data1(x64(&d), o, n.n, d.n))
         }
         "ldr" | "str" | "ldrb" | "strb" | "ldrh" | "strh" | "ldur" | "stur" => ldst(op, args),
         "ldp" | "stp" => ldstp(op, args),
         "ld1" | "st1" => ld1(op, args),
+        "ldaxr" | "ldar" | "stlr" => {
+            want(args, 2)?;
+            let t = gp(args[0].as_str())?;
+            let n = base_only(args[1].as_str())?;
+            Ok(match op {
+                "ldaxr" => e::ldaxr(x64(&t), n, t.n),
+                "ldar" => e::ldar(x64(&t), n, t.n),
+                _ => e::stlr(x64(&t), n, t.n),
+            })
+        }
+        "stlxr" | "casal" | "ldaddal" => {
+            want(args, 3)?;
+            let rs = gp(args[0].as_str())?;
+            let t = gp(args[1].as_str())?;
+            let n = base_only(args[2].as_str())?;
+            Ok(match op {
+                "stlxr" => e::stlxr(x64(&t), rs.n, n, t.n),
+                "casal" => e::casal(x64(&t), rs.n, n, t.n),
+                _ => e::ldaddal(x64(&t), rs.n, n, t.n),
+            })
+        }
         "aese" | "aesd" | "aesmc" | "aesimc" => {
             want(args, 2)?;
             let d = vec(args[0].as_str())?;
             let n = vec(args[1].as_str())?;
-            let w: u32 = match op {
-                "aese" => 0x4e284800,
-                "aesd" => 0x4e285800,
-                "aesmc" => 0x4e286800,
-                _ => 0x4e287800,
+            let o: u32 = match op {
+                "aese" => 4,
+                "aesd" => 5,
+                "aesmc" => 6,
+                _ => 7,
             };
-            Ok(w | (n.n << 5) | d.n)
+            Ok(e::crypto_aes(o, n.n, d.n))
         }
         "sha256h" | "sha256h2" | "sha256su1" => {
             // sha256h q0, q1, v2.4s; sha256su1 v0.4s, v1.4s, v2.4s
@@ -865,18 +839,18 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             let d = r_of(args[0].as_str())?;
             let n = r_of(args[1].as_str())?;
             let m = vec(args[2].as_str())?;
-            let w: u32 = match op {
-                "sha256h" => 0x5e004000,
-                "sha256h2" => 0x5e005000,
-                _ => 0x5e006000,
+            let o: u32 = match op {
+                "sha256h" => 4,
+                "sha256h2" => 5,
+                _ => 6,
             };
-            Ok(w | (m.n << 16) | (n.n << 5) | d.n)
+            Ok(e::crypto_sha3(o, m.n, n.n, d.n))
         }
         "sha256su0" => {
             want(args, 2)?;
             let d = vec(args[0].as_str())?;
             let n = vec(args[1].as_str())?;
-            Ok(0x5e282800 | (n.n << 5) | d.n)
+            Ok(e::crypto_sha2(2, n.n, d.n))
         }
         "pmull" | "pmull2" => {
             want(args, 3)?;
@@ -886,12 +860,8 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             if d.arr != "1q" {
                 return Err("pmull makes a 1q".to_string());
             }
-            let base: u32 = if op == "pmull" {
-                0x0ee0e000
-            } else {
-                0x4ee0e000
-            };
-            Ok(base | (m.n << 16) | (n.n << 5) | d.n)
+            let q: u32 = if op == "pmull" { 0 } else { 1 };
+            Ok(e::simd3diff(q, 0, 3, 14, m.n, n.n, d.n))
         }
         "ext" => {
             want(args, 4)?;
@@ -899,18 +869,15 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             let n = vec(args[1].as_str())?;
             let m = vec(args[2].as_str())?;
             let k = imm_of(args[3].as_str())? as u32;
-            let q: u32 = if d.arr == "16b" { 1 << 30 } else { 0 };
-            Ok(0x2e000000 | q | (m.n << 16) | ((k & 15) << 11) | (n.n << 5) | d.n)
+            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
+            Ok(e::simd_ext(q, m.n, k, n.n, d.n))
         }
         "zip1" | "zip2" | "uzp1" | "uzp2" | "trn1" | "trn2" => {
             want(args, 3)?;
             let d = vec(args[0].as_str())?;
             let n = vec(args[1].as_str())?;
             let m = vec(args[2].as_str())?;
-            let (size, q) = match arr_bits(d.arr.as_str()) {
-                Some(x) => x,
-                None => return Err("bad arrangement".to_string()),
-            };
+            let (size, q) = arrangement(d.arr.as_str())?;
             let opc: u32 = match op {
                 "uzp1" => 1,
                 "trn1" => 2,
@@ -919,15 +886,7 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
                 "trn2" => 6,
                 _ => 7,
             };
-            Ok(
-                0x0e000800
-                    | (q << 30)
-                    | (size << 22)
-                    | (m.n << 16)
-                    | (opc << 12)
-                    | (n.n << 5)
-                    | d.n,
-            )
+            Ok(e::simd_permute(q, size, opc, m.n, n.n, d.n))
         }
         // tbl d.16b, {n.16b}, m.16b (one table register).
         "tbl" => {
@@ -939,33 +898,27 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             }
             let n = vec(t[1..t.len() - 1].trim())?;
             let m = vec(args[2].as_str())?;
-            let q: u32 = if d.arr == "16b" { 1 << 30 } else { 0 };
-            Ok(0x0e000000 | q | (m.n << 16) | (n.n << 5) | d.n)
+            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
+            Ok(e::simd_tbl(q, 0, m.n, n.n, d.n))
         }
         "rev64" | "rev32" | "rev16" => {
             want(args, 2)?;
             let d = vec(args[0].as_str())?;
             let n = vec(args[1].as_str())?;
-            let (size, q) = match arr_bits(d.arr.as_str()) {
-                Some(x) => x,
-                None => return Err("bad arrangement".to_string()),
+            let (size, q) = arrangement(d.arr.as_str())?;
+            let (u, o): (u32, u32) = match op {
+                "rev64" => (0, 0),
+                "rev32" => (1, 0),
+                _ => (0, 1),
             };
-            let base: u32 = match op {
-                "rev64" => 0x0e200800,
-                "rev32" => 0x2e200800,
-                _ => 0x0e201800,
-            };
-            Ok(base | (q << 30) | (size << 22) | (n.n << 5) | d.n)
+            Ok(e::simd2misc(q, u, size, o, n.n, d.n))
         }
         "ushr" | "sshr" | "shl" | "sri" | "sli" => {
             want(args, 3)?;
             let d = vec(args[0].as_str())?;
             let n = vec(args[1].as_str())?;
             let sh = imm_of(args[2].as_str())? as u32;
-            let (size, q) = match arr_bits(d.arr.as_str()) {
-                Some(x) => x,
-                None => return Err("bad arrangement".to_string()),
-            };
+            let (size, q) = arrangement(d.arr.as_str())?;
             let esize = 8u32 << size;
             if sh >= esize && op != "ushr" && op != "sshr" && op != "sri" {
                 return Err("shift too large".to_string());
@@ -973,14 +926,14 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             // immh:immb: esize + sh for left shifts, 2*esize - sh for right.
             let left = op == "shl" || op == "sli";
             let ib = if left { esize + sh } else { 2 * esize - sh };
-            let base: u32 = match op {
-                "ushr" => 0x2f000400,
-                "sshr" => 0x0f000400,
-                "shl" => 0x0f005400,
-                "sri" => 0x2f004400,
-                _ => 0x2f005400,
+            let (u, o): (u32, u32) = match op {
+                "ushr" => (1, 0),
+                "sshr" => (0, 0),
+                "shl" => (0, 10),
+                "sri" => (1, 8),
+                _ => (1, 10),
             };
-            Ok(base | (q << 30) | ((ib & 0x7f) << 16) | (n.n << 5) | d.n)
+            Ok(e::simd_shift_imm(q, u, ib, o, n.n, d.n))
         }
         "movi" => {
             want(args, 2)?;
@@ -989,16 +942,13 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             if d.arr != "16b" && d.arr != "8b" {
                 return Err("movi takes 8b or 16b".to_string());
             }
-            let q: u32 = if d.arr == "16b" { 1 << 30 } else { 0 };
-            Ok(0x0f00e400 | q | (((v >> 5) & 7) << 16) | ((v & 31) << 5) | d.n)
+            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
+            Ok(e::simd_mod_imm(q, 0, 14, v, d.n))
         }
         "dup" => {
             want(args, 2)?;
             let d = vec(args[0].as_str())?;
-            let (size, q) = match arr_bits(d.arr.as_str()) {
-                Some(x) => x,
-                None => return Err("bad arrangement".to_string()),
-            };
+            let (size, q) = arrangement(d.arr.as_str())?;
             let imm5 = 1u32 << size;
             let src = r_of(args[1].as_str())?;
             if src.kind == V {
@@ -1006,22 +956,92 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
                     return Err("dup takes an element".to_string());
                 }
                 let i5 = imm5 | ((src.idx as u32) << (size + 1));
-                return Ok(0x0e000400 | (q << 30) | (i5 << 16) | (src.n << 5) | d.n);
+                return Ok(e::simd_copy(q, 0, i5, 0, src.n, d.n));
             }
-            Ok(0x0e000c00 | (q << 30) | (imm5 << 16) | (src.n << 5) | d.n)
+            Ok(e::simd_copy(q, 0, imm5, 1, src.n, d.n))
         }
         "umov" | "ins" => mov(args),
         "fmov" => {
             want(args, 2)?;
             let d = r_of(args[0].as_str())?;
             let n = r_of(args[1].as_str())?;
-            if d.kind == D && n.kind == X {
-                return Ok(0x9e670000 | (n.n << 5) | d.n);
+            if (d.kind == D || d.kind == S) && n.kind == d.kind {
+                return Ok(e::fp1(d.kind == D, e::FMOV, n.n, d.n));
             }
-            if d.kind == X && n.kind == D {
-                return Ok(0x9e660000 | (n.n << 5) | d.n);
+            if (d.kind == D && n.kind == X) || (d.kind == S && n.kind == W) {
+                return Ok(e::fp_int(
+                    n.kind == X,
+                    d.kind == D,
+                    e::FMOV_FROM_GP,
+                    n.n,
+                    d.n,
+                ));
             }
-            Err("fmov moves between an x and a d register".to_string())
+            if (d.kind == X && n.kind == D) || (d.kind == W && n.kind == S) {
+                return Ok(e::fp_int(d.kind == X, n.kind == D, e::FMOV_TO_GP, n.n, d.n));
+            }
+            Err(
+                "fmov moves between floating point registers, or an x and a d, or a w and an s"
+                    .to_string(),
+            )
+        }
+        "fadd" | "fsub" | "fmul" | "fdiv" => {
+            want(args, 3)?;
+            let d = fpr(args[0].as_str())?;
+            let n = fpr(args[1].as_str())?;
+            let m = fpr(args[2].as_str())?;
+            let o = match op {
+                "fadd" => e::FADD,
+                "fsub" => e::FSUB,
+                "fmul" => e::FMUL,
+                _ => e::FDIV,
+            };
+            Ok(e::fp2(d.kind == D, o, m.n, n.n, d.n))
+        }
+        "fneg" | "fabs" | "fsqrt" => {
+            want(args, 2)?;
+            let d = fpr(args[0].as_str())?;
+            let n = fpr(args[1].as_str())?;
+            let o = match op {
+                "fneg" => e::FNEG,
+                "fabs" => e::FABS,
+                _ => e::FSQRT,
+            };
+            Ok(e::fp1(d.kind == D, o, n.n, d.n))
+        }
+        "fcvt" => {
+            want(args, 2)?;
+            let d = fpr(args[0].as_str())?;
+            let n = fpr(args[1].as_str())?;
+            if d.kind == n.kind {
+                return Err("fcvt converts between d and s".to_string());
+            }
+            Ok(e::fp1(
+                n.kind == D,
+                if d.kind == D { e::FCVT_D } else { e::FCVT_S },
+                n.n,
+                d.n,
+            ))
+        }
+        "fcmp" => {
+            want(args, 2)?;
+            let n = fpr(args[0].as_str())?;
+            let m = fpr(args[1].as_str())?;
+            Ok(e::fcmp(n.kind == D, m.n, n.n))
+        }
+        "scvtf" | "ucvtf" => {
+            want(args, 2)?;
+            let d = fpr(args[0].as_str())?;
+            let n = gp(args[1].as_str())?;
+            let o = if op == "scvtf" { e::SCVTF } else { e::UCVTF };
+            Ok(e::fp_int(x64(&n), d.kind == D, o, n.n, d.n))
+        }
+        "fcvtzs" | "fcvtzu" => {
+            want(args, 2)?;
+            let d = gp(args[0].as_str())?;
+            let n = fpr(args[1].as_str())?;
+            let o = if op == "fcvtzs" { e::FCVTZS } else { e::FCVTZU };
+            Ok(e::fp_int(x64(&d), n.kind == D, o, n.n, d.n))
         }
         _ => Err("unknown instruction".to_string()),
     }
@@ -1038,38 +1058,48 @@ fn mov(args: &Vec<String>) -> Result<u32, String> {
                 return Err("element moves between vectors are not supported".to_string());
             }
             let q: u32 = if d.arr == "16b" || d.arr.len() == 0 {
-                1 << 30
+                1
             } else {
                 0
             };
-            return Ok(0x0ea01c00 | q | (n.n << 16) | (n.n << 5) | d.n);
+            // orr d, n, n
+            return Ok(e::simd3same(q, 0, 2, 3, n.n, n.n, d.n));
         }
         if d.kind == V && (n.kind == X || n.kind == W) {
             // ins vd.T[i], rn
-            let (size, _) = match arr_bits(`${if d.arr == "d" { "2d" } else if d.arr == "s" { "4s" } else if d.arr == "h" { "8h" } else { "16b" }}`.to_string().as_str()) { Some(x) => x, None => return Err("bad element".to_string()) };
+            let size = elem_size(d.arr.as_str())?;
             if d.idx < 0 {
                 return Err("mov to a vector takes an element".to_string());
             }
             let imm5 = (1u32 << size) | ((d.idx as u32) << (size + 1));
-            return Ok(0x4e001c00 | (imm5 << 16) | (n.n << 5) | d.n);
+            return Ok(e::simd_copy(1, 0, imm5, 3, n.n, d.n));
         }
         if (d.kind == X || d.kind == W) && n.kind == V {
             // umov rd, vn.T[i]
-            let (size, _) = match arr_bits(`${if n.arr == "d" { "2d" } else if n.arr == "s" { "4s" } else if n.arr == "h" { "8h" } else { "16b" }}`.to_string().as_str()) { Some(x) => x, None => return Err("bad element".to_string()) };
+            let size = elem_size(n.arr.as_str())?;
             if n.idx < 0 {
                 return Err("mov from a vector takes an element".to_string());
             }
             let imm5 = (1u32 << size) | ((n.idx as u32) << (size + 1));
-            let q: u32 = if size == 3 { 1 << 30 } else { 0 };
-            return Ok(0x0e003c00 | q | (imm5 << 16) | (n.n << 5) | d.n);
+            let q: u32 = if size == 3 { 1 } else { 0 };
+            return Ok(e::simd_copy(q, 0, imm5, 7, n.n, d.n));
         }
         if d.kind != X && d.kind != W {
             return Err("bad mov".to_string());
         }
         if d.sp || n.sp {
-            return Ok(0x11000000 | sf(&d) | (n.n << 5) | d.n);
+            return Ok(e::add_sub_imm(x64(&d), false, false, false, 0, n.n, d.n));
         }
-        return Ok(0x2a0003e0 | sf(&d) | (n.n << 16) | d.n);
+        return Ok(e::logical_shifted(
+            x64(&d),
+            e::ORR,
+            false,
+            e::LSL,
+            n.n,
+            0,
+            e::ZR,
+            d.n,
+        ));
     }
     let v = imm_of(args[1].as_str())?;
     if d.kind != X && d.kind != W {
@@ -1084,26 +1114,40 @@ fn mov(args: &Vec<String>) -> Result<u32, String> {
     let mut hw = 0u32;
     while hw < (width / 16) as u32 {
         if (u & !(0xffffu64 << (16 * hw))) == 0 {
-            return Ok(0x52800000
-                | sf(&d)
-                | (hw << 21)
-                | ((((u >> (16 * hw)) & 0xffff) as u32) << 5)
-                | d.n);
+            return Ok(e::move_wide(
+                x64(&d),
+                e::MOVZ,
+                hw,
+                ((u >> (16 * hw)) & 0xffff) as u32,
+                d.n,
+            ));
         }
         let nu = if width == 32 { (!u) & 0xffffffff } else { !u };
         if (nu & !(0xffffu64 << (16 * hw))) == 0 {
-            return Ok(0x12800000
-                | sf(&d)
-                | (hw << 21)
-                | ((((nu >> (16 * hw)) & 0xffff) as u32) << 5)
-                | d.n);
+            return Ok(e::move_wide(
+                x64(&d),
+                e::MOVN,
+                hw,
+                ((nu >> (16 * hw)) & 0xffff) as u32,
+                d.n,
+            ));
         }
         hw += 1;
     }
-    if let Some(bm) = bitmask(u, width as u32) {
-        return Ok(0x32000000 | sf(&d) | (bm << 10) | (31 << 5) | d.n);
+    if let Some(bm) = e::bitmask(u, width as u32) {
+        return Ok(e::logical_imm(x64(&d), e::ORR, bm, e::ZR, d.n));
     }
     Err("the immediate needs movz and movk".to_string())
+}
+
+// The size field of an element (b, h, s, d) of a vector register.
+fn elem_size(a: &str) -> Result<u32, String> {
+    match a {
+        "d" => Ok(3),
+        "s" => Ok(2),
+        "h" => Ok(1),
+        _ => Ok(0),
+    }
 }
 
 // add/sub/adds/subs: an immediate (12 bits, maybe lsl #12) or a register
@@ -1114,64 +1158,61 @@ fn addsub(op: &str, args: &Vec<String>) -> Result<u32, String> {
     }
     let d = gp(args[0].as_str())?;
     let n = gp(args[1].as_str())?;
-    let (opb, setf) = match op {
-        "add" => (0u32, 0u32),
-        "sub" => (1, 0),
-        "adds" => (0, 1),
-        _ => (1, 1),
+    let (sub, setf) = match op {
+        "add" => (false, false),
+        "sub" => (true, false),
+        "adds" => (false, true),
+        _ => (true, true),
     };
     if let Some(m) = reg(args[2].as_str()) {
         if d.sp || n.sp {
             // Extended register form (uxtx), which takes sp.
-            return Ok(0x0b206000
-                | sf(&d)
-                | (opb << 30)
-                | (setf << 29)
-                | (m.n << 16)
-                | (n.n << 5)
-                | d.n);
+            return Ok(e::add_sub_ext(
+                x64(&d),
+                sub,
+                setf,
+                m.n,
+                e::UXTX,
+                0,
+                n.n,
+                d.n,
+            ));
         }
         let mut sh = (0u32, 0u32);
         if args.len() == 4 {
             sh = shift(args[3].as_str())?;
         }
-        return Ok(0x0b000000
-            | sf(&d)
-            | (opb << 30)
-            | (setf << 29)
-            | (sh.0 << 22)
-            | (m.n << 16)
-            | (sh.1 << 10)
-            | (n.n << 5)
-            | d.n);
+        return Ok(e::add_sub_shifted(
+            x64(&d),
+            sub,
+            setf,
+            sh.0,
+            m.n,
+            sh.1,
+            n.n,
+            d.n,
+        ));
     }
     let mut v = imm_of(args[2].as_str())?;
-    let mut opb = opb;
+    let mut sub = sub;
     if v < 0 {
         v = 0 - v;
-        opb = 1 - opb;
+        sub = !sub;
     }
-    let mut hi = 0u32;
+    let mut hi = false;
     if args.len() == 4 {
         if shift(args[3].as_str())? != (0, 12) {
             return Err("an immediate shifts by lsl #12 only".to_string());
         }
-        hi = 1;
+        hi = true;
     } else if v > 4095 && (v & 0xfff) == 0 && v < (1 << 24) {
         v = v >> 12;
-        hi = 1;
+        hi = true;
     }
     if v > 4095 {
         return Err("immediate out of range".to_string());
     }
-    Ok(0x11000000
-        | sf(&d)
-        | (opb << 30)
-        | (setf << 29)
-        | (hi << 22)
-        | ((v as u32) << 10)
-        | (n.n << 5)
-        | d.n)
+    Ok(e::add_sub_imm(x64(&d), sub, setf, hi, v as u32, n.n, d.n))
 }
 
 // and/orr/eor/ands/bic/orn: a register (maybe shifted) or a bitmask
@@ -1182,36 +1223,37 @@ fn logical(op: &str, args: &Vec<String>) -> Result<u32, String> {
     }
     let d = gp(args[0].as_str())?;
     let n = gp(args[1].as_str())?;
-    let (opc, neg) = match op {
-        "and" => (0u32, 0u32),
-        "orr" => (1, 0),
-        "eor" => (2, 0),
-        "ands" => (3, 0),
-        "bic" => (0, 1),
-        _ => (1, 1),
+    let (opc, invert) = match op {
+        "and" => (e::AND, false),
+        "orr" => (e::ORR, false),
+        "eor" => (e::EOR, false),
+        "ands" => (e::ANDS, false),
+        "bic" => (e::AND, true),
+        _ => (e::ORR, true),
     };
     if let Some(m) = reg(args[2].as_str()) {
         let mut sh = (0u32, 0u32);
         if args.len() == 4 {
             sh = shift(args[3].as_str())?;
         }
-        return Ok(0x0a000000
-            | sf(&d)
-            | (opc << 29)
-            | (sh.0 << 22)
-            | (neg << 21)
-            | (m.n << 16)
-            | (sh.1 << 10)
-            | (n.n << 5)
-            | d.n);
+        return Ok(e::logical_shifted(
+            x64(&d),
+            opc,
+            invert,
+            sh.0,
+            m.n,
+            sh.1,
+            n.n,
+            d.n,
+        ));
     }
-    if neg == 1 {
+    if invert {
         return Err("bic and orn take a register".to_string());
     }
     let v = imm_of(args[2].as_str())? as u64;
     let width: u32 = if d.kind == X { 64 } else { 32 };
-    match bitmask(v, width) {
-        Some(bm) => Ok(0x12000000 | sf(&d) | (opc << 29) | (bm << 10) | (n.n << 5) | d.n),
+    match e::bitmask(v, width) {
+        Some(bm) => Ok(e::logical_imm(x64(&d), opc, bm, n.n, d.n)),
         None => Err("the immediate is not a bitmask".to_string()),
     }
 }
@@ -1222,20 +1264,19 @@ fn vec3(op: &str, args: &Vec<String>) -> Result<u32, String> {
     let d = vec(args[0].as_str())?;
     let n = vec(args[1].as_str())?;
     let m = vec(args[2].as_str())?;
-    let (size, q) = match arr_bits(d.arr.as_str()) {
-        Some(x) => x,
-        None => return Err("bad arrangement".to_string()),
-    };
-    let w: u32 = match op {
-        "eor" => 0x2e201c00,
-        "and" => 0x0e201c00,
-        "orr" => 0x0ea01c00,
-        "bic" => 0x0e601c00,
-        "add" => 0x0e208400 | (size << 22),
-        "sub" => 0x2e208400 | (size << 22),
+    let (size, q) = arrangement(d.arr.as_str())?;
+    // (u, size, opcode); the logical ones' size field is part of the
+    // operation.
+    let (u, sz, o): (u32, u32, u32) = match op {
+        "eor" => (1, 0, 3),
+        "and" => (0, 0, 3),
+        "orr" => (0, 2, 3),
+        "bic" => (0, 1, 3),
+        "add" => (0, size, 16),
+        "sub" => (1, size, 16),
         _ => return Err("unknown vector instruction".to_string()),
     };
-    Ok(w | (q << 30) | (m.n << 16) | (n.n << 5) | d.n)
+    Ok(e::simd3same(q, u, sz, o, m.n, n.n, d.n))
 }
 
 // The size (log2 of bytes) and the vector bit of a load or store's
@@ -1259,14 +1300,6 @@ fn ls_size(op: &str, r: &R) -> Result<(u32, bool), String> {
     }
 }
 
-// The size and opc fields of a load or store of 1 << size bytes.
-fn ls_fields(size: u32, simd: bool, load: bool) -> (u32, u32) {
-    if simd && size == 4 {
-        return (0, if load { 3 } else { 2 });
-    }
-    (size, if load { 1 } else { 0 })
-}
-
 fn ldst(op: &str, args: &Vec<String>) -> Result<u32, String> {
     if args.len() < 2 || args.len() > 3 {
         return Err("expected 2 or 3 operands".to_string());
@@ -1274,45 +1307,59 @@ fn ldst(op: &str, args: &Vec<String>) -> Result<u32, String> {
     let t = r_of(args[0].as_str())?;
     let (size, simd) = ls_size(op, &t)?;
     let load = op.starts_with("ld");
-    let (sz, opc) = ls_fields(size, simd, load);
-    let v: u32 = if simd { 1 << 26 } else { 0 };
+    let (sz, opc) = e::ldst_fields(size, simd, load);
     let m = match mem(args[1].as_str()) {
         Some(m) => m,
         None => return Err(`bad address ${args[1]}`.to_string()),
     };
-    let base = 0x38000000 | (sz << 30) | v | (opc << 22) | (m.base << 5) | t.n;
     if args.len() == 3 {
         // Post-index: [base], #off.
         let off = imm_of(args[2].as_str())?;
         if off < -256 || off > 255 {
             return Err("offset out of range".to_string());
         }
-        return Ok(base | (((off as u32) & 0x1ff) << 12) | 0x400);
+        return Ok(e::ldst_imm9(sz, simd, opc, off, e::POST, m.base, t.n));
     }
     if m.index >= 0 {
-        let s: u32 = if m.shift == 0 {
-            0
+        let scaled = if m.shift == 0 {
+            false
         } else if m.shift == size as i64 {
-            1
+            true
         } else {
             return Err("the index shifts by the access size".to_string());
         };
-        return Ok(base | 0x00200800 | ((m.index as u32) << 16) | (3 << 13) | (s << 12));
+        return Ok(e::ldst_reg(
+            sz,
+            simd,
+            opc,
+            m.index as u32,
+            e::UXTX,
+            scaled,
+            m.base,
+            t.n,
+        ));
     }
     if m.pre {
         if m.off < -256 || m.off > 255 {
             return Err("offset out of range".to_string());
         }
-        return Ok(base | (((m.off as u32) & 0x1ff) << 12) | 0xc00);
+        return Ok(e::ldst_imm9(sz, simd, opc, m.off, e::PRE, m.base, t.n));
     }
     let scale = 1i64 << size;
     if op != "ldur" && op != "stur" && m.off >= 0 && m.off % scale == 0 && m.off / scale < 4096 {
-        return Ok(base | 0x01000000 | (((m.off / scale) as u32) << 10));
+        return Ok(e::ldst_uimm(
+            sz,
+            simd,
+            opc,
+            (m.off / scale) as u32,
+            m.base,
+            t.n,
+        ));
     }
     if m.off < -256 || m.off > 255 {
         return Err("offset out of range".to_string());
     }
-    Ok(base | (((m.off as u32) & 0x1ff) << 12))
+    Ok(e::ldst_imm9(sz, simd, opc, m.off, e::UNSCALED, m.base, t.n))
 }
 
 fn ldstp(op: &str, args: &Vec<String>) -> Result<u32, String> {
@@ -1322,12 +1369,12 @@ fn ldstp(op: &str, args: &Vec<String>) -> Result<u32, String> {
     let t = r_of(args[0].as_str())?;
     let t2 = r_of(args[1].as_str())?;
     let load = op == "ldp";
-    let (opc, v, scale): (u32, u32, i64) = match t.kind {
-        X => (2, 0, 8),
-        W => (0, 0, 4),
-        Q => (2, 1, 16),
-        D => (1, 1, 8),
-        S => (0, 1, 4),
+    let (opc, simd, scale): (u32, bool, i64) = match t.kind {
+        X => (2, false, 8),
+        W => (0, false, 4),
+        Q => (2, true, 16),
+        D => (1, true, 8),
+        S => (0, true, 4),
         _ => return Err("bad register for a pair".to_string()),
     };
     let m = match mem(args[2].as_str()) {
@@ -1335,25 +1382,25 @@ fn ldstp(op: &str, args: &Vec<String>) -> Result<u32, String> {
         None => return Err(`bad address ${args[2]}`.to_string()),
     };
     let (mode, off) = if args.len() == 4 {
-        (1u32, imm_of(args[3].as_str())?)
+        (e::PAIR_POST, imm_of(args[3].as_str())?)
     } else if m.pre {
-        (3u32, m.off)
+        (e::PAIR_PRE, m.off)
     } else {
-        (2u32, m.off)
+        (e::PAIR_OFFSET, m.off)
     };
     if off % scale != 0 || off / scale < -64 || off / scale > 63 {
         return Err("offset out of range".to_string());
     }
-    let l: u32 = if load { 1 } else { 0 };
-    Ok(0x28000000
-        | (opc << 30)
-        | (v << 26)
-        | (mode << 23)
-        | (l << 22)
-        | ((((off / scale) as u32) & 0x7f) << 15)
-        | (t2.n << 10)
-        | (m.base << 5)
-        | t.n)
+    Ok(e::ldst_pair(
+        opc,
+        simd,
+        mode,
+        load,
+        off / scale,
+        t2.n,
+        m.base,
+        t.n,
+    ))
 }
 
 // ld1/st1 {list}, [base]{, #size or xm}.
@@ -1365,10 +1412,7 @@ fn ld1(op: &str, args: &Vec<String>) -> Result<u32, String> {
         Some(x) => x,
         None => return Err(`bad register list ${args[0]}`.to_string()),
     };
-    let (size, q) = match arr_bits(arr.as_str()) {
-        Some(x) => x,
-        None => return Err("bad arrangement".to_string()),
-    };
+    let (size, q) = arrangement(arr.as_str())?;
     let m = match mem(args[1].as_str()) {
         Some(m) => m,
         None => return Err(`bad address ${args[1]}`.to_string()),
@@ -1380,21 +1424,27 @@ fn ld1(op: &str, args: &Vec<String>) -> Result<u32, String> {
         4 => 2,
         _ => return Err("1 to 4 registers".to_string()),
     };
-    let l: u32 = if op == "ld1" { 1 << 22 } else { 0 };
-    let mut w = 0x0c000000 | (q << 30) | l | (opcode << 12) | (size << 10) | (m.base << 5) | first;
+    let mut rm = e::ZR;
     if args.len() == 3 {
-        w = w | (1 << 23);
         match reg(args[2].as_str()) {
-            Some(r) => w = w | (r.n << 16),
+            Some(r) => rm = r.n,
             None => {
                 let off = imm_of(args[2].as_str())?;
                 let want = (count as i64) * (if q == 1 { 16 } else { 8 });
                 if off != want {
                     return Err(`the post-increment is the size, ${want}`.to_string());
                 }
-                w = w | (31 << 16);
             }
         }
     }
-    Ok(w)
+    Ok(e::ldst_multi(
+        q,
+        op == "ld1",
+        args.len() == 3,
+        rm,
+        opcode,
+        size,
+        m.base,
+        first,
+    ))
 }
