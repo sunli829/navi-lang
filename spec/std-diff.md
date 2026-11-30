@@ -167,7 +167,7 @@ Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std�
 | `query_pairs_mut()` | 返回的 `Serializer` drop 时写回 URL | 每次 `append_pair` 等调用后立即写回 URL；`finish()` 返回查询串 | 没有 Drop |
 | `query_pairs()` | 迭代 `(Cow<str>, Cow<str>)` | 迭代 `(String, String)` | 没有 `Cow` |
 | `socket_addrs` | 参数是 `impl Fn() -> Option<u16>` | 参数是 `fn() -> Option<u16>` | 还没改成泛型（docs/refactor.md I1） |
-| `percent_encoding::AsciiSet` | `const fn add`，`&'static AsciiSet` 常量 | `add`/`remove`/`union`/`complement` 是普通方法，常量是值（`NON_ALPHANUMERIC`、`CONTROLS`） | 没有 `const fn` 方法链 |
+| `percent_encoding::AsciiSet` | `&'static AsciiSet` 常量 | 常量和参数是值（`NON_ALPHANUMERIC`、`CONTROLS`）；`add`/`remove`/`union`/`complement` 同样是 `const fn` | 集合只有 16 字节 |
 | `make_relative`、`from_file_path`、`to_file_path` | 有 | 没有 | 暂不需要 |
 
 ### std::http（类型照 http crate，客户端照 reqwest::blocking，路由照 Go 的 ServeMux）
