@@ -145,6 +145,16 @@
 
 审查的原始报告（按区域）在 `~/.navi-wip/audit/`。
 
+## I. 单态化和 Fn trait 之后（2026-11-30，见 docs/mono.md）
+
+| 编号 | 问题 | 改法 | 规模 |
+|---|---|---|---|
+| I1 | 带捕获的闭包仍能转成 `fn(A) -> B`，编译器和 std 里有 105 处靠它（`util::par_for`、http 的处理函数、`thread::spawn`、`catch_unwind`、调度器的 `go` 等）；`fn` 因此还不是单纯的函数指针 | 每个闭包都有自己的类型（同 Rust），只有不带捕获的能转成 `fn`；if/match 的分支各是一个闭包时，不带捕获的统一转成 `fn`，带捕获的报错；接收闭包的参数和字段改成泛型或 `&dyn Fn`；运行时接口改成 `&mut dyn FnMut()` | L |
+| I2 | js-wasm32 上 `thread::spawn`、`catch_unwind` 改成 `F: FnMut` 后，`collections_release` 的 `removed_values_are_freed` 稳定失败（396 个删掉的值里 126 个活着）；原生平台通过，测试里加一行打印就通过。CI 在 macos-x64 上也偶发过一次。疑似某处陈旧的地址被当成根 | 找出留住它们的根；和 I1 一起做 | M |
+| I3 | `str` 的 `Pattern` 只对 `fn(char) -> bool` 实现，闭包不按类型生成代码：对 `F: FnMut(char) -> bool` 的通用 impl 会和 `char`、`&str` 的 impl 重叠，一致性检查没有否定推理 | 一致性检查知道闭包和函数项类型只实现 `Fn`/`FnMut`；然后改成通用 impl | S–M |
+
+D9 的“两份 shape 键”已随单态化删除（902a590）。
+
 ## 进度
 
 | 组 | 状态 |
@@ -164,3 +174,5 @@
 | H2（部分） | 2026-11-30：浮点解析先试精确乘除（Go 的 atof64exact；Eisel-Lemire 放弃的 0.25、12345.75 之类曾走大整数路径，每个数字分配 440 字节）；JSON 读不含转义的字符串时直接切输入（键和跳过的值不分配，不再重查 UTF-8），写字符串整段复制、整数不经字符串。8 MB 记录：读 247 → 112 ms，写 91 → 64 ms。未做：`Serializer<W: Write>`（`to_writer` 仍先拼成整个字符串）、`json::Value` 的 Deserializer/From/Index |
 | F6、F4、F2、H3、H7 | 完成（2026-11-30）：F6 字符分类和大小写映射改用 Unicode 表（原来 `is_alphabetic` 对所有非 ASCII 为真、约一千个字符大小写映射错，和 Python 的 unicodedata 逐码点比对无差异），表从 regex 移到 std 共用；F4 `std::borrow::{Borrow, BorrowMut}`，集合的查找按 Rust 的签名（`HashMap<String, _>` 可用 `&str` 查）；F2 位运算改用 SWAR 和二分（原来逐位循环），`to/from_le_bytes` 按内存解释；H3 元组到 16 元、`Result`、i128/u128（serde trait 新增方法）、IP/套接字地址、`Url`、路径、chrono 日期时间、`Duration`、`SystemTime`、`BinaryHeap` 可序列化，顺带修了编译器：impl 的 where 子句约束投影（`T::Err: Display`）时整个 impl 不生效；H7 log 的 target 由编译器给出的模块路径（`Location` 新字段）而不是运行时按文件路径猜，`ThreadRng` 每个 OS 线程一个生成器（8 线程并发 75 → 8 ns/个） |
 | 后续 | arm64 后端没有分支松弛：超过 1 MB 的函数里条件跳转越界就报错（重复式按元素展开的问题修了以后，要非常大的函数才会遇到）。重做一个函数会重复 `stack_meta` 等副作用，需要先把这些改成可撤销；CI 上 collections_release 偶发一次：删掉的 100 个 map 值在 6 次收集后全部存活（整张旧表被引用）。本地复现不了；“退出中的线程的运行时帧留着旧地址”这个推测用模拟（退出线程在 finish 后停 50 ms）检验过，不成立。原因未明，测试改成隔一段再收 |
+| D5 | 完成（2026-11-30）：逃逸分析不区分字段，`Filter { iter, pred }` 里闭包和指向调用方内存的切片迭代器并成一类，闭包捕获的变量因此上堆。现在逃逸分析之前，造了闭包的函数先做 copyprop、refprop，把装着闭包的聚合拆成字段，再从闭包值取环境指针时直接用造它时的环境（CAST_FN_ENV）。这样闭包值变成死代码，捕获的变量留在帧里。这一轮不把结果并进目标（`forward_dest` 会把值的生成挪过循环里变量的 StorageLive，破坏每轮新建的单元，两个 http 测试段错误过）。小向量上反复 `filter(..).count()`：290 → 80 ms；编译器自编的时间差在噪声内。新开关 `-d nopre`、`-d mirdump0` |
+
