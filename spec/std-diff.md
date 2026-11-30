@@ -8,7 +8,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | 规则 | Rust | navi | 原因 |
 |---|---|---|---|
 | 去掉生命周期 | `fn iter(&self) -> Iter<'_, T>` | `fn iter(&self) -> Iter<T>` | 没有生命周期 |
-| 闭包参数 | `F: FnMut(T) -> U`；`FnOnce` | `F: FnMut(T) -> U`（`Fn`、`FnMut` 同 Rust）；Rust 写 `FnOnce` 的地方写 `FnMut`。下列 API 还收函数指针类型 `fn(T) -> U`（带捕获的闭包也能转成它，docs/refactor.md I1）：`thread::spawn`、`panic::catch_unwind`、`Once::call_once`、`OnceLock::get_or_init`、`LazyLock::new`、`Condvar::wait_while`、原子类型的 `fetch_update`、`gc::add_cleanup`、`str` 的模式 `fn(char) -> bool`、http 的处理函数、`log::Builder::format`、`Url::socket_addrs`、`rand` 的 `Distribution::map`、`js::Func::new` | 没有 `FnOnce`：没有 move，调用闭包不会拿走任何东西；修改了捕获变量的闭包只实现 `FnMut`（通过 `&` 读出的捕获变量是 `&`，同 `&mut` 字段的降级规则） |
+| 闭包参数 | `F: FnMut(T) -> U`；`FnOnce` | `F: FnMut(T) -> U`（`Fn`、`FnMut` 同 Rust）；Rust 写 `FnOnce` 的地方写 `FnMut`。下列 API 还收函数指针类型 `fn(T) -> U`（带捕获的闭包也能转成它，docs/refactor.md I1）：`thread::spawn`、`panic::catch_unwind`、`Once::call_once`、`OnceLock::get_or_init`、`LazyLock::new`、`Condvar::wait_while`、原子类型的 `fetch_update`、`gc::add_cleanup`、http 的处理函数、`log::Builder::format`、`Url::socket_addrs`、`rand` 的 `Distribution::map`、`js::Func::new` | 没有 `FnOnce`：没有 move，调用闭包不会拿走任何东西；修改了捕获变量的闭包只实现 `FnMut`（通过 `&` 读出的捕获变量是 `&`，同 `&mut` 字段的降级规则） |
 | 消费 `self` 的方法 | `into_iter(self)` 会 move | 名字不变，语义变为拷贝或共享 | 没有 move |
 | 宏 | `println!`、`panic!`、`assert_eq!`、`format!`、`format_args!` | 普通函数和模板字符串：模板字符串是 `fmt::Arguments`（`format_args!`），`` `...`.to_string() `` 是 `format!` | 没有宏 |
 
@@ -88,7 +88,6 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | `hash::DefaultHasher` | SipHash-1-3（抗哈希洪水） | FxHash（快，但不抗攻击） | 编译器式负载优先速度 |
 | 哈希器的选择 | `HashMap<K, V, S = RandomState>`、`BuildHasher`、`with_hasher`、`BuildHasherDefault` | 没有哈希器类型参数，`HashMap`、`HashSet` 总是用 `DefaultHasher`；没有 `BuildHasher`、`RandomState`、`with_hasher`、`hasher()`；`BuildHasher::hash_one` 是函数 `std::hash::hash_one(&v)` | 简化 |
 | `HashMap` 迭代顺序 | 随机种子 | 确定（取决于插入历史） | 便于编译器输出稳定 |
-| `str` 的模式参数 | `Pattern` 支持 `&str`、`char`、`&[char]`、`[char; N]`、闭包 | `std::str::pattern::Pattern` 支持 `&str`、`&String`、`char`、`fn(char) -> bool`（闭包转成它）、`&[char]`、`[char; N]`、`&[char; N]` | 对 `F: FnMut(char) -> bool` 的通用 impl 会和 `char`、`&str` 的重叠：一致性检查没有否定推理（docs/refactor.md I3） |
 | `f32` 解析 | 精确舍入 | 先精确解析成 `f64` 再转换（极少数情况下有两次舍入） | 简化 |
 | `BTreeMap`/`BTreeSet` 的 `range` | `range<T, R: RangeBounds<T>>`（`K: Borrow<T>`） | `range<R: RangeBounds<K>>`（查找方法 `get`、`contains_key`、`remove` 等同 Rust，取 `K: Borrow<Q>` 的 `&Q`） | — |
 | `BinaryHeap::peek_mut` | 返回 `PeekMut`，drop 时下沉 | 不提供；用 `pop` 再 `push` | 没有 Drop |
