@@ -388,7 +388,7 @@ impl FnCtx {
                 result,
                 body,
                 ..
-            } => self.closure(params, *result, *body, h),
+            } => self.closure(x.id, params, *result, *body, h),
             ExprKind::Select { pos, arms } => self.select_expr(*pos, arms, hint),
             ExprKind::Bad(_) => self.ctx().err,
         }
@@ -880,6 +880,11 @@ impl FnCtx {
             return self.ctx().err;
         }
         if ft.kind != K_FN {
+            if let Some(sig) = self.callable_sig(ft) {
+                ft = sig;
+            }
+        }
+        if ft.kind != K_FN {
             let r = self.inf.resolve(ft);
             self.errorf(lparen, `expected function, found ${r}`.to_string());
             for a in args.iter() {
@@ -908,6 +913,62 @@ impl FnCtx {
             i += 1;
         }
         ret
+    }
+
+    /// The signature (a fn type) of a value of type t that can be called
+    /// other than as a fn: a closure, a type parameter with a Fn or FnMut
+    /// bound (Fn(A, B) -> C), or a reference to one (docs/mono.md).
+    pub fn callable_sig(&mut self, t0: &Type) -> Option<&Type> {
+        let mut t = self.inf.shallow(t0);
+        if t.kind == K_REF {
+            t = self.inf.shallow(t.el());
+        }
+        match t.kind {
+            K_FN => Some(t),
+            K_CLOSURE => Some(t.el()),
+            K_PARAM | K_OPAQUE => {
+                let mut bounds: Vec<&TraitRef> = Vec::new();
+                if t.kind == K_PARAM {
+                    for p in self.preds.iter() {
+                        if let Some(st) = p.self_ty {
+                            if same(st, t) {
+                                bounds.push(*p);
+                            }
+                        }
+                    }
+                } else {
+                    for b in t.bounds.iter() {
+                        bounds.push(*b);
+                    }
+                }
+                let mut params: Option<Vec<&Type>> = None;
+                let mut ret: Option<&Type> = None;
+                for b in bounds.iter() {
+                    let n = self.lang_name(b.trait_def());
+                    if n != "Fn" && n != "FnMut" {
+                        continue;
+                    }
+                    if b.args.len() == 1 && params.is_none() {
+                        let a = self.inf.shallow(b.args[0]);
+                        if a.kind == K_TUPLE {
+                            params = Some(a.elems.clone());
+                        }
+                    }
+                    for bd in b.bindings.iter() {
+                        if bd.name == "Output" {
+                            ret = Some(bd.ty);
+                        }
+                    }
+                }
+                let ps = params?;
+                let r = match ret {
+                    Some(r) => r,
+                    None => self.ctx().unit,
+                };
+                Some(self.ctx().func(ps, r, ""))
+            }
+            _ => None,
+        }
     }
 
     // Whether fun names a C variadic function (extra arguments allowed).
@@ -1452,13 +1513,14 @@ impl FnCtx {
 
     fn closure(
         &mut self,
+        id: u32,
         params: &Vec<&ast::Param>,
         result: Option<&ast::Type>,
         body: &Expr,
         h: Option<&Type>,
     ) -> &Type {
         let mut ps = Vec::new();
-        let fn_hint = match h {
+        let mut fn_hint = match h {
             Some(ht) => {
                 if ht.kind == K_FN {
                     Some(ht)
@@ -1468,6 +1530,21 @@ impl FnCtx {
             }
             None => None,
         };
+        // Passed for a type parameter with a Fn or FnMut bound: the closure
+        // gets a type of its own (docs/mono.md), its signature from the
+        // bound.
+        let mut own = false;
+        if fn_hint.is_none() {
+            if let Some(ht) = h {
+                let hv = self.inf.shallow(ht);
+                if hv.kind == K_INFER {
+                    if let Some(sig) = self.sig_from_pending(hv) {
+                        fn_hint = Some(sig);
+                        own = true;
+                    }
+                }
+            }
+        }
         let mut i = 0;
         while i < params.len() {
             let p = params[i];
@@ -1510,7 +1587,61 @@ impl FnCtx {
         self.coerce_to(body, bt, ret, body.pos());
         self.ret = old_ret;
         self.loops = old_loops;
-        self.ctx().func(ps, ret, "")
+        let sig = self.ctx().func(ps, ret, "");
+        if !own {
+            return sig;
+        }
+        let owner = self.owner;
+        let mut args: Vec<&Type> = Vec::new();
+        for tp in self.c.generics_of(owner).all().iter() {
+            args.push(tp.ty);
+        }
+        if let Some(p) = owner.parent {
+            if p.kind == resolve::DEF_TRAIT {
+                args.push(self.ctx().self_param(p));
+            }
+        }
+        self.ctx().closure(owner, id, sig, args)
+    }
+
+    // The signature a Fn or FnMut obligation on inference variable v gives
+    // (the arguments tuple, Output or a new variable).
+    fn sig_from_pending(&mut self, v: &Type) -> Option<&Type> {
+        let mut i = 0;
+        while i < self.pending.len() {
+            let o = self.pending[i];
+            i += 1;
+            if o.proj.is_some() {
+                continue;
+            }
+            let st = match o.tr.self_ty {
+                Some(t) => self.inf.shallow(t),
+                None => continue,
+            };
+            if !same(st, v) {
+                continue;
+            }
+            let n = self.lang_name(o.tr.trait_def());
+            if (n != "Fn" && n != "FnMut") || o.tr.args.len() != 1 {
+                continue;
+            }
+            let a = self.inf.shallow(o.tr.args[0]);
+            if a.kind != K_TUPLE {
+                continue;
+            }
+            let mut ret: Option<&Type> = None;
+            for bd in o.tr.bindings.iter() {
+                if bd.name == "Output" {
+                    ret = Some(bd.ty);
+                }
+            }
+            let r = match ret {
+                Some(r) => r,
+                None => self.inf.fresh(),
+            };
+            return Some(self.ctx().func(a.elems.clone(), r, ""));
+        }
+        None
     }
 
     fn select_expr(&mut self, pos: Pos, arms: &Vec<&SelectArm>, hint: Option<&Type>) -> &Type {

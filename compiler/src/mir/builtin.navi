@@ -13,6 +13,40 @@ fn primitive(t: &types::Type) -> bool {
         || k == types::K_FLOAT
 }
 
+// Whether t is std's cmp::Ordering.
+fn is_ordering(t: &types::Type) -> bool {
+    if t.kind != types::K_ADT {
+        return false;
+    }
+    let d = t.d();
+    d.name == "Ordering" && d.krate.is_std && t.args.len() == 0
+}
+
+// A new temporary of type t; its index.
+fn new_temp(f: &mut Func, t: &types::Type) -> usize {
+    f.locals.push(&mut Local {
+        ty: t,
+        name: String::new(),
+        boxed: false,
+    });
+    f.locals.len() - 1
+}
+
+// A switch on bool local l: to f if false, else t.
+fn bool_switch(l: usize, bool_: &types::Type, f: usize, t: usize) -> Term {
+    let mut vals = Vec::new();
+    vals.push(0i64);
+    let mut targets = Vec::new();
+    targets.push(f);
+    Term::Switch {
+        x: copy(local_place(l)),
+        ty: bool_,
+        vals,
+        targets,
+        els: t,
+    }
+}
+
 /// The operand reading what a reference operand points to.
 fn deref_op(x: &Operand) -> Option<Operand> {
     if x.kind != OP_COPY {
@@ -23,7 +57,7 @@ fn deref_op(x: &Operand) -> Option<Operand> {
 
 /// Rewrites f's calls of builtin comparisons and clones on primitives;
 /// whether it changed f.
-pub fn lower_builtin_calls(f: &mut Func) -> bool {
+pub fn lower_builtin_calls(ctx: &types::Ctx, f: &mut Func) -> bool {
     let mut changed = false;
     let mut bi = 0;
     while bi < f.blocks.len() {
@@ -65,11 +99,121 @@ pub fn lower_builtin_calls(f: &mut Func) -> bool {
             Some(t) => t,
             None => continue,
         };
+        let tn = tr.name.as_str();
+        let mn = d.name.as_str();
+        // std's Ordering (its PartialEq derived): == compares the variants.
+        if is_ordering(st) && tn == "PartialEq" && (mn == "eq" || mn == "ne") && args.len() == 2 {
+            if args[0].kind != OP_COPY || args[1].kind != OP_COPY {
+                continue;
+            }
+            let isize_ = ctx.int(types::ISIZE);
+            let da = new_temp(f, isize_);
+            let db = new_temp(f, isize_);
+            let mut stmts = b.stmts.clone();
+            stmts.push(Stmt::Assign {
+                place: local_place(da),
+                rv: Rvalue::Discr(args[0].place.deref()),
+            });
+            stmts.push(Stmt::Assign {
+                place: local_place(db),
+                rv: Rvalue::Discr(args[1].place.deref()),
+            });
+            stmts.push(Stmt::Assign {
+                place: dest.clone(),
+                rv: Rvalue::Bin {
+                    op: if mn == "eq" { EQ } else { NE },
+                    x: copy(local_place(da)),
+                    y: copy(local_place(db)),
+                    ty: isize_,
+                    pos: 0,
+                },
+            });
+            f.blocks[bi - 1] = &mut Block {
+                stmts,
+                term: Term::Goto(target as usize),
+            };
+            changed = true;
+            continue;
+        }
         if !primitive(st) || r.args.len() > 1 {
             continue;
         }
-        let tn = tr.name.as_str();
-        let mn = d.name.as_str();
+        // Ord::cmp on an integer, char or bool: two comparisons choosing
+        // the Ordering (it was a call of the builtin impl, also inside a
+        // sort's comparison).
+        if tn == "Ord" && mn == "cmp" && args.len() == 2 && st.kind != types::K_FLOAT {
+            if dest.proj.len() != 0 {
+                continue;
+            }
+            let ord = f.locals[dest.local].ty;
+            if !is_ordering(ord) {
+                continue;
+            }
+            let x = match deref_op(&args[0]) {
+                Some(x) => x,
+                None => continue,
+            };
+            let y = match deref_op(&args[1]) {
+                Some(y) => y,
+                None => continue,
+            };
+            let lt = new_temp(f, ctx.bool_);
+            let gt = new_temp(f, ctx.bool_);
+            let n = f.blocks.len();
+            let (rest, less, equal, greater) = (n, n + 1, n + 2, n + 3);
+            let mut stmts = b.stmts.clone();
+            stmts.push(Stmt::Assign {
+                place: local_place(lt),
+                rv: Rvalue::Bin {
+                    op: LT,
+                    x: x.clone(),
+                    y: y.clone(),
+                    ty: st,
+                    pos: 0,
+                },
+            });
+            f.blocks[bi - 1] = &mut Block {
+                stmts,
+                term: bool_switch(lt, ctx.bool_, rest, less),
+            };
+            let mut rs = Vec::new();
+            rs.push(Stmt::Assign {
+                place: local_place(gt),
+                rv: Rvalue::Bin {
+                    op: GT,
+                    x,
+                    y,
+                    ty: st,
+                    pos: 0,
+                },
+            });
+            f.blocks.push(&mut Block {
+                stmts: rs,
+                term: bool_switch(gt, ctx.bool_, equal, greater),
+            });
+            // (Less, Equal, Greater: variants 0, 1, 2.)
+            let mut v = 0;
+            while v < 3 {
+                let mut vs = Vec::new();
+                vs.push(Stmt::Assign {
+                    place: dest.clone(),
+                    rv: Rvalue::Aggregate {
+                        kind: AGG_ADT,
+                        ty: ord,
+                        variant: v,
+                        ops: Vec::new(),
+                        closure: None,
+                    },
+                });
+                f.blocks.push(&mut Block {
+                    stmts: vs,
+                    term: Term::Goto(target as usize),
+                });
+                v += 1;
+            }
+            changed = true;
+            continue;
+        }
         let rv = if (tn == "PartialOrd" || tn == "PartialEq") && args.len() == 2 {
             let op = match mn {
                 "lt" => LT,

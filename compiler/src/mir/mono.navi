@@ -157,6 +157,7 @@ pub fn instance(
 pub fn monomorphize(p: &mut Program, funcs: &Vec<&mut Func>) -> Vec<&mut Func> {
     let m = &mut Mono {
         p,
+        lay: crate::layout::new_computer(p.info),
         work: Vec::new(),
         out: Vec::new(),
         made: Vec::new(),
@@ -172,6 +173,7 @@ pub fn monomorphize(p: &mut Program, funcs: &Vec<&mut Func>) -> Vec<&mut Func> {
 
 struct Mono {
     p: &mut Program,
+    lay: &mut crate::layout::Computer,
     work: Vec<(&mut Func, usize)>,
     out: Vec<&mut Func>,
     made: Vec<&mut Func>,
@@ -268,6 +270,163 @@ impl Mono {
                 b.term = t;
             }
         }
+        if !crate::dflags::on("noknown") {
+            self.known_closures(f);
+        }
+    }
+
+    // Calls of a value whose type is a closure's own (docs/mono.md): the
+    // value is made again from the closure and the value's environment
+    // (CAST_FN_ENV) just before the call, so that inlining sees which
+    // closure it calls (crate::mir::devirt) as if it were made here.
+    // (Only closures small enough to be copied: one left a call would be
+    // generated again with this function.)
+    fn known_closures(&mut self, f: &mut Func) {
+        let mut bi = 0;
+        while bi < f.blocks.len() {
+            let b = f.blocks[bi];
+            bi += 1;
+            let fp = match &b.term {
+                Term::Call { fn_op, .. } => {
+                    if fn_op.kind != OP_COPY {
+                        continue;
+                    }
+                    fn_op.place.clone()
+                }
+                _ => continue,
+            };
+            let t = match self.place_type(f, &fp) {
+                Some(t) => t,
+                None => continue,
+            };
+            if t.kind != crate::types::K_CLOSURE {
+                continue;
+            }
+            let cf = match self.closure_of(t) {
+                Some(c) => c,
+                None => continue,
+            };
+            if !crate::mir::inline::closure_inlinable(cf) {
+                continue;
+            }
+            let ctx = self.p.info.ctx;
+            let mut tys: Vec<&Type> = Vec::new();
+            tys.push(ctx.usize_());
+            for c in cf.captures.iter() {
+                tys.push(*c);
+            }
+            let et = ctx.tuple(tys);
+            let ept = ctx.reference(true, et);
+            let envp = f.locals.len();
+            f.locals.push(&mut Local {
+                ty: ept,
+                name: String::new(),
+                boxed: false,
+            });
+            let cv = f.locals.len();
+            f.locals.push(&mut Local {
+                ty: t,
+                name: String::new(),
+                boxed: false,
+            });
+            b.stmts.push(Stmt::Assign {
+                place: local_place(envp),
+                rv: Rvalue::Cast {
+                    kind: CAST_FN_ENV,
+                    x: copy(fp.clone()),
+                    from: t,
+                    to: ept,
+                },
+            });
+            let mut ops: Vec<Operand> = Vec::new();
+            ops.push(copy(local_place(envp)));
+            b.stmts.push(Stmt::Assign {
+                place: local_place(cv),
+                rv: Rvalue::Aggregate {
+                    kind: AGG_CLOSURE,
+                    ty: t,
+                    variant: 0,
+                    ops,
+                    closure: Some(cf),
+                },
+            });
+            if let Term::Call {
+                args,
+                dest,
+                target,
+                pos,
+                ..
+            } = &b.term
+            {
+                b.term = Term::Call {
+                    fn_op: copy(local_place(cv)),
+                    args: args.clone(),
+                    dest: dest.clone(),
+                    target: *target,
+                    pos: *pos,
+                };
+            }
+        }
+    }
+
+    // The type of place p of f (none if it cannot be told).
+    fn place_type(&mut self, f: &Func, p: &Place) -> Option<&Type> {
+        let mut t = f.locals[p.local].ty;
+        let mut variant: i64 = -1;
+        for pr in p.proj.iter() {
+            let k = t.kind;
+            if pr.kind == P_DEREF {
+                if k != crate::types::K_REF && k != crate::types::K_PTR {
+                    return None;
+                }
+                t = t.el();
+                variant = -1;
+            } else if pr.kind == P_FIELD {
+                if k == crate::types::K_TUPLE {
+                    if pr.field >= t.elems.len() {
+                        return None;
+                    }
+                    t = t.elems[pr.field];
+                } else if k == crate::types::K_ADT {
+                    let fs = self.lay.field_types(t, variant);
+                    if pr.field >= fs.len() {
+                        return None;
+                    }
+                    t = fs[pr.field];
+                } else {
+                    return None;
+                }
+                variant = -1;
+            } else if pr.kind == P_DOWNCAST {
+                variant = pr.variant as i64;
+            } else if pr.kind == P_INDEX {
+                if k != crate::types::K_ARRAY && k != crate::types::K_SLICE {
+                    return None;
+                }
+                t = t.el();
+            }
+        }
+        Some(self.p.info.reveal_all(t))
+    }
+
+    // The closure (a function) of a closure's own type: in the instance of
+    // the function it is in (or that function) made already.
+    fn closure_of(&mut self, t: &Type) -> Option<&mut Func> {
+        let d = t.d();
+        let host = if generic_def(self.p, d) {
+            let mut args = t.args.clone();
+            let mut st: Option<&Type> = None;
+            if in_trait(d) {
+                st = args.pop();
+            }
+            find(self.p, d, &args, st)?
+        } else {
+            match self.p.funcs.get(&d.id) {
+                Some(f) => *f,
+                None => return None,
+            }
+        };
+        closure_in(host, t.len as u32)
     }
 
     fn ops(&mut self, os: &Vec<Operand>, depth: usize) -> Option<Vec<Operand>> {
@@ -375,4 +534,25 @@ fn with_ref(c: &Const, r: &FnRef) -> Operand {
     let n = cnst(C_FN, c.ty);
     n.fn_ref = Some(r);
     const_op(n)
+}
+
+// The closure of expression id that f (or a closure in it) makes.
+fn closure_in(f: &Func, id: u32) -> Option<&mut Func> {
+    for b in f.blocks.iter() {
+        for s in b.stmts.iter() {
+            if let Stmt::Assign { rv, .. } = s {
+                if let Rvalue::Aggregate { closure, .. } = rv {
+                    if let Some(cf) = closure {
+                        if cf.closure_id == id {
+                            return Some(*cf);
+                        }
+                        if let Some(x) = closure_in(*cf, id) {
+                            return Some(x);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
