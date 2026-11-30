@@ -1,0 +1,353 @@
+//! Monomorphization (docs/mono.md): before the optimizations, every
+//! generic function a concrete function calls gets an instance of its own,
+//! its body copied with the type arguments substituted (the closures it
+//! makes too), and the call names it (FnRef::inst). A trait method called
+//! on a concrete type becomes a call of its impl's method. The
+//! optimizations then work on concrete code only: inlining sees through
+//! the trait calls of generic code, escape analysis and SROA see concrete
+//! types. Generic bodies stay as they are: templates (escape analysis still
+//! summarizes them, for the impls a dyn or builtin call may reach), and the
+//! code generator instantiates them for what it finds only then (vtables,
+//! builtin impls).
+
+use std::collections::HashMap;
+
+use crate::{
+    mir::{build::Program, inline::concrete, *},
+    resolve::{self, Def},
+    types::{Type, collect::has_attr, lower::ParamMap},
+};
+
+// Instances deeper than this (an instance made for one made for one ...)
+// are not made: polymorphic recursion (f::<T> calling f::<(T, T)>) would
+// not end. Their calls stay generic, and the code generator's grouping by
+// shape handles them as before.
+const MAX_DEPTH: usize = 64;
+
+/// Whether f's body has type parameters or Self in it: a generic
+/// function's, a trait's default method's, or a closure of one.
+pub fn is_generic(p: &mut Program, f: &Func) -> bool {
+    if f.mono || f.shim {
+        return false;
+    }
+    let d = match f.owner {
+        Some(d) => d,
+        None => return false,
+    };
+    generic_def(p, d)
+}
+
+fn in_trait(d: &Def) -> bool {
+    match d.parent {
+        Some(p) => p.kind == resolve::DEF_TRAIT,
+        None => false,
+    }
+}
+
+fn generic_def(p: &mut Program, d: &mut Def) -> bool {
+    in_trait(d) || p.info.generics_of(d).all().len() > 0
+}
+
+fn special(d: &Def) -> bool {
+    if d.kind == resolve::DEF_EXTERN_FN {
+        return true;
+    }
+    match &d.node {
+        resolve::Node::Item(crate::syntax::ast::Item::Fn(fd)) => {
+            has_attr(&fd.base.attrs, "intrinsic") || has_attr(&fd.base.attrs, "asm")
+        }
+        _ => false,
+    }
+}
+
+fn inst_key(d: &Def, args: &Vec<&Type>, self_ty: Option<&Type>) -> String {
+    let mut b = `${d.id}<`.to_string();
+    for a in args.iter() {
+        b.push_str(`${a.id},`.to_string().as_str());
+    }
+    if let Some(s) = self_ty {
+        b.push_str(`>${s.id}`.to_string().as_str());
+    }
+    b
+}
+
+/// The instance of d for args made already.
+pub fn find(
+    p: &mut Program,
+    d: &mut Def,
+    args: &Vec<&Type>,
+    self_ty: Option<&Type>,
+) -> Option<&mut Func> {
+    if p.instances.len() == 0 {
+        return None;
+    }
+    let st = if in_trait(d) { self_ty } else { None };
+    match p.instances.get(&inst_key(d, args, st)) {
+        Some(f) => Some(*f),
+        None => None,
+    }
+}
+
+/// The instance of d for args (and Self, for a trait's default method),
+/// made the first time (its closures added to made); none for a function
+/// that is not generic, or has no body here.
+pub fn instance(
+    p: &mut Program,
+    d: &mut Def,
+    args: &Vec<&Type>,
+    self_ty: Option<&Type>,
+    made: &mut Vec<&mut Func>,
+) -> Option<&mut Func> {
+    if !generic_def(p, d) || special(d) || p.is_external(d) {
+        return None;
+    }
+    let st = if in_trait(d) { self_ty } else { None };
+    if in_trait(d) && st.is_none() {
+        return None;
+    }
+    let key = inst_key(d, args, st);
+    if let Some(f) = p.instances.get(&key) {
+        return Some(*f);
+    }
+    let tmpl = p.func(d)?;
+    let mut m: ParamMap = HashMap::new();
+    let all = p.info.generics_of(d).all();
+    let mut i = 0;
+    while i < all.len() && i < args.len() {
+        m.insert(all[i].def.id, args[i]);
+        i += 1;
+    }
+    let f = crate::mir::inline::instantiate(p.info, tmpl, m, st, made);
+    p.instances.insert(key, f);
+    Some(f)
+}
+
+/// Instantiates what the concrete functions in funcs call, transitively;
+/// returns the instances (and their closures) made.
+pub fn monomorphize(p: &mut Program, funcs: &Vec<&mut Func>) -> Vec<&mut Func> {
+    let m = &mut Mono {
+        p,
+        depth: HashMap::new(),
+        work: Vec::new(),
+        out: Vec::new(),
+        made: Vec::new(),
+    };
+    for f in funcs.iter() {
+        m.work.push((*f, 0));
+    }
+    while let Some((f, depth)) = m.work.pop() {
+        m.func(f, depth);
+    }
+    m.out
+}
+
+struct Mono {
+    p: &mut Program,
+    depth: HashMap<u32, usize>,
+    work: Vec<(&mut Func, usize)>,
+    out: Vec<&mut Func>,
+    made: Vec<&mut Func>,
+}
+
+impl Mono {
+    fn func(&mut self, f: &mut Func, depth: usize) {
+        for b in f.blocks.iter_mut() {
+            let mut si = 0;
+            while si < b.stmts.len() {
+                let ns = match &b.stmts[si] {
+                    Stmt::Assign { place, rv } => {
+                        let nrv = match rv {
+                            Rvalue::Use(x) => self.op(x, depth).map(|y| Rvalue::Use(y)),
+                            Rvalue::Cast { kind, x, from, to } => match self.op(x, depth) {
+                                Some(y) => Some(Rvalue::Cast {
+                                    kind: *kind,
+                                    x: y,
+                                    from: *from,
+                                    to: *to,
+                                }),
+                                None => None,
+                            },
+                            Rvalue::Aggregate {
+                                kind,
+                                ty,
+                                variant,
+                                ops,
+                                closure,
+                            } => match self.ops(ops, depth) {
+                                Some(nops) => Some(Rvalue::Aggregate {
+                                    kind: *kind,
+                                    ty: *ty,
+                                    variant: *variant,
+                                    ops: nops,
+                                    closure: *closure,
+                                }),
+                                None => None,
+                            },
+                            _ => None,
+                        };
+                        match nrv {
+                            Some(r) => Some(Stmt::Assign {
+                                place: place.clone(),
+                                rv: r,
+                            }),
+                            None => None,
+                        }
+                    }
+                    Stmt::PushDefer { fn_op, args } => {
+                        let a = self.op(fn_op, depth);
+                        let b2 = self.ops(args, depth);
+                        if a.is_some() || b2.is_some() {
+                            Some(Stmt::PushDefer {
+                                fn_op: a.unwrap_or(fn_op.clone()),
+                                args: b2.unwrap_or(args.clone()),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(x) = ns {
+                    b.stmts[si] = x;
+                }
+                si += 1;
+            }
+            let nt = match &b.term {
+                Term::Call {
+                    fn_op,
+                    args,
+                    dest,
+                    target,
+                    pos,
+                } => {
+                    let a = self.op(fn_op, depth);
+                    let b2 = self.ops(args, depth);
+                    if a.is_some() || b2.is_some() {
+                        Some(Term::Call {
+                            fn_op: a.unwrap_or(fn_op.clone()),
+                            args: b2.unwrap_or(args.clone()),
+                            dest: dest.clone(),
+                            target: *target,
+                            pos: *pos,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(t) = nt {
+                b.term = t;
+            }
+        }
+    }
+
+    fn ops(&mut self, os: &Vec<Operand>, depth: usize) -> Option<Vec<Operand>> {
+        let mut out: Vec<Operand> = Vec::new();
+        let mut any = false;
+        for o in os.iter() {
+            match self.op(o, depth) {
+                Some(n) => {
+                    out.push(n);
+                    any = true;
+                }
+                None => out.push(o.clone()),
+            }
+        }
+        if any { Some(out) } else { None }
+    }
+
+    // A function constant naming the instance it runs (none: unchanged).
+    fn op(&mut self, o: &Operand, depth: usize) -> Option<Operand> {
+        if o.kind != OP_CONST {
+            return None;
+        }
+        let c = o.cnst.unwrap();
+        if c.kind != C_FN {
+            return None;
+        }
+        let r = c.fn_ref.unwrap();
+        if r.closure.is_some() || r.ctor || r.inst.is_some() {
+            return None;
+        }
+        let d = r.def?;
+        if special(d) {
+            return None;
+        }
+        let info = self.p.info;
+        let mut args: Vec<&Type> = Vec::new();
+        for a in r.args.iter() {
+            let x = info.reveal_all(info.normalize(None, *a));
+            if !concrete(x) {
+                return None;
+            }
+            args.push(x);
+        }
+        let mut def = d;
+        let mut st: Option<&Type> = None;
+        if in_trait(d) {
+            let s = info.reveal_all(info.normalize(None, r.self_ty?));
+            if !concrete(s) {
+                return None;
+            }
+            let res = info.resolve_method(d, s, &args)?;
+            if res.is_virtual || res.builtin.len() > 0 {
+                return None;
+            }
+            def = res.def;
+            args = res.args.clone();
+            st = res.self_ty;
+        }
+        if !generic_def(self.p, def) {
+            if std::ptr::eq(def, d) {
+                return None;
+            }
+            // A trait method of a concrete type: its impl's.
+            return Some(with_ref(
+                c,
+                &FnRef {
+                    def: Some(def),
+                    args,
+                    self_ty: None,
+                    closure: None,
+                    ctor: false,
+                    inst: None,
+                },
+            ));
+        }
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        let sty = if in_trait(def) { st } else { None };
+        let key = inst_key(def, &args, sty);
+        let fresh = !self.p.instances.contains_key(&key);
+        let g = instance(self.p, def, &args, st, &mut self.made)?;
+        if fresh {
+            self.out.push(g);
+            self.work.push((g, depth + 1));
+            for cf in self.made.iter() {
+                self.out.push(*cf);
+                self.work.push((*cf, depth + 1));
+            }
+            self.made.clear();
+        }
+        Some(with_ref(
+            c,
+            &FnRef {
+                def: Some(def),
+                args,
+                self_ty: sty,
+                closure: None,
+                ctor: false,
+                inst: Some(g),
+            },
+        ))
+    }
+}
+
+// Function constant c naming r instead.
+fn with_ref(c: &Const, r: &FnRef) -> Operand {
+    let n = cnst(C_FN, c.ty);
+    n.fn_ref = Some(r);
+    const_op(n)
+}

@@ -51,6 +51,9 @@ pub struct Program {
     pub escape: bool,
     /// Whether String templates are lowered without closures.
     pub direct_templates: bool,
+    /// The instances of generic functions (crate::mir::mono), by
+    /// definition and type arguments.
+    pub instances: HashMap<String, &mut Func>,
 }
 
 /// Lowers every body that type-checked.
@@ -76,6 +79,7 @@ pub fn build_program(
         shims: HashMap::new(),
         escape,
         direct_templates: escape,
+        instances: HashMap::new(),
     };
     p.find_lang_fns();
     let defs = info.res.defs.clone();
@@ -102,14 +106,38 @@ pub fn build_program(
         for (_, t) in p.templates.iter() {
             all.push(*t);
         }
-        // Inlining first, then escape analysis and boxing (as Go): a value
-        // whose address an inlined call took stays in the frame.
+        // Sizes are measured on cleaned-up bodies (and instances are copies
+        // of them).
         if !crate::dflags::on("noinline") {
-            // Sizes are measured on cleaned-up bodies, and inlined code
-            // is cleaned up in turn.
             crate::util::par_for(all.len(), 16, |i| {
                 crate::mir::simplify::simplify(all[i]);
             });
+        }
+        // Monomorphization: the optimizations get concrete code, generic
+        // bodies stay templates (crate::mir::mono).
+        let mono = !crate::dflags::on("nomono");
+        if mono {
+            let mut conc: Vec<&mut Func> = Vec::new();
+            for f in all.iter() {
+                if !crate::mir::mono::is_generic(p, *f) {
+                    conc.push(*f);
+                }
+            }
+            let made = crate::mir::mono::monomorphize(p, &conc);
+            for f in made.iter() {
+                conc.push(*f);
+            }
+            if crate::dflags::on("monostat") {
+                eprintln(
+                    `mono: ${all.len()} functions, ${conc.len() - made.len()} concrete, ${made.len()} instances`,
+                );
+            }
+            all = conc;
+        }
+        // Inlining first, then escape analysis and boxing (as Go): a value
+        // whose address an inlined call took stays in the frame.
+        if !crate::dflags::on("noinline") {
+            // Inlined code is cleaned up in turn.
             let mut changed = crate::mir::inline::inline_program(info, &all, None);
             or_into(
                 &mut changed,
@@ -159,8 +187,36 @@ pub fn build_program(
                 }
             }
         }
-        let (keep, sums) = crate::mir::escape::analyze_program(info, &all, &ext_fns);
+        // The generic bodies too: the summaries of the impls a dyn or builtin
+        // call may reach (the code generator instantiates some of them later,
+        // from the templates boxed as their summaries say).
+        let mut esc: Vec<&mut Func> = all.clone();
+        if mono {
+            let mut seen: HashMap<u32, bool> = HashMap::new();
+            for f in all.iter() {
+                seen.insert(f.id, true);
+            }
+            let mut more: Vec<&mut Func> = Vec::new();
+            for d in defs.iter() {
+                if let Some(f) = p.funcs.get(&d.id) {
+                    more.push(*f);
+                }
+            }
+            for c in p.closures.iter() {
+                more.push(*c);
+            }
+            for f in more.iter() {
+                if !seen.contains_key(&f.id) && crate::mir::mono::is_generic(p, *f) {
+                    seen.insert(f.id, true);
+                    esc.push(*f);
+                }
+            }
+        }
+        let (keep, sums) = crate::mir::escape::analyze_program(info, &esc, &ext_fns);
         for f in all.iter() {
+            if f.mono {
+                continue;
+            }
             if let Some(d) = f.def {
                 // (A template's is its crate's, which has it already.)
                 if p.templates.contains_key(&d.id) {
@@ -171,8 +227,8 @@ pub fn build_program(
                 }
             }
         }
-        crate::util::par_for(all.len(), 16, |i| {
-            crate::mir::boxing::box_locals(info.ctx, all[i], Some(&keep[&all[i].id]));
+        crate::util::par_for(esc.len(), 16, |i| {
+            crate::mir::boxing::box_locals(info.ctx, esc[i], Some(&keep[&esc[i].id]));
         });
         info.ctx.leave_threads();
         if !crate::dflags::on("noinline") {
@@ -508,6 +564,7 @@ impl Program {
             escape: self.escape,
             direct_templates: self.direct_templates,
             templates: self.templates,
+            instances: self.instances,
         }
     }
 
