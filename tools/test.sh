@@ -343,6 +343,12 @@ NAVI_CACHE=off "$navi" build -o "$d/a/m" "$d/m.navi" > /dev/null 2>&1
 NAVI_CACHE="$d/cache" "$navi" build -o "$d/b/m" "$d/m.navi" > /dev/null 2>&1
 NAVI_CACHE="$d/cache" "$navi" build -a -o "$d/c/m" "$d/m.navi" > /dev/null 2>&1
 if cmp -s "$d/a/m" "$d/b/m" && cmp -s "$d/a/m" "$d/c/m"; then echo "ok   the same program with std from source and from the cache"; else echo "FAIL the same program with std from source and from the cache"; fail=1; fi
+# MIR's invariants after every pass (docs/refactor.md D2): the compiler
+# itself, with std (std built here: the check runs where MIR is made).
+d=$tmp/mircheck
+mkdir -p "$d"
+o=$(NAVI_CACHE="$d/cache" "$navi" build -d mircheck -o "$d/navi" compiler 2>&1 | grep '^mircheck:')
+if [ -n "$o" ] && ! printf '%s\n' "$o" | grep -v ', 0 problems$' > /dev/null; then echo "ok   MIR checked after every pass"; else echo "FAIL MIR checked after every pass"; printf '%s\n' "$o" | grep -v ', 0 problems$' | head -20; fail=1; fi
 for f in tests/types/*/*.navi tests/check/*/*.navi; do front types-dump "$f"; done
 # The compiler's own unit tests (#[cfg(test)] modules).
 set +e

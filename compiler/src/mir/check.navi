@@ -1,0 +1,218 @@
+//! A checker of MIR's invariants (docs/refactor.md D2), run after each
+//! pass with -d mircheck: every local a place or operand names exists, as
+//! does every block a terminator goes to; a local used as an index is not
+//! boxed; a block that can be reached
+//! ends with a terminator; a block (changed in place by some passes)
+//! belongs to one function only. (Constants are shared freely: operands
+//! hold them as &Const, which no pass can change.)
+
+use std::collections::HashMap;
+
+use crate::mir::*;
+
+/// What is wrong in funcs after pass (none: nothing).
+pub fn check_all(funcs: &Vec<&mut Func>, pass: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // Blocks by identity: their owner.
+    let mut blocks: HashMap<usize, u32> = HashMap::new();
+    for f in funcs.iter() {
+        for e in check(*f).iter() {
+            out.push(`${pass}: ${f.name}: ${e}`.to_string());
+        }
+        for b in f.blocks.iter() {
+            let a = *b as *const Block as usize;
+            match blocks.get(&a) {
+                Some(o) => {
+                    if *o != f.id {
+                        out.push(
+                            `${pass}: ${f.name}: a block is another function's too`.to_string(),
+                        );
+                    }
+                }
+                None => {
+                    blocks.insert(a, f.id);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn each_rv_op(rv: &Rvalue, op: fn(&Operand)) {
+    match rv {
+        Rvalue::Use(x)
+        | Rvalue::Un { x, .. }
+        | Rvalue::Cast { x, .. }
+        | Rvalue::Unsize { x, .. }
+        | Rvalue::MakeDyn { x, .. } => op(x),
+        Rvalue::Bin { x, y, .. } => {
+            op(x);
+            op(y);
+        }
+        Rvalue::Aggregate { ops, .. } => {
+            for o in ops.iter() {
+                op(o);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What is wrong in f alone.
+pub fn check(f: &Func) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let nl = f.locals.len();
+    let nb = f.blocks.len();
+    if f.nargs >= nl && nl > 0 {
+        out.push(`${f.nargs} arguments but ${nl} locals`.to_string());
+    }
+    let mut place = |p: &Place, at: String| {
+        if p.local >= nl {
+            out.push(`${at}: local _${p.local} does not exist`.to_string());
+        }
+        for pr in p.proj.iter() {
+            if pr.kind == P_INDEX {
+                if pr.index >= nl {
+                    out.push(`${at}: index local _${pr.index} does not exist`.to_string());
+                } else if f.locals[pr.index].boxed {
+                    // (An index is read as a plain value.)
+                    out.push(`${at}: index local _${pr.index} is boxed`.to_string());
+                }
+            }
+        }
+    };
+    let mut operand = |o: &Operand, at: String| {
+        if o.kind == OP_COPY {
+            place(&o.place, at);
+        } else if o.cnst.is_none() {
+            out.push(`${at}: constant operand without a constant`.to_string());
+        }
+    };
+    let reach = reachable(f);
+    let mut bi = 0;
+    while bi < nb {
+        let b = f.blocks[bi];
+        let at = `bb${bi}`.to_string();
+        for s in b.stmts.iter() {
+            match s {
+                Stmt::Assign { place: p, rv } => {
+                    place(p, at.clone());
+                    match rv {
+                        Rvalue::Ref { place: q, .. } | Rvalue::Discr(q) | Rvalue::Len(q) => {
+                            place(q, at.clone())
+                        }
+                        _ => each_rv_op(rv, |o: &Operand| operand(o, at.clone())),
+                    }
+                }
+                Stmt::SetDiscr { place: p, .. } => place(p, at.clone()),
+                Stmt::Box { local, .. } | Stmt::StorageLive(local) => {
+                    if *local >= nl {
+                        out.push(`${at}: local _${*local} does not exist`.to_string());
+                    }
+                }
+                Stmt::PushDefer { fn_op, args } => {
+                    operand(fn_op, at.clone());
+                    for a in args.iter() {
+                        operand(a, at.clone());
+                    }
+                }
+                Stmt::PopDefer => {}
+            }
+        }
+        let mut goes = |t: usize| {
+            if t >= nb {
+                out.push(`${at}: goes to bb${t}, which does not exist`.to_string());
+            }
+        };
+        match &b.term {
+            Term::None => {
+                if reach[bi] {
+                    out.push(`${at}: reachable, without a terminator`.to_string());
+                }
+            }
+            Term::Goto(t) => goes(*t),
+            Term::Switch {
+                x, targets, els, ..
+            } => {
+                operand(x, at.clone());
+                for t in targets.iter() {
+                    goes(*t);
+                }
+                goes(*els);
+            }
+            Term::Call {
+                fn_op,
+                args,
+                dest,
+                target,
+                ..
+            } => {
+                operand(fn_op, at.clone());
+                for a in args.iter() {
+                    operand(a, at.clone());
+                }
+                place(dest, at.clone());
+                if *target >= 0 {
+                    goes(*target as usize);
+                }
+            }
+            Term::Assert {
+                cond,
+                target,
+                len,
+                index,
+                bounds,
+                ..
+            } => {
+                operand(cond, at.clone());
+                if *bounds {
+                    operand(len, at.clone());
+                    operand(index, at.clone());
+                }
+                goes(*target);
+            }
+            Term::Return | Term::Unreachable => {}
+        }
+        bi += 1;
+    }
+    out
+}
+
+// By block: whether it can be reached from the entry.
+fn reachable(f: &Func) -> Vec<bool> {
+    let n = f.blocks.len();
+    let mut seen: Vec<bool> = Vec::new();
+    seen.resize(n, false);
+    if n == 0 {
+        return seen;
+    }
+    let mut work: Vec<usize> = Vec::new();
+    work.push(0);
+    seen[0] = true;
+    while let Some(b) = work.pop() {
+        let mut next: Vec<usize> = Vec::new();
+        match &f.blocks[b].term {
+            Term::Goto(t) => next.push(*t),
+            Term::Switch { targets, els, .. } => {
+                for t in targets.iter() {
+                    next.push(*t);
+                }
+                next.push(*els);
+            }
+            Term::Call { target, .. } => {
+                if *target >= 0 {
+                    next.push(*target as usize);
+                }
+            }
+            Term::Assert { target, .. } => next.push(*target),
+            _ => {}
+        }
+        for t in next.iter() {
+            if *t < n && !seen[*t] {
+                seen[*t] = true;
+                work.push(*t);
+            }
+        }
+    }
+    seen
+}
