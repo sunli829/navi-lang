@@ -962,24 +962,6 @@ fn spill_readers(f: &Func, s: &Ra, d: &crate::ssa::dom::Dom) -> Vec<i32> {
     let nv = f.values.len();
     let mut lca: Vec<i32> = Vec::new();
     lca.resize(nv, -1);
-    let meet_b = |x: i32, y: i32| -> i32 {
-        if x < 0 {
-            return y;
-        }
-        let mut a2 = x;
-        let mut b2 = y;
-        while a2 != b2 {
-            if a2 < 0 || b2 < 0 {
-                return -1;
-            }
-            if d.order[a2 as usize] > d.order[b2 as usize] {
-                a2 = d.idom[a2 as usize];
-            } else {
-                b2 = d.idom[b2 as usize];
-            }
-        }
-        a2
-    };
     for bb in f.blocks.iter() {
         let b = *bb;
         if d.order[b.id as usize] < 0 {
@@ -989,24 +971,44 @@ fn spill_readers(f: &Func, s: &Ra, d: &crate::ssa::dom::Dom) -> Vec<i32> {
             for x in v.args.iter() {
                 if x.op == OP_STOREREG {
                     let i = x.id as usize;
-                    lca[i] = meet_b(lca[i], b.id as i32);
+                    lca[i] = meet_b(d, lca[i], b.id as i32);
                 }
             }
         }
         if let Some(c) = b.control {
             if c.op == OP_STOREREG {
                 let i = c.id as usize;
-                lca[i] = meet_b(lca[i], b.id as i32);
+                lca[i] = meet_b(d, lca[i], b.id as i32);
             }
         }
         for m in s.moves[b.id as usize].iter() {
             let ss = m.2;
             if ss >= 0 && f.values[ss as usize].op == OP_STOREREG {
-                lca[ss as usize] = meet_b(lca[ss as usize], b.id as i32);
+                lca[ss as usize] = meet_b(d, lca[ss as usize], b.id as i32);
             }
         }
     }
     lca
+}
+
+// The nearest common dominator of blocks x and y (x < 0: none yet, y).
+fn meet_b(d: &crate::ssa::dom::Dom, x: i32, y: i32) -> i32 {
+    if x < 0 {
+        return y;
+    }
+    let mut a2 = x;
+    let mut b2 = y;
+    while a2 != b2 {
+        if a2 < 0 || b2 < 0 {
+            return -1;
+        }
+        if d.order[a2 as usize] > d.order[b2 as usize] {
+            a2 = d.idom[a2 as usize];
+        } else {
+            b2 = d.idom[b2 as usize];
+        }
+    }
+    a2
 }
 
 // Where each spill goes: by value, the spill right after it (-1: none
@@ -1329,6 +1331,54 @@ fn meet(a: i32, b: i32) -> i32 {
     if a == b { a } else { MIXED }
 }
 
+// v's location: its register, 64 + its slot, or -1.
+fn loc_of(a: &Alloc, v: &Value) -> i32 {
+    let r = a.reg[v.id as usize];
+    if r >= 0 {
+        return r;
+    }
+    let s = a.slot[v.id as usize];
+    if s >= 0 {
+        return 64 + s;
+    }
+    -1
+}
+
+// Checks that v's argument x (in block b) is where st says.
+fn check_arg(
+    f: &Func,
+    a: &Alloc,
+    b: &Block,
+    v: &Value,
+    x: &Value,
+    st: &Vec<i32>,
+    last: bool,
+    errs: &mut Vec<String>,
+) {
+    let o = orig_of(f, x);
+    if remat(f.values[o as usize]) {
+        return;
+    }
+    let l = loc_of(a, x);
+    if l < 0 {
+        return;
+    }
+    if st[l as usize] != o as i32 && last {
+        errs.push(
+            `${f.name}: b${b.id} v${v.id} (${op_name(v.op)}) reads v${o} from ${if l < 64 { "r" } else { "s" }}${if l < 64 { l } else { l - 64 }}, which holds ${st[l as usize]}`
+                .to_string(),
+        );
+    }
+}
+
+// w is defined: its location holds it.
+fn def_loc(f: &Func, a: &Alloc, w: &Value, st: &mut Vec<i32>) {
+    let l = loc_of(a, w);
+    if l >= 0 {
+        st[l as usize] = orig_of(f, w) as i32;
+    }
+}
+
 /// Checks an allocation by following what each register and slot holds
 /// along the edges (after their moves): every argument must be where the
 /// allocation says it is. Returns what is wrong.
@@ -1354,17 +1404,6 @@ pub fn check(f: &Func, cfg: &Config, a: &Alloc) -> Vec<String> {
         i += 1;
     }
     let order = rpo(f);
-    let loc_of = |v: &Value| -> i32 {
-        let r = a.reg[v.id as usize];
-        if r >= 0 {
-            return r;
-        }
-        let s = a.slot[v.id as usize];
-        if s >= 0 {
-            return 64 + s;
-        }
-        -1
-    };
     let mut changed = true;
     let mut rounds = 0;
     while changed && rounds < 50 {
@@ -1384,34 +1423,18 @@ pub fn check(f: &Func, cfg: &Config, a: &Alloc) -> Vec<String> {
                 x
             };
             for v in b.values.iter() {
-                let check_arg = |x: &Value, st: &Vec<i32>, errs: &mut Vec<String>| {
-                    let o = orig_of(f, x);
-                    if remat(f.values[o as usize]) {
-                        return;
-                    }
-                    let l = loc_of(x);
-                    if l < 0 {
-                        return;
-                    }
-                    if st[l as usize] != o as i32 && last {
-                        errs.push(
-                            `${f.name}: b${b.id} v${v.id} (${op_name(v.op)}) reads v${o} from ${if l < 64 { "r" } else { "s" }}${if l < 64 { l } else { l - 64 }}, which holds ${st[l as usize]}`
-                                .to_string(),
-                        );
-                    }
-                };
                 if v.op == OP_PHI {
                     continue;
                 }
                 if v.op != OP_STOREREG && v.op != OP_LOADREG {
                     for x in v.args.iter() {
-                        check_arg(*x, &st, &mut errs);
+                        check_arg(f, a, b, *v, *x, &st, last, &mut errs);
                     }
                 } else if v.op == OP_STOREREG {
-                    check_arg(v.args[0], &st, &mut errs);
+                    check_arg(f, a, b, *v, v.args[0], &st, last, &mut errs);
                 } else {
                     let sp = v.args[0];
-                    let l = loc_of(sp);
+                    let l = loc_of(a, sp);
                     let o = orig_of(f, v);
                     if l >= 0 && st[l as usize] != o as i32 {
                         errs.push(
@@ -1429,28 +1452,22 @@ pub fn check(f: &Func, cfg: &Config, a: &Alloc) -> Vec<String> {
                         r += 1;
                     }
                 }
-                let defs = |w: &Value, st: &mut Vec<i32>| {
-                    let l = loc_of(w);
-                    if l >= 0 {
-                        st[l as usize] = orig_of(f, w) as i32;
-                    }
-                };
                 if v.op == OP_ADDC || v.op == OP_SUBB {
                     for w in b.values.iter() {
                         if w.op == OP_SELECT && w.args[0].id == v.id {
-                            defs(*w, &mut st);
+                            def_loc(f, a, *w, &mut st);
                         }
                     }
                 } else if !(v.op == OP_SELECT
                     && (v.args[0].op == OP_ADDC || v.args[0].op == OP_SUBB))
                 {
-                    defs(*v, &mut st);
+                    def_loc(f, a, *v, &mut st);
                 }
             }
             if b.kind == B_IF {
                 let c = b.control.unwrap();
                 let o = orig_of(f, c);
-                let l = loc_of(c);
+                let l = loc_of(a, c);
                 if l >= 0 && !remat(f.values[o as usize]) && st[l as usize] != o as i32 {
                     errs.push(
                         `${f.name}: b${b.id} control v${o} not in its place (holds ${st[l as usize]})`
@@ -1499,7 +1516,7 @@ pub fn check(f: &Func, cfg: &Config, a: &Alloc) -> Vec<String> {
                     if v.op != OP_PHI {
                         break;
                     }
-                    let l = loc_of(*v);
+                    let l = loc_of(a, *v);
                     if l < 0 {
                         continue;
                     }

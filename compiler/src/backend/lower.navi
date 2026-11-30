@@ -257,6 +257,16 @@ fn round8(n: i64) -> i64 {
     (n + 7) & !7
 }
 
+// Sets the stack map's bit of the word at FP offset off, if it is in the
+// frame and above the words that may all hold pointers (stack_meta).
+fn set_ptr_bit(bits: &mut Vec<u64>, frame: i64, any: i64, off: i64) {
+    let w = frame + off;
+    if w >= 0 && w < frame && w % 8 == 0 && w / 8 >= any {
+        let i = (w / 8 - any) as usize;
+        bits[i / 64] = bits[i / 64] | 1u64 << (i % 64) as u32;
+    }
+}
+
 fn int_min(size: i64) -> i64 {
     -1i64 << (size * 8 - 1) as u32
 }
@@ -415,10 +425,22 @@ fn new_gen(
 /// per thread: the functions are lowered by as many threads as can run at
 /// once (std::thread::available_parallelism) and placed in the object in
 /// order.
-pub fn generate(
+pub fn generate<F: FnMut() -> &mut dyn Machine>(
     p: &mut Plan,
     arch: &str,
-    new_m: fn() -> &mut dyn Machine,
+    mut new_m: F,
+    tgt: TargetConv,
+    dwarf: bool,
+) -> Result<&mut Object, String> {
+    generate_dyn(p, arch, &mut new_m, tgt, dwarf)
+}
+
+// generate, new_m called through a reference (one copy of it for every
+// target).
+fn generate_dyn(
+    p: &mut Plan,
+    arch: &str,
+    new_m: &mut dyn FnMut() -> &mut dyn Machine,
     tgt: TargetConv,
     dwarf: bool,
 ) -> Result<&mut Object, String> {
@@ -623,25 +645,26 @@ pub const INIT_NOP: &str = "_navi_init_nop";
 // clash would bind references to the wrong definition.
 fn check_symbols(p: &Plan) -> Result<(), String> {
     let mut seen: HashMap<String, bool> = HashMap::new();
-    let mut add = |s: &String| -> Result<(), String> {
-        if seen.contains_key(s) {
-            return Err(`internal error: two definitions named ${s}`.to_string());
-        }
-        seen.insert(s.clone(), true);
-        Ok(())
-    };
     for g in p.groups.iter() {
         if g.external {
             continue;
         }
-        add(&g.sym)?;
+        add_symbol(&mut seen, &g.sym)?;
     }
     for d in p.desc_list.iter() {
-        add(&d.sym)?;
+        add_symbol(&mut seen, &d.sym)?;
     }
     for v in p.vtable_list.iter() {
-        add(&v.sym)?;
+        add_symbol(&mut seen, &v.sym)?;
     }
+    Ok(())
+}
+
+fn add_symbol(seen: &mut HashMap<String, bool>, s: &String) -> Result<(), String> {
+    if seen.contains_key(s) {
+        return Err(`internal error: two definitions named ${s}`.to_string());
+    }
+    seen.insert(s.clone(), true);
     Ok(())
 }
 
@@ -2283,38 +2306,29 @@ impl FnGen {
             bits.push(0);
             k += 1;
         }
-        {
-            let mut set = |off: i64| {
-                let w = frame + off;
-                if w >= 0 && w < frame && w % 8 == 0 && w / 8 >= any {
-                    let i = (w / 8 - any) as usize;
-                    bits[i / 64] = bits[i / 64] | 1u64 << (i % 64) as u32;
-                }
-            };
-            if self.keeps_ret() {
-                set(SLOT_RET);
-            }
-            if self.keeps_loc() {
-                set(SLOT_LOC);
-            }
-            set(SLOT_DEFERS);
-            let n = self.f.locals.len();
-            let mut i = 0;
-            while i < n {
-                if self.loff[i] < 0 {
-                    let t = self.ltypes[i];
-                    if t.kind != types::K_NEVER {
-                        let l = self.g.lay_of(t);
-                        for p in l.ptrs.iter() {
-                            set(self.loff[i] + *p);
-                        }
+        if self.keeps_ret() {
+            set_ptr_bit(&mut bits, frame, any, SLOT_RET);
+        }
+        if self.keeps_loc() {
+            set_ptr_bit(&mut bits, frame, any, SLOT_LOC);
+        }
+        set_ptr_bit(&mut bits, frame, any, SLOT_DEFERS);
+        let n = self.f.locals.len();
+        let mut i = 0;
+        while i < n {
+            if self.loff[i] < 0 {
+                let t = self.ltypes[i];
+                if t.kind != types::K_NEVER {
+                    let l = self.g.lay_of(t);
+                    for p in l.ptrs.iter() {
+                        set_ptr_bit(&mut bits, frame, any, self.loff[i] + *p);
                     }
                 }
-                i += 1;
             }
-            for o in self.ptr_slots.iter() {
-                set(*o);
-            }
+            i += 1;
+        }
+        for o in self.ptr_slots.iter() {
+            set_ptr_bit(&mut bits, frame, any, *o);
         }
         // The parameters are in the caller's outgoing area, which starts at
         // its SP, this frame's FP + 16 (the frame record): their pointer
@@ -4144,38 +4158,42 @@ impl FnGen {
     /// The bytes the bridge needs for v's operands.
     fn ssa_bridge_size(&mut self, v: &crate::ssa::Value) -> i64 {
         let mut n = 0i64;
-        let mut add = |fg: &mut FnGen, ops: &Vec<Operand>| {
-            for op in ops.iter() {
-                if !op.is_copy() {
-                    continue;
-                }
-                let t = fg.operand_type(op);
-                n += round8(fg.size(t));
-            }
-        };
         match &v.aux {
             crate::ssa::Aux::Call(t, _) => {
                 if let Term::Call { fn_op, args, .. } = *t {
                     let mut fo: Vec<Operand> = Vec::new();
                     fo.push(fn_op.clone());
-                    add(self, &fo);
-                    add(self, args);
+                    n += self.ssa_copies_size(&fo);
+                    n += self.ssa_copies_size(args);
                 }
             }
             crate::ssa::Aux::Stmt(st) => {
                 if let Stmt::PushDefer { fn_op, args } = *st {
                     let mut fo: Vec<Operand> = Vec::new();
                     fo.push(fn_op.clone());
-                    add(self, &fo);
-                    add(self, args);
+                    n += self.ssa_copies_size(&fo);
+                    n += self.ssa_copies_size(args);
                 }
             }
             crate::ssa::Aux::Rv(rv) => {
                 if let Rvalue::Aggregate { ops, .. } = *rv {
-                    add(self, ops);
+                    n += self.ssa_copies_size(ops);
                 }
             }
             _ => {}
+        }
+        n
+    }
+
+    // The bytes of the copied operands of ops (each rounded to 8).
+    fn ssa_copies_size(&mut self, ops: &Vec<Operand>) -> i64 {
+        let mut n = 0i64;
+        for op in ops.iter() {
+            if !op.is_copy() {
+                continue;
+            }
+            let t = self.operand_type(op);
+            n += round8(self.size(t));
         }
         n
     }
@@ -4844,6 +4862,14 @@ impl FnGen {
         self.ssa_parallel(&mut ds, &mut ss);
     }
 
+    // Whether v is a constant left to the instruction using it (no
+    // register or slot: an immediate).
+    fn ssa_is_imm(&self, v: &crate::ssa::Value) -> bool {
+        v.op == crate::ssa::OP_CONST
+            && self.ssa_alloc.reg[v.id as usize] < 0
+            && self.ssa_alloc.slot[v.id as usize] < 0
+    }
+
     /// Compares a fused comparison's operands; the condition its value is.
     fn ssa_compare(&mut self, c: &crate::ssa::Value) -> Cond {
         let m = self.m;
@@ -4851,12 +4877,7 @@ impl FnGen {
         let size = crate::ssa::ty_size(c.args[0].ty);
         // A constant on the left goes right (an immediate), the condition
         // turned around.
-        let is_imm = |v: &crate::ssa::Value| -> bool {
-            v.op == crate::ssa::OP_CONST
-                && self.ssa_alloc.reg[v.id as usize] < 0
-                && self.ssa_alloc.slot[v.id as usize] < 0
-        };
-        let swap = is_imm(c.args[0]) && !is_imm(c.args[1]);
+        let swap = self.ssa_is_imm(c.args[0]) && !self.ssa_is_imm(c.args[1]);
         let (x0, k) = if swap {
             (c.args[1], c.args[0])
         } else {

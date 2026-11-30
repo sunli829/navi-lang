@@ -73,6 +73,14 @@ impl visit::Visitor for Info {
     }
 }
 
+impl Info {
+    // A stable local keeps one value: assigned at most once, never
+    // borrowed or boxed.
+    fn stable(&self, l: usize) -> bool {
+        self.defs[l] <= 1 && !self.pinned[l]
+    }
+}
+
 fn scan(f: &Func) -> Info {
     let n = f.locals.len();
     let mut info = Info {
@@ -126,6 +134,10 @@ struct Rw {
 }
 
 impl Rw {
+    fn replaced(&self, l: usize) -> bool {
+        self.to_local[l] >= 0 || self.to_const[l].is_some()
+    }
+
     fn loc(&self, l: usize) -> usize {
         if self.to_local[l] >= 0 {
             self.to_local[l] as usize
@@ -355,9 +367,6 @@ fn propagate_some(f: &mut Func, forward: bool) {
         to_const.push(None);
         i += 1;
     }
-    // A stable local keeps one value: assigned at most once, never
-    // borrowed or boxed.
-    let stable = |l: usize| -> bool { info.defs[l] <= 1 && !info.pinned[l] };
     let mut any = false;
     i = f.nargs + 1;
     while i < n {
@@ -366,7 +375,7 @@ fn propagate_some(f: &mut Func, forward: bool) {
                 if !v.is_copy() {
                     to_const[i] = Some(v.clone());
                     any = true;
-                } else if v.place().local != i && stable(v.place().local) {
+                } else if v.place().local != i && info.stable(v.place().local) {
                     to_local[i] = v.place().local as i64;
                     any = true;
                 }
@@ -412,44 +421,50 @@ fn propagate_some(f: &mut Func, forward: bool) {
 // Whether rv reads only constants and its own locals' storage, none of
 // them l.
 fn reads_own_except(rv: &Rvalue, l: usize) -> bool {
-    let pl = |p: &Place| -> bool { p.local != l && own_storage(p) };
-    let op = |o: &Operand| -> bool { !o.is_copy() || pl(o.place()) };
     match rv {
         Rvalue::Use(x)
         | Rvalue::Un { x, .. }
         | Rvalue::Cast { x, .. }
         | Rvalue::Unsize { x, .. }
-        | Rvalue::MakeDyn { x, .. } => op(x),
-        Rvalue::Bin { x, y, .. } => op(x) && op(y),
-        Rvalue::Aggregate { ops, .. } => ops.iter().all(|o| op(o)),
-        Rvalue::Discr(p) | Rvalue::Len(p) => pl(p),
+        | Rvalue::MakeDyn { x, .. } => op_own_except(x, l),
+        Rvalue::Bin { x, y, .. } => op_own_except(x, l) && op_own_except(y, l),
+        Rvalue::Aggregate { ops, .. } => ops.iter().all(|o| op_own_except(o, l)),
+        Rvalue::Discr(p) | Rvalue::Len(p) => p.local != l && own_storage(p),
         Rvalue::Ref { .. } => false,
     }
 }
 
+fn op_own_except(o: &Operand, l: usize) -> bool {
+    !o.is_copy() || (o.place().local != l && own_storage(o.place()))
+}
+
 fn mentions(rv: &Rvalue, l: usize) -> bool {
-    let pl = |p: &Place| -> bool {
-        if p.local == l {
-            return true;
-        }
-        for pr in p.proj.iter() {
-            if pr.kind == P_INDEX && pr.index == l {
-                return true;
-            }
-        }
-        false
-    };
-    let op = |o: &Operand| -> bool { o.is_copy() && pl(o.place()) };
     match rv {
         Rvalue::Use(x)
         | Rvalue::Un { x, .. }
         | Rvalue::Cast { x, .. }
         | Rvalue::Unsize { x, .. }
-        | Rvalue::MakeDyn { x, .. } => op(x),
-        Rvalue::Bin { x, y, .. } => op(x) || op(y),
-        Rvalue::Aggregate { ops, .. } => ops.iter().any(|o| op(o)),
-        Rvalue::Discr(p) | Rvalue::Len(p) | Rvalue::Ref { place: p, .. } => pl(p),
+        | Rvalue::MakeDyn { x, .. } => op_mentions(x, l),
+        Rvalue::Bin { x, y, .. } => op_mentions(x, l) || op_mentions(y, l),
+        Rvalue::Aggregate { ops, .. } => ops.iter().any(|o| op_mentions(o, l)),
+        Rvalue::Discr(p) | Rvalue::Len(p) | Rvalue::Ref { place: p, .. } => place_mentions(p, l),
     }
+}
+
+fn op_mentions(o: &Operand, l: usize) -> bool {
+    o.is_copy() && place_mentions(o.place(), l)
+}
+
+fn place_mentions(p: &Place, l: usize) -> bool {
+    if p.local == l {
+        return true;
+    }
+    for pr in p.proj.iter() {
+        if pr.kind == P_INDEX && pr.index == l {
+            return true;
+        }
+    }
+    false
 }
 
 // `t = rv; p = t` (t assigned and read only there, the statements between
@@ -652,12 +667,11 @@ struct Touch {
 impl visit::Visitor for Touch {
     fn place(&mut self, p: &Place, how: visit::Access) {
         let rw = self.rw;
-        let hit = |l: usize| -> bool { rw.to_local[l] >= 0 || rw.to_const[l].is_some() };
-        if hit(p.local) {
+        if rw.replaced(p.local) {
             self.hit = true;
         }
         for pr in p.proj.iter() {
-            if pr.kind == P_INDEX && hit(pr.index) {
+            if pr.kind == P_INDEX && rw.replaced(pr.index) {
                 self.hit = true;
             }
         }
