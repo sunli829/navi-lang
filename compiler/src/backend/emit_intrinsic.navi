@@ -1,0 +1,677 @@
+//! Intrinsics, C calls, the C entry of an extern "C" fn, and defer
+//! records.
+
+use crate::{
+    backend::{fngen::*, frame::*, lower::*, machine::*},
+    codegen::{self, Target},
+    mir::{self, Operand},
+    obj,
+    syntax::source::Pos,
+    types::{self, Type},
+};
+
+impl FnGen {
+    /// Appends the function's C entry (see Machine::c_callback).
+    pub(crate) fn gen_c_entry(&mut self) {
+        let f = self.f;
+        let mut args: Vec<CArg> = Vec::new();
+        let mut nint = 0;
+        let mut nflt = 0;
+        let mut i = 1;
+        while i <= f.nargs {
+            let t = f.locals[i].ty;
+            let size = self.size(t);
+            if size > 8 || size == 0 {
+                self.g.errorf(`${f.name}: a parameter of an extern "C" fn must be a number, bool, char or pointer`.to_string());
+                return;
+            }
+            let float = t.kind == types::K_FLOAT;
+            if float {
+                nflt += 1;
+            } else {
+                nint += 1;
+            }
+            args.push(CArg {
+                float,
+                f64: t.f64,
+                variadic: false,
+                size,
+            });
+            i += 1;
+        }
+        // The arguments must all come in registers.
+        let win = self.g.tgt.os == "windows";
+        let amd64 = self.g.o.arch == "amd64";
+        let fits = if win {
+            nint + nflt <= 4
+        } else if amd64 {
+            nint <= 6 && nflt <= 8
+        } else {
+            nint <= 8 && nflt <= 8
+        };
+        if !fits {
+            self.g.errorf(
+                `${f.name}: too many parameters for an extern "C" fn called from C`.to_string(),
+            );
+            return;
+        }
+        let rt = f.locals[0].ty;
+        let rsize = self.size(rt);
+        if rsize > 8 {
+            self.g.errorf(
+                `${f.name}: the result of an extern "C" fn must be a number, bool, char or pointer`
+                    .to_string(),
+            );
+            return;
+        }
+        let ret = if rsize == 0 {
+            0
+        } else if rt.kind == types::K_FLOAT {
+            2
+        } else {
+            1
+        };
+        let enter = self.g.p.runtime[&"cb_enter".to_string()];
+        let exit = self.g.p.runtime[&"cb_exit".to_string()];
+        let tls_get = self.g.extern_sym(if win {
+            "TlsGetValue"
+        } else {
+            "pthread_getspecific"
+        });
+        let abort = self.g.extern_sym("abort");
+        let loc = self.g.loc_at("<C callback>", 0, 0);
+        let cb = &CCallback {
+            sym: self.grp.sym.clone(),
+            loc,
+            enter: enter.grp().sym.clone(),
+            exit: exit.grp().sym.clone(),
+            tls_get,
+            abort,
+            args,
+            ret,
+            ret_f64: rt.f64,
+        };
+        self.g.cur_c_off = self.m.entry_point() as i64;
+        self.m.c_callback(cb);
+    }
+
+    /// Makes a C call; the result (if any) is in V1. False if the call
+    /// cannot be made.
+    pub(crate) fn c_call_body(
+        &mut self,
+        fn_op: &Operand,
+        args: &Vec<Operand>,
+        dt: &Type,
+        sym: &str,
+        via_fn: bool,
+        sys: bool,
+    ) -> bool {
+        let m = self.m;
+        let mut cargs: Vec<CArg> = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let ty = self.operand_type(&args[i]);
+            let var = self.nfixed >= 0 && i as i64 >= self.nfixed;
+            if ty.kind == types::K_FLOAT {
+                self.load_scalar(&args[i], V1);
+                if var && !ty.f64 {
+                    // C's default promotion: a variadic float is a double.
+                    m.fmov_to(F0, V1, false);
+                    m.float_conv(F0, F0, true);
+                    m.fmov_from(V1, F0, true);
+                }
+                cargs.push(CArg {
+                    float: true,
+                    f64: ty.f64 || var,
+                    variadic: var,
+                    size: if ty.f64 || var { 8 } else { 4 },
+                });
+            } else if self.size(ty) <= 8 {
+                self.load_scalar(&args[i], V1);
+                if is_signed(ty) {
+                    let s = self.scalar_size(ty);
+                    m.sign_ext(V1, V1, s);
+                }
+                let sz = self.size(ty);
+                cargs.push(CArg {
+                    float: false,
+                    f64: false,
+                    variadic: var,
+                    size: if sz > 0 { sz } else { 8 },
+                });
+            } else {
+                self.g
+                    .errorf(`${self.f.name}: unsupported C argument type ${ty}`.to_string());
+                return false;
+            }
+            m.store(8, V1, SP, (8 * i) as i64);
+            i += 1;
+        }
+        let float_ret = dt.kind == types::K_FLOAT;
+        let f64_ = float_ret && dt.f64;
+        let ret = if float_ret { 0 } else { self.size(dt) };
+        if via_fn {
+            self.load_scalar(fn_op, BASE);
+            m.call_c("", BASE, &cargs, float_ret, f64_, sys, ret);
+        } else {
+            m.call_c(sym, 0, &cargs, float_ret, f64_, sys, ret);
+        }
+        // A result narrower than a register: C leaves the rest undefined
+        // (Windows' BOOLEAN is AL alone), extended here to the full word.
+        let rsize = self.size(dt);
+        if !float_ret
+            && rsize > 0
+            && rsize < 8
+            && (dt.kind == types::K_INT || dt.kind == types::K_BOOL || dt.kind == types::K_CHAR)
+        {
+            if dt.kind == types::K_INT && is_signed(dt) {
+                m.sign_ext(V1, V1, rsize);
+            } else {
+                m.zero_ext(V1, V1, rsize);
+            }
+        }
+        true
+    }
+
+    /// An intrinsic's code: true if its result (if any) is then in V1 (and
+    /// V2). Without dest (the SSA backend) C calls leave their result in V1
+    /// and results in memory go to the result buffer.
+    pub(crate) fn intrinsic_body(
+        &mut self,
+        t: &Target,
+        args: &Vec<Operand>,
+        target: i64,
+        pos: Pos,
+        dt: &Type,
+    ) -> bool {
+        let m = self.m;
+        let size = self.size(dt);
+        let name = t.intrinsic.as_str();
+        let targ0: Option<&Type> = if t.type_args.len() > 0 {
+            Some(t.type_args[0])
+        } else {
+            None
+        };
+        match name {
+            "asm" => {
+                // navi's convention: the arguments at sp, 8 bytes each
+                // (already there when args is empty: the SSA backend's),
+                // the result to the result buffer (RET), or to the local
+                // asm_ret (the function writes it after reading its
+                // arguments).
+                let mut off = 0i64;
+                for a in args.iter() {
+                    let at = self.operand_type(a);
+                    let sz = self.size(at);
+                    self.store_operand(a, SP, off);
+                    off += (sz + 7) / 8 * 8;
+                }
+                if self.asm_ret >= 0 {
+                    self.local_addr(RET, self.asm_ret as usize);
+                } else {
+                    m.addr_of(RET, FP, self.res_off);
+                }
+                m.call(&asm_sym(t.def));
+                if size == 1 || size == 2 || size == 4 || size == 8 {
+                    m.load(size, V1, FP, self.res_off);
+                    if size < 8 && dt.kind == types::K_INT && is_signed(dt) {
+                        m.sign_ext(V1, V1, size);
+                    }
+                } else if size == 16 {
+                    m.load(8, V1, FP, self.res_off);
+                    m.load(8, V2, FP, self.res_off + 8);
+                }
+                return true;
+            }
+            "extern" => {
+                let s = self.g.extern_def_sym(t.def);
+                let fo = mir::copy(mir::local_place(0));
+                let decl = crate::types::collect::fn_decl(t.def);
+                self.nfixed = if decl.variadic {
+                    decl.params.len() as i64
+                } else {
+                    -1
+                };
+                // Calls that may block run on the C stack (the MIR wraps
+                // them in enter_blocked/exit_blocked).
+                let ok = self.c_call_body(&fo, args, dt, s.as_str(), false, !t.def.nonblocking);
+                self.nfixed = -1;
+                if ok && (target < 0 || dt.kind == types::K_NEVER) {
+                    m.trap();
+                }
+                return ok;
+            }
+            "unreachable" => {
+                m.trap();
+                return false;
+            }
+            "abort" => {
+                let s = self.g.extern_sym("abort");
+                m.call_c(s.as_str(), 0, &Vec::new(), false, false, false, 0);
+                m.trap();
+                return false;
+            }
+            "has_pointers" => {
+                let ns = self.noscan(targ0.unwrap());
+                m.mov_imm(V1, if ns { 0 } else { 1 });
+            }
+            "alloc_array" => {
+                // n elements of T, the collector told T's pointer words.
+                let t = targ0.unwrap();
+                let es = self.size(t);
+                let n = self.opreg(&args[0], V1);
+                m.mov_imm(V2, if es == 0 { 1 } else { es });
+                m.arith(MUL, V1, n, V2);
+                let (mask, words) = self.ptr_mask(t);
+                if mask == 0 && words != 0 {
+                    m.store(8, V1, SP, 0);
+                    m.mov_imm(V1, 1);
+                    m.store(1, V1, SP, 8);
+                    self.call_runtime("gc_alloc");
+                } else if words == 0 {
+                    if let Some((sym, w)) = self.ptr_bitmap(t) {
+                        self.call_alloc_bitmap("gc_alloc_array", &sym, w);
+                    } else {
+                        m.store(8, V1, SP, 0);
+                        m.store_zero(1, SP, 8);
+                        self.call_runtime("gc_alloc");
+                    }
+                } else {
+                    self.call_alloc_with("gc_alloc_array", mask, words);
+                }
+                m.load(8, V1, FP, self.res_off);
+            }
+            "is_copy_clone" => {
+                m.mov_imm(V1, if copy_clone(targ0.unwrap()) { 1 } else { 0 });
+            }
+            "frame_address" => {
+                m.mov(V1, FP);
+            }
+            "stack_top" => {
+                m.adr_sym(V1, &"_navi_stack_top".to_string());
+                m.load(8, V1, V1, 0);
+            }
+            "data_start" => {
+                m.adr_sym(V1, &"_navi_data_start".to_string());
+            }
+            "data_end" => {
+                m.adr_sym(V1, &"_navi_data_end".to_string());
+            }
+            "run_defers" => {
+                self.load_scalar(&args[0], CTX);
+                m.call(&"_navi_rundefers".to_string());
+            }
+            "swap_context" => {
+                self.load_scalar(&args[0], V1);
+                m.store(8, V1, SP, 0);
+                self.load_scalar(&args[1], V1);
+                m.store(8, V1, SP, 8);
+                let mut ca = Vec::new();
+                ca.push(int_arg());
+                ca.push(int_arg());
+                m.call_c("_navi_swapctx", 0, &ca, false, false, false, 0);
+            }
+            "save_context" => {
+                self.load_scalar(&args[0], V1);
+                m.store(8, V1, SP, 0);
+                let mut ca = Vec::new();
+                ca.push(int_arg());
+                m.call_c("_navi_setjmp", 0, &ca, false, false, false, 8);
+            }
+            "func_table" => {
+                m.adr_sym(V1, &"_navi_ftab".to_string());
+            }
+            "scan_heap" | "scan_heap_bits" => {
+                let mut ca = Vec::new();
+                let mut k = 0;
+                while k < 6 {
+                    self.load_scalar(&args[k], V1);
+                    m.store(8, V1, SP, (8 * k) as i64);
+                    ca.push(int_arg());
+                    k += 1;
+                }
+                m.call_c(
+                    if name == "scan_heap" {
+                        "_navi_scanh"
+                    } else {
+                        "_navi_scanhb"
+                    },
+                    0,
+                    &ca,
+                    false,
+                    false,
+                    false,
+                    8,
+                );
+            }
+            "resume_context" => {
+                self.load_scalar(&args[0], V1);
+                m.store(8, V1, SP, 0);
+                self.load_scalar(&args[1], V1);
+                m.store(8, V1, SP, 8);
+                let mut ca = Vec::new();
+                ca.push(int_arg());
+                ca.push(int_arg());
+                m.call_c("_navi_longjmp", 0, &ca, false, false, false, 0);
+                m.trap();
+                return false;
+            }
+            "gstart_address" => {
+                m.adr_sym(V1, &"_navi_gstart".to_string());
+            }
+            "mem_copy" | "mem_fill" => {
+                let mut k = 0;
+                while k < 3 {
+                    self.load_scalar(&args[k], V1);
+                    m.store(8, V1, SP, (8 * k) as i64);
+                    k += 1;
+                }
+                m.load(8, V1, SP, 0);
+                m.load(8, V2, SP, 8);
+                m.load(8, BASE, SP, 16);
+                if name == "mem_copy" {
+                    m.memory_copy(V1, V2, BASE);
+                } else {
+                    m.memory_fill(V1, V2, BASE);
+                }
+            }
+            "type_desc" => {
+                let d = self.g.p.descs[&targ0.unwrap().id];
+                m.adr_sym(V1, &d.sym);
+            }
+            "type_info" => {
+                let d = self.g.p.descs[&codegen::info_key(targ0.unwrap())];
+                m.adr_sym(V1, &d.sym);
+            }
+            "stack_pointer" => {
+                m.mov(V1, SP);
+            }
+            "spill_registers" => {
+                self.load_scalar(&args[0], V1);
+                let mut k = 0;
+                while k < self.g.tgt.num_saved {
+                    m.store(8, S0 + k as Reg, V1, (8 * k) as i64);
+                    k += 1;
+                }
+            }
+            "current_g" => {
+                m.mov(V1, GREG);
+            }
+            "set_current_g" => {
+                self.load_scalar(&args[0], GREG);
+            }
+            "mstart_address" => {
+                m.adr_sym(V1, &"_navi_mstart".to_string());
+            }
+            "gc_marking_flag" => {
+                m.adr_sym(V1, &"_navi_gc_marking".to_string());
+            }
+            "tls_key_slot" => {
+                m.adr_sym(V1, &"_navi_tls_key".to_string());
+            }
+            "atomic_load" => {
+                self.load_scalar(&args[0], I1);
+                m.atomic_load(V1, I1);
+            }
+            "atomic_store" => {
+                self.load_scalar(&args[1], V1);
+                m.store(8, V1, FP, self.res_off);
+                self.load_scalar(&args[0], I1);
+                m.load(8, V1, FP, self.res_off);
+                m.atomic_store(V1, I1);
+            }
+            "atomic_add" => {
+                self.load_scalar(&args[1], V2);
+                m.store(8, V2, FP, self.res_off);
+                self.load_scalar(&args[0], I1);
+                m.load(8, V2, FP, self.res_off);
+                m.atomic_add(V1, V2, I1);
+            }
+            "atomic_cas" => {
+                // V1 = old (replaced by the word read), V2 = new; true if the
+                // word was old.
+                self.load_scalar(&args[2], V2);
+                m.store(8, V2, FP, self.res_off);
+                self.load_scalar(&args[1], V1);
+                m.store(8, V1, FP, self.res_off + 8);
+                self.load_scalar(&args[0], I1);
+                m.load(8, V2, FP, self.res_off);
+                m.load(8, V1, FP, self.res_off + 8);
+                m.mov(T1, V1);
+                m.atomic_cas(V1, V2, I1);
+                m.cmp(V1, T1);
+                m.set_cond(V1, EQ);
+            }
+            "mul_hi" => {
+                let a = self.opreg(&args[0], V1);
+                let b = self.opreg(&args[1], V2);
+                m.arith(MULHI_U, V1, a, b);
+            }
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+                let a = self.opreg(&args[0], V1);
+                let b = self.opreg(&args[1], V2);
+                let op = match name {
+                    "wrapping_add" => ADD,
+                    "wrapping_sub" => SUB,
+                    _ => MUL,
+                };
+                m.arith(op, V1, a, b);
+            }
+            "size_of" => {
+                let s = self.size(targ0.unwrap());
+                m.mov_imm(V1, s);
+            }
+            "align_of" => {
+                let a = self.g.lay_of(targ0.unwrap()).align;
+                m.mov_imm(V1, a);
+            }
+            "ptr_offset" => {
+                let a = self.opreg(&args[0], V1);
+                let b = self.opreg(&args[1], V2);
+                let s = self.size(targ0.unwrap());
+                m.mov_imm(T1, s);
+                m.mul_add(V1, b, T1, a);
+            }
+            "slice_from_raw" | "slice_from_raw_mut" | "str_from_raw" => {
+                self.load_scalar(&args[0], V1);
+                self.load_scalar(&args[1], V2);
+            }
+            "slice_len" => {
+                self.load_val(&args[0], 16);
+                m.mov(V1, V2);
+            }
+            "slice_ptr" => {
+                self.load_scalar(&args[0], V1);
+            }
+            "str_as_bytes" => {
+                self.load_val(&args[0], 16);
+            }
+            "caller_location" => {
+                if self.inst.track_caller && !self.f.closure {
+                    m.load(8, BASE, FP, SLOT_LOC);
+                } else {
+                    let (lf, lp) = self.f.file_pos(pos);
+                    let l = self.g.loc(lf, lp);
+                    m.adr_sym(BASE, &l);
+                }
+                m.addr_of(RA, FP, self.res_off);
+                self.copy_mem(RA, 0, BASE, 0, size);
+                return false;
+            }
+            _ => {
+                self.g.errorf(
+                    `${self.f.name}: intrinsic ${name} has no native implementation`.to_string(),
+                );
+                return false;
+            }
+        }
+        true
+    }
+
+    // --- Defer ---------------------------------------------------------------
+
+    // Whether a defer's callee is a trait method called through a vtable
+    // (its first argument the receiver).
+    pub(crate) fn defer_virtual(&mut self, fn_op: &Operand) -> bool {
+        if !fn_op.is_copy() && fn_op.constant().kind == mir::C_FN {
+            let t = self.g.p.site_target(self.inst, fn_op.constant());
+            return t.kind == codegen::T_VIRTUAL;
+        }
+        false
+    }
+
+    // A defer's record sizes: (virtual, the arguments' bytes, the result's
+    // bytes); None for a callee that cannot be deferred (reported if
+    // report).
+    pub(crate) fn defer_shape(
+        &mut self,
+        fn_op: &Operand,
+        args: &Vec<Operand>,
+        report: bool,
+    ) -> Option<(bool, i64, i64)> {
+        let mut is_virtual = false;
+        let mut ret_ty: Option<&Type> = None;
+        if !fn_op.is_copy() && fn_op.constant().kind == mir::C_FN {
+            let t = self.g.p.site_target(self.inst, fn_op.constant());
+            match t.kind {
+                codegen::T_VIRTUAL => {
+                    is_virtual = true;
+                    let sig = self.g.fn_sig_of(t.def);
+                    ret_ty = Some(self.conc(sig.ret));
+                }
+                codegen::T_INST => {
+                    let i = t.inst.unwrap();
+                    // (A separately compiled crate's function has no body
+                    // here: its signature's.)
+                    let rt = if i.func.locals.len() > 0 {
+                        i.func.locals[0].ty
+                    } else {
+                        self.g.fn_sig_of(t.def).ret
+                    };
+                    ret_ty = Some(self.g.concrete(i, rt));
+                }
+                _ => {
+                    if report {
+                        self.g.errorf(
+                            `${self.f.name}: cannot defer intrinsic ${t.intrinsic}`.to_string(),
+                        );
+                    }
+                    return None;
+                }
+            }
+        } else {
+            let mut ft = self.operand_type(fn_op);
+            if ft.kind == types::K_CLOSURE {
+                ft = ft.el();
+            }
+            if ft.kind == types::K_FN {
+                ret_ty = ft.ret;
+            }
+        }
+        let mut arg_size = 0i64;
+        let mut i = 0;
+        while i < args.len() {
+            if i == 0 && is_virtual {
+                arg_size += 8;
+                i += 1;
+                continue;
+            }
+            let at = self.operand_type(&args[i]);
+            arg_size += round8(self.size(at));
+            i += 1;
+        }
+        let mut ret_size = 16i64;
+        if let Some(rt) = ret_ty {
+            let rs = self.size(rt);
+            if rs > ret_size {
+                ret_size = rs;
+            }
+        }
+        Some((is_virtual, arg_size, round8(ret_size)))
+    }
+
+    /// Fills the record [next, code, ctx, argsize, retsize, loc, args...] in
+    /// the frame at slot and links it into the frame's defer list.
+    pub(crate) fn push_defer(&mut self, fn_op: &Operand, args: &Vec<Operand>, slot: i64) {
+        let m = self.m;
+        let (is_virtual, arg_size, ret_size) = match self.defer_shape(fn_op, args, true) {
+            Some(x) => x,
+            None => return,
+        };
+        let mut tgt: Option<&mut Target> = None;
+        if !fn_op.is_copy() && fn_op.constant().kind == mir::C_FN {
+            let t = self.g.p.site_target(self.inst, fn_op.constant());
+            tgt = Some(t);
+        }
+        m.addr_of(BASE, FP, slot);
+        // Code and context.
+        if is_virtual {
+            let t = tgt.unwrap();
+            self.load_val(&args[0], 16);
+            m.store(8, V1, BASE, 48);
+            m.mark(obj::DYN_USE, &codegen::dyn_key(t.def));
+            m.load(8, V1, V2, (16 * t.method) as i64);
+            m.load(8, V2, V2, (16 * t.method + 8) as i64);
+        } else if tgt.is_some() {
+            self.fn_value(fn_op.constant(), V1, V2);
+        } else {
+            self.load_val(fn_op, 16);
+        }
+        m.store(8, V1, BASE, 8);
+        m.store(8, V2, BASE, 16);
+        m.mov_imm(V1, arg_size);
+        m.store(8, V1, BASE, 24);
+        m.mov_imm(V1, ret_size);
+        m.store(8, V1, BASE, 32);
+        if self.inst.track_caller && !self.f.closure {
+            m.load(8, V1, FP, SLOT_LOC);
+        } else {
+            let l = self.g.loc(self.f.file, 0);
+            m.adr_sym(V1, &l);
+        }
+        m.store(8, V1, BASE, 40);
+        let mut off = 48i64;
+        let mut i = 0;
+        while i < args.len() {
+            if i == 0 && is_virtual {
+                off += 8;
+                i += 1;
+                continue;
+            }
+            self.store_operand(&args[i], BASE, off);
+            let at = self.operand_type(&args[i]);
+            off += round8(self.size(at));
+            i += 1;
+        }
+        m.addr_of(BASE, FP, slot);
+        m.load(8, V1, FP, SLOT_DEFERS);
+        m.store(8, V1, BASE, 0);
+        m.store(8, BASE, FP, SLOT_DEFERS);
+    }
+}
+
+/// Whether cloning a t is a bitwise copy.
+fn copy_clone(t: &Type) -> bool {
+    let k = t.kind;
+    match k {
+        types::K_INT
+        | types::K_FLOAT
+        | types::K_BOOL
+        | types::K_CHAR
+        | types::K_PTR
+        | types::K_FN
+        | types::K_CLOSURE
+        | types::K_REF => return true,
+        types::K_ARRAY => return copy_clone(t.el()),
+        types::K_TUPLE => {
+            for e in t.elems.iter() {
+                if !copy_clone(*e) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        _ => {}
+    }
+    false
+}

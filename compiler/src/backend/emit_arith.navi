@@ -1,0 +1,405 @@
+//! Integer arithmetic and comparisons from SSA: overflow checks, carries
+//! (ssa_carry_plan) and compares fused into branches.
+
+use crate::backend::{fngen::*, lower::*, machine::*};
+
+impl FnGen {
+    // Whether v is a constant left to the instruction using it (no
+    // register or slot: an immediate).
+    fn ssa_is_imm(&self, v: &crate::ssa::Value) -> bool {
+        v.op == crate::ssa::OP_CONST
+            && self.ssa_alloc.reg[v.id as usize] < 0
+            && self.ssa_alloc.slot[v.id as usize] < 0
+    }
+
+    /// Compares a fused comparison's operands; the condition its value is.
+    pub(crate) fn ssa_compare(&mut self, c: &crate::ssa::Value) -> Cond {
+        let m = self.m;
+        let signed = c.aux_int & 2 != 0;
+        let size = crate::ssa::ty_size(c.args[0].ty);
+        // A constant on the left goes right (an immediate), the condition
+        // turned around.
+        let swap = self.ssa_is_imm(c.args[0]) && !self.ssa_is_imm(c.args[1]);
+        let (x0, k) = if swap {
+            (c.args[1], c.args[0])
+        } else {
+            (c.args[0], c.args[1])
+        };
+        let mut a = self.ssa_in(x0, V1);
+        if signed && size < 8 {
+            m.sign_ext(V1, a, size);
+            a = V1;
+        }
+        let mut imm = false;
+        if k.op == crate::ssa::OP_CONST
+            && self.ssa_alloc.reg[k.id as usize] < 0
+            && self.ssa_alloc.slot[k.id as usize] < 0
+        {
+            // The constant as the comparison sees it (signed: extended).
+            let mut x = k.aux_int;
+            if signed && size < 8 {
+                let sh = (64 - 8 * size) as u32;
+                x = (x << sh) >> sh;
+            }
+            if x > -4096 && x < 4096 {
+                m.cmp_imm(a, x);
+                imm = true;
+            }
+        }
+        if !imm {
+            let mut b = self.ssa_in(k, V2);
+            if signed && size < 8 {
+                m.sign_ext(V2, b, size);
+                b = V2;
+            }
+            m.cmp(a, b);
+        }
+        match c.op {
+            crate::ssa::OP_EQ => EQ,
+            crate::ssa::OP_NE => NE,
+            crate::ssa::OP_LT => {
+                if swap {
+                    if signed { GT } else { GTU }
+                } else if signed {
+                    LT
+                } else {
+                    LTU
+                }
+            }
+            _ => {
+                if swap {
+                    if signed { GE } else { GEU }
+                } else if signed {
+                    LE
+                } else {
+                    LEU
+                }
+            }
+        }
+    }
+
+    /// Plans the AddC/SubB of sf (Go's carry chains): its selects; whether
+    /// its carry in is the previous one's still in the flags (nothing in
+    /// between sets them: on arm64 loads, stores, moves and unchecked
+    /// integer ops do not; on x64 only the selects, and making a constant
+    /// operand may xor); whether its carry out is read other than so.
+    pub(crate) fn ssa_carry_plan(&mut self, sf: &mut crate::ssa::Func, fused: &Vec<bool>) {
+        self.ssa_func = Some(sf);
+        let n = sf.values.len();
+        let mut sel0 = self.ssa_sel0;
+        let mut sel1 = self.ssa_sel1;
+        let mut chained = self.ssa_chained;
+        let mut need = self.ssa_need_carry;
+        sel0.clear();
+        sel1.clear();
+        chained.clear();
+        need.clear();
+        sel0.resize(n, -1);
+        sel1.resize(n, -1);
+        chained.resize(n, false);
+        need.resize(n, false);
+        let mut any = false;
+        for b in sf.blocks.iter() {
+            for v in b.values.iter() {
+                if v.op == crate::ssa::OP_SELECT
+                    && (v.args[0].op == crate::ssa::OP_ADDC || v.args[0].op == crate::ssa::OP_SUBB)
+                {
+                    let t = v.args[0].id as usize;
+                    if v.aux_int == 0 {
+                        sel0[t] = v.id as i64;
+                    } else if v.aux_int == 1 {
+                        sel1[t] = v.id as i64;
+                    }
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        let mut uses: Vec<i32> = Vec::new();
+        uses.resize(n, 0);
+        let mut chained_uses: Vec<i32> = Vec::new();
+        chained_uses.resize(n, 0);
+        for b in sf.blocks.iter() {
+            for v in b.values.iter() {
+                for a in v.args.iter() {
+                    uses[a.id as usize] += 1;
+                }
+            }
+            if let Some(c) = b.control {
+                uses[c.id as usize] += 1;
+            }
+        }
+        let x64 = self.g.tgt.code_unit != 4 && !self.g.tgt.wasm;
+        for b in sf.blocks.iter() {
+            let mut flags = -1i64;
+            for vv in b.values.iter() {
+                let v = *vv;
+                if fused[v.id as usize] {
+                    continue;
+                }
+                if v.op == crate::ssa::OP_ADDC || v.op == crate::ssa::OP_SUBB {
+                    let c = v.args[2];
+                    let zero = c.op == crate::ssa::OP_CONST && c.aux_int == 0;
+                    let ch = !zero
+                        && c.op == crate::ssa::OP_SELECT
+                        && c.aux_int == 1
+                        && flags == c.args[0].id as i64
+                        && !(x64 && (self.ssa_remade(v.args[0]) || self.ssa_remade(v.args[1])));
+                    chained[v.id as usize] = ch;
+                    if ch {
+                        chained_uses[c.id as usize] += 1;
+                    }
+                    flags = v.id as i64;
+                } else if !(v.op == crate::ssa::OP_SELECT && v.args[0].id as i64 == flags)
+                    && !(!x64 && keeps_flags_arm64(v))
+                    && v.op != crate::ssa::OP_LOADREG
+                    && v.op != crate::ssa::OP_STOREREG
+                {
+                    flags = -1;
+                }
+            }
+        }
+        let mut t = 0;
+        while t < n {
+            let s1 = sel1[t];
+            if s1 >= 0 && uses[s1 as usize] > chained_uses[s1 as usize] {
+                need[t] = true;
+            }
+            t += 1;
+        }
+        self.ssa_sel0 = sel0;
+        self.ssa_sel1 = sel1;
+        self.ssa_chained = chained;
+        self.ssa_need_carry = need;
+    }
+
+    /// Whether v is made where used (no register or slot of its own).
+    fn ssa_remade(&self, v: &crate::ssa::Value) -> bool {
+        let id = v.id as usize;
+        self.ssa_alloc.reg[id] < 0 && self.ssa_alloc.slot[id] < 0
+    }
+
+    pub(crate) fn ssa_arith(&mut self, v: &mut crate::ssa::Value) {
+        let m = self.m;
+        let arm64 = self.g.tgt.code_unit == 4 && !self.g.tgt.wasm;
+        let op = v.op;
+        let size = crate::ssa::ty_size(v.ty);
+        let signed = v.aux_int & 2 != 0;
+        let checked = v.aux_int & 1 != 0;
+        // A constant right operand: an immediate.
+        let k = v.args[1];
+        if k.op == crate::ssa::OP_CONST
+            && self.ssa_alloc.reg[k.id as usize] < 0
+            && self.ssa_alloc.slot[k.id as usize] < 0
+        {
+            let c = k.aux_int;
+            let shift = op == crate::ssa::OP_SHL || op == crate::ssa::OP_SHR;
+            if shift && c >= 0 && c < size * 8 {
+                let mut a = self.ssa_in(v.args[0], V1);
+                if signed && op == crate::ssa::OP_SHR && size < 8 {
+                    m.sign_ext(V1, a, size);
+                    a = V1;
+                }
+                let d = self.ssa_dst(v, V1);
+                let sop = if op == crate::ssa::OP_SHL {
+                    SHL
+                } else if signed {
+                    SHR_S
+                } else {
+                    SHR_U
+                };
+                m.shift_imm(sop, d, a, c);
+                if size < 8 && !(op == crate::ssa::OP_SHR && !signed) {
+                    m.zero_ext(d, d, size);
+                }
+                self.ssa_out(v, d);
+                return;
+            }
+            let plain = !checked;
+            let addsub = op == crate::ssa::OP_ADD || op == crate::ssa::OP_SUB;
+            if addsub
+                && checked
+                && (size == 8 || size == 4 && arm64)
+                && c >= 0
+                && c < 4096
+                && !self.g.tgt.wasm
+            {
+                let a = self.ssa_in(v.args[0], V1);
+                let d = self.ssa_dst(v, V1);
+                let what = if op == crate::ssa::OP_ADD {
+                    "add"
+                } else {
+                    "subtract"
+                };
+                let l = self.panic_stub(
+                    `attempt to ${what} with overflow`.to_string().as_str(),
+                    v.pos,
+                );
+                m.arith_ovf_imm(
+                    if op == crate::ssa::OP_ADD { ADD } else { SUB },
+                    signed,
+                    size,
+                    d,
+                    a,
+                    c,
+                    l,
+                );
+                self.ssa_out(v, d);
+                return;
+            }
+            if addsub && plain && c >= 0 && c < 4096 {
+                let a = self.ssa_in(v.args[0], V1);
+                let d = self.ssa_dst(v, V1);
+                m.addr_of(d, a, if op == crate::ssa::OP_ADD { c } else { -c });
+                if size < 8 {
+                    m.zero_ext(d, d, size);
+                }
+                self.ssa_out(v, d);
+                return;
+            }
+        }
+        let mut a = self.ssa_in(v.args[0], V1);
+        let mut b = self.ssa_in(v.args[1], V2);
+        let shift = op == crate::ssa::OP_SHL || op == crate::ssa::OP_SHR;
+        // arm64's 32-bit adds and subs: the overflow from the flags.
+        if checked && size == 4 && arm64 && (op == crate::ssa::OP_ADD || op == crate::ssa::OP_SUB) {
+            let d = self.ssa_dst(v, V1);
+            let what = if op == crate::ssa::OP_ADD {
+                "add"
+            } else {
+                "subtract"
+            };
+            let l = self.panic_stub(
+                `attempt to ${what} with overflow`.to_string().as_str(),
+                v.pos,
+            );
+            m.arith_ovf32(
+                if op == crate::ssa::OP_ADD { ADD } else { SUB },
+                signed,
+                d,
+                a,
+                b,
+                l,
+            );
+            self.ssa_out(v, d);
+            return;
+        }
+        if signed && size < 8 {
+            m.sign_ext(V1, a, size);
+            a = V1;
+            if !shift {
+                m.sign_ext(V2, b, size);
+                b = V2;
+            }
+        }
+        let d = self.ssa_dst(v, V1);
+        let dbg = checked;
+        if op == crate::ssa::OP_ADD || op == crate::ssa::OP_SUB || op == crate::ssa::OP_MUL {
+            let what = if op == crate::ssa::OP_ADD {
+                "add"
+            } else if op == crate::ssa::OP_SUB {
+                "subtract"
+            } else {
+                "multiply"
+            };
+            let aop = if op == crate::ssa::OP_ADD {
+                ADD
+            } else if op == crate::ssa::OP_SUB {
+                SUB
+            } else {
+                MUL
+            };
+            if size == 8 && dbg {
+                let l = self.panic_stub(
+                    `attempt to ${what} with overflow`.to_string().as_str(),
+                    v.pos,
+                );
+                m.arith_ovf(aop, signed, d, a, b, l);
+                self.ssa_out(v, d);
+                return;
+            }
+            m.arith(aop, d, a, b);
+            if dbg && size < 8 {
+                let l = self.panic_stub(
+                    `attempt to ${what} with overflow`.to_string().as_str(),
+                    v.pos,
+                );
+                if signed {
+                    m.sign_ext(T1, d, size);
+                    m.cmp(T1, d);
+                    m.branch_if(NE, l);
+                } else {
+                    m.mov_imm(T1, (1i64 << (8 * size) as u32) - 1);
+                    m.cmp(d, T1);
+                    m.branch_if(GTU, l);
+                }
+            }
+        } else if op == crate::ssa::OP_DIV || op == crate::ssa::OP_REM {
+            let l = self.panic_stub("attempt to divide by zero", v.pos);
+            m.branch_zero(b, l);
+            if signed {
+                let skip = m.new_label();
+                m.cmp_imm(b, -1);
+                m.branch_if(NE, skip);
+                m.mov_imm(T1, int_min(size));
+                m.cmp(a, T1);
+                let l2 = self.panic_stub("attempt to divide with overflow", v.pos);
+                m.branch_if(EQ, l2);
+                m.bind(skip);
+            }
+            let aop = if op == crate::ssa::OP_DIV && signed {
+                DIV_S
+            } else if op == crate::ssa::OP_DIV {
+                DIV_U
+            } else if signed {
+                REM_S
+            } else {
+                REM_U
+            };
+            m.arith(aop, d, a, b);
+        } else if shift {
+            if checked {
+                m.cmp_imm(b, size * 8);
+                let l = self.panic_stub("attempt to shift with overflow", v.pos);
+                m.branch_if(GEU, l);
+            }
+            let aop = if op == crate::ssa::OP_SHL {
+                SHL
+            } else if signed {
+                SHR_S
+            } else {
+                SHR_U
+            };
+            m.arith(aop, d, a, b);
+        } else {
+            let aop = if op == crate::ssa::OP_AND {
+                AND
+            } else if op == crate::ssa::OP_OR {
+                OR
+            } else {
+                XOR
+            };
+            m.arith(aop, d, a, b);
+        }
+        if size < 8
+            && op != crate::ssa::OP_AND
+            && op != crate::ssa::OP_OR
+            && op != crate::ssa::OP_XOR
+            && !(op == crate::ssa::OP_SHR && !signed)
+        {
+            m.zero_ext(d, d, size);
+        }
+        self.ssa_out(v, d);
+    }
+}
+
+/// Whether arm64 code for v leaves the flags alone (no compares, checks or
+/// calls): loads, stores, addresses, moves and unchecked integer ops.
+fn keeps_flags_arm64(v: &crate::ssa::Value) -> bool {
+    let i = crate::ssa::op_info(v.op);
+    i & crate::ssa::I_KEEPS_FLAGS != 0
+        && (i & crate::ssa::I_CHECKED == 0 || v.aux_int & 1 == 0)
+        && !crate::ssa::is_float(v.ty)
+}

@@ -1,0 +1,327 @@
+//! The code made for each program besides its functions: the entry point,
+//! the scheduler's routines (the context switch, morestack, setjmp and
+//! longjmp, the stack overflow handler, ...), and a crate compiled alone's
+//! initializers.
+
+use crate::{
+    backend::{lower::*, machine::*},
+    resolve::Def,
+};
+
+/// The symbol of the initializer of crate name's statics (a crate compiled
+/// alone, docs/crates.md).
+pub fn crate_init_sym(name: &str) -> String {
+    `_navi_init_${name}`.to_string()
+}
+
+/// The function that initializes a crate's runtime statics (std::rt's),
+/// which the entry point calls before the scheduler starts.
+pub fn crate_init_rt_sym(name: &str) -> String {
+    `_navi_initrt_${name}`.to_string()
+}
+
+/// Whether static d is the runtime's (in std::rt): initialized before the
+/// scheduler starts, the others on the main green thread.
+fn early_static(d: &Def) -> bool {
+    crate::mir::inline::in_runtime(d)
+}
+
+/// The function that initializes static sym (a crate compiled alone).
+pub fn static_init_sym(sym: &str) -> String {
+    `${sym}.i`.to_string()
+}
+
+/// What a crate's initializer calls instead of the initialization of a
+/// static the program does not use (crate::merge).
+pub const INIT_NOP: &str = "_navi_init_nop";
+
+impl Gen {
+    /// Writes the C entry point: record the stack top, set the arguments,
+    /// start the scheduler, initialize the statics on the main green thread,
+    /// call main, exit 0.
+    pub(crate) fn gen_main(&mut self) {
+        let m = self.m;
+        m.begin();
+        let main = self.p.main.unwrap();
+        let mut ret_size = 32i64;
+        let mt = main.concrete(self.p.info, main.func.locals[0].ty);
+        let s = self.size_of(Some(mt));
+        if s > ret_size {
+            ret_size = s;
+        }
+        let frame = (ret_size + 15) & !15;
+        let wasm = self.tgt.wasm;
+        // (wasm: a navi function the run loop starts, wasmlink's run()
+        // having set SP and stored argc and argv.)
+        if wasm {
+            m.prologue(frame);
+        } else {
+            m.entry_prologue(frame);
+        }
+        // The G register (callee-saved in C: kept for our caller) points to
+        // a blank G record until the scheduler starts.
+        m.adr_sym(I1, &"_navi_saved_greg".to_string());
+        m.store(8, GREG, I1, 0);
+        m.adr_sym(GREG, &"_navi_g0boot".to_string());
+        m.adr_sym(I1, &"_navi_stack_top".to_string());
+        m.store(8, FP, I1, 0);
+        let main_loc = self.loc_at("<main>", 0, 0);
+        // Keep argc and argv for std::rt::native::set_args.
+        if !wasm {
+            m.entry_args();
+            m.load(8, V1, SP, 0);
+            m.adr_sym(I1, &"_navi_argc".to_string());
+            m.store(8, V1, I1, 0);
+            m.load(8, V1, SP, 8);
+            m.adr_sym(I1, &"_navi_argv".to_string());
+            m.store(8, V1, I1, 0);
+        }
+        // The runtime's statics (std::rt's) first: the scheduler and the
+        // collector use them.
+        for name in self.p.ext_inits.iter() {
+            m.adr_sym(LOC, &main_loc);
+            m.call(&crate_init_rt_sym(name.as_str()));
+        }
+        for d in self.p.statics.iter() {
+            if !early_static(*d) {
+                continue;
+            }
+            let inst = match self.p.static_init.get(&d.id) {
+                Some(i) => *i,
+                None => continue,
+            };
+            m.adr_sym(RET, &self.statics[&d.id]);
+            m.adr_sym(LOC, &main_loc);
+            m.mov_imm(CTX, 0);
+            m.call(&inst.grp().sym);
+        }
+        let set_args = self.p.runtime[&"set_args".to_string()];
+        m.adr_sym(I1, &"_navi_argc".to_string());
+        m.load(8, V1, I1, 0);
+        m.store(8, V1, SP, 0);
+        m.adr_sym(I1, &"_navi_argv".to_string());
+        m.load(8, V1, I1, 0);
+        m.store(8, V1, SP, 8);
+        m.addr_of(RET, SP, 16);
+        m.adr_sym(LOC, &main_loc);
+        m.mov_imm(CTX, 0);
+        m.call(&set_args.grp().sym);
+        // Create the main green thread and continue on its stack.
+        let init = self.p.runtime[&"sched_init".to_string()];
+        m.addr_of(RET, SP, 0);
+        m.adr_sym(LOC, &main_loc);
+        m.mov_imm(CTX, 0);
+        m.call(&init.grp().sym);
+        m.load(8, V1, SP, 0);
+        m.adr_sym(I1, &"_navi_os_sp".to_string());
+        m.mov(I2, SP);
+        m.store(8, I2, I1, 0);
+        m.mov(SP, V1);
+        m.add_imm(SP, -frame);
+        // The other statics, on the main green thread (as Go's package
+        // initializers: the arguments are set and the scheduler runs, so
+        // they may read the arguments, start threads and wait). Those of
+        // crates compiled separately first (they come before this one), then
+        // this one's.
+        for name in self.p.ext_inits.iter() {
+            m.adr_sym(LOC, &main_loc);
+            m.call(&crate_init_sym(name.as_str()));
+        }
+        for d in self.p.statics.iter() {
+            if early_static(*d) {
+                continue;
+            }
+            let inst = match self.p.static_init.get(&d.id) {
+                Some(i) => *i,
+                None => continue,
+            };
+            m.adr_sym(RET, &self.statics[&d.id]);
+            m.adr_sym(LOC, &main_loc);
+            m.mov_imm(CTX, 0);
+            m.call(&inst.grp().sym);
+        }
+        m.addr_of(RET, SP, 0);
+        m.adr_sym(LOC, &main_loc);
+        m.mov_imm(CTX, 0);
+        m.call(&main.grp().sym);
+        // The standard output's buffer goes out first (Rust's at exit).
+        let fl = self.p.runtime[&"exit_flush".to_string()];
+        m.addr_of(RET, SP, 0);
+        m.adr_sym(LOC, &main_loc);
+        m.mov_imm(CTX, 0);
+        m.call(&fl.grp().sym);
+        // The main G may finish on another OS thread: exit from here.
+        m.mov_imm(V1, 0);
+        m.store(8, V1, SP, 0);
+        let es = self.extern_sym("exit");
+        let mut a1 = Vec::new();
+        a1.push(int_arg());
+        m.call_c(es.as_str(), 0, &a1, false, false, false, 0);
+        m.trap();
+        let name = if wasm {
+            "_navi_entry".to_string()
+        } else {
+            `${self.tgt.c_prefix}main`.to_string()
+        };
+        self.emit_func(name.as_str(), true);
+    }
+
+    /// Writes the scheduler's routines: the context switch, the start of a
+    /// new green thread and the stack overflow handler.
+    pub(crate) fn gen_sched(&mut self) {
+        let m = self.m;
+        let rt_loc = self.loc_at("<runtime>", 0, 0);
+        let ms = self.p.runtime[&"morestack".to_string()];
+        m.begin();
+        m.morestack(ms.grp().sym.as_str(), rt_loc.as_str());
+        self.emit_func("_navi_morestack", false);
+
+        let mst = self.p.runtime[&"mstart".to_string()];
+        m.begin();
+        m.mstart(mst.grp().sym.as_str(), rt_loc.as_str());
+        self.emit_func("_navi_mstart", false);
+
+        m.begin();
+        m.poll_stub();
+        self.emit_func("_navi_poll", false);
+
+        m.begin();
+        m.swap_context();
+        self.emit_func("_navi_swapctx", false);
+
+        m.begin();
+        m.scan_heap();
+        self.emit_func("_navi_scanh", false);
+
+        m.begin();
+        m.scan_heap_bits();
+        self.emit_func("_navi_scanhb", false);
+
+        m.begin();
+        m.set_jmp();
+        self.emit_func("_navi_setjmp", false);
+
+        m.begin();
+        m.long_jmp();
+        self.emit_func("_navi_longjmp", false);
+
+        m.begin();
+        let gm = self.p.runtime[&"gmain".to_string()];
+        m.add_imm(SP, -32);
+        m.addr_of(RET, SP, 0);
+        let tl = self.loc_at("<thread>", 0, 0);
+        m.adr_sym(LOC, &tl);
+        m.mov_imm(CTX, 0);
+        m.call(&gm.grp().sym);
+        m.trap();
+        self.emit_func("_navi_gstart", false);
+
+        m.begin();
+        m.prologue(32);
+        let msg = "fatal error: stack overflow\n";
+        m.mov_imm(V1, 2);
+        m.store(8, V1, SP, 0);
+        let ms = self.str_sym(msg);
+        m.adr_sym(V1, &ms);
+        m.store(8, V1, SP, 8);
+        m.mov_imm(V1, msg.len() as i64);
+        m.store(8, V1, SP, 16);
+        let w = self.tgt.write.clone();
+        let ws = self.extern_sym(w.as_str());
+        let mut a3 = Vec::new();
+        a3.push(int_arg());
+        a3.push(int_arg());
+        a3.push(int_arg());
+        m.call_c(ws.as_str(), 0, &a3, false, false, false, 0);
+        m.mov_imm(V1, 2);
+        m.store(8, V1, SP, 0);
+        let es = self.extern_sym("exit");
+        let mut a1 = Vec::new();
+        a1.push(int_arg());
+        m.call_c(es.as_str(), 0, &a1, false, false, false, 0);
+        m.trap();
+        self.emit_func("_navi_overflow", false);
+    }
+
+    /// wasm: _navi_idle, which goes back to JS, and _navi_jscb, which runs
+    /// the Funcs JS calls from inside a call to JS (wasmlink's callback
+    /// export; docs/wasm.md).
+    pub(crate) fn gen_idle(&mut self) {
+        self.m.begin();
+        self.m.idle();
+        self.emit_func("_navi_idle", false);
+        let cb = self.p.runtime[&"js_callback".to_string()];
+        let loc = self.loc_at("<js>", 0, 0);
+        let m = self.m;
+        m.begin();
+        m.prologue(32);
+        m.addr_of(RET, SP, 0);
+        m.adr_sym(LOC, &loc);
+        m.mov_imm(CTX, 0);
+        m.call(&cb.grp().sym);
+        m.ret();
+        self.emit_func("_navi_jscb", true);
+    }
+
+    /// Writes _navi_rundefers(CTX = list head).
+    pub(crate) fn gen_run_defers(&mut self) {
+        self.m.begin();
+        self.m.run_defers();
+        self.emit_func("_navi_rundefers", false);
+    }
+
+    /// A crate compiled alone: the function that initializes its statics
+    /// (in order), which the program's entry point calls.
+    ///
+    /// Each static's initialization is a function of its own (static_init_sym)
+    /// the crate's initializer calls: the merging keeps it only if the
+    /// program uses the static (calling _navi_init_nop instead), as a
+    /// program compiled whole initializes only the statics it uses.
+    pub(crate) fn gen_crate_init(&mut self) {
+        let m = self.m;
+        let loc = self.loc_at("<init>", 0, 0);
+        let mut calls: Vec<String> = Vec::new();
+        let mut early: Vec<String> = Vec::new();
+        for d in self.p.statics.iter() {
+            let inst = match self.p.static_init.get(&d.id) {
+                Some(i) => *i,
+                None => continue,
+            };
+            let is_early = early_static(*d);
+            m.begin();
+            m.prologue(32);
+            m.adr_sym(RET, &self.statics[&d.id]);
+            m.adr_sym(LOC, &loc);
+            m.mov_imm(CTX, 0);
+            m.call(&inst.grp().sym);
+            m.ret();
+            let si = static_init_sym(self.statics[&d.id].as_str());
+            self.emit_func(si.as_str(), false);
+            if is_early {
+                early.push(si);
+            } else {
+                calls.push(si);
+            }
+        }
+        m.begin();
+        m.prologue(32);
+        m.ret();
+        self.emit_func(INIT_NOP, false);
+        m.begin();
+        m.prologue(32);
+        for si in calls.iter() {
+            m.call(si);
+        }
+        m.ret();
+        let sym = crate_init_sym(self.p.library.as_str());
+        self.emit_func(sym.as_str(), true);
+        m.begin();
+        m.prologue(32);
+        for si in early.iter() {
+            m.call(si);
+        }
+        m.ret();
+        let sym = crate_init_rt_sym(self.p.library.as_str());
+        self.emit_func(sym.as_str(), true);
+    }
+}

@@ -1,0 +1,418 @@
+//! Lowering in parallel: worker threads lower the functions (a FuncOut
+//! each, naming its strings and locations by index) and the main thread
+//! places them in the object in order (merge), so that the object does
+//! not depend on the threads; emit_func places a function made on the
+//! main thread.
+
+use std::{collections::HashMap, sync::mpmc::Sender};
+
+use crate::{
+    backend::{lower::*, machine::*},
+    codegen::Group,
+    layout,
+    mir::Func,
+    obj,
+    syntax::source::File,
+};
+
+/// A function lowered by a worker, waiting to be placed in the object. Its
+/// relocations name the strings and locations it uses as %S<i> and %L<i>
+/// (indexes into strs and locs): they get their symbols when the functions
+/// are merged in order, so the object does not depend on the threads.
+// A relocation of a worker's function: against symbol number id (numbered
+// before the workers started), else by name (strings, locations and the
+// rest get their numbers when merged).
+struct OutReloc {
+    off: u32,
+    kind: obj::RelocKind,
+    id: i64,
+    /// 1: the function's string ix, 2: its location ix (see FuncOut).
+    ph: u8,
+    ix: usize,
+    name: String,
+}
+
+pub(crate) struct FuncOut {
+    sym: String,
+    /// The prologue's offset in code (-1: none; see Code::frame).
+    frame: i64,
+    /// Where the register entry (sym.r) starts in code.
+    reg_off: i64,
+    /// Where the C entry (sym.c) starts in code (-1: none).
+    c_off: i64,
+    name: String,
+    code: Vec<u8>,
+    relocs: Vec<OutReloc>,
+    /// (offset in code, file, line) when recording DWARF.
+    lines: Vec<(u64, &File, u32)>,
+    /// The stack map (see stack_meta), with the calls' masks.
+    meta: Vec<u64>,
+    file: Option<&File>,
+    strs: Vec<Vec<u8>>,
+    locs: Vec<LocData>,
+    undef: Vec<String>,
+    /// (symbol, library) of the undefined symbols from #[link].
+    libs: Vec<(String, String)>,
+    errs: Vec<String>,
+    failed: bool,
+}
+
+/// A function to lower, in the order of the object.
+pub(crate) struct Job {
+    pub(crate) grp: &mut Group,
+    pub(crate) f: &mut Func,
+    pub(crate) sym: String,
+}
+
+// The runtime symbols generated code refers to by name.
+pub(crate) const RUNTIME_SYMS: [&str; 20] = [
+    "_navi_argc",
+    "_navi_argv",
+    "_navi_data_end",
+    "_navi_data_start",
+    "_navi_g0boot",
+    "_navi_gc_marking",
+    "_navi_gstart",
+    "_navi_longjmp",
+    "_navi_morestack",
+    "_navi_mstart",
+    "_navi_os_sp",
+    "_navi_overflow",
+    "_navi_rundefers",
+    "_navi_saved_greg",
+    "_navi_scanh",
+    "_navi_setjmp",
+    "_navi_stack_lo",
+    "_navi_stack_top",
+    "_navi_swapctx",
+    "_navi_tls_key",
+];
+
+// The functions a worker takes at a time.
+pub(crate) const CHUNK: usize = 4;
+
+// Lowers jobs, CHUNK at a time, until none is left.
+pub(crate) fn run_jobs(
+    w: &mut Gen,
+    jobs: &mut Vec<Job>,
+    order: &Vec<usize>,
+    next: &std::sync::atomic::AtomicUsize,
+    tx: Sender<Vec<(usize, &mut FuncOut)>>,
+) {
+    loop {
+        let start = next.fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
+        if start >= jobs.len() {
+            return;
+        }
+        let mut k = start;
+        let mut done: Vec<(usize, &mut FuncOut)> = Vec::new();
+        while k < start + CHUNK && k < jobs.len() {
+            let j = order[k];
+            let job = &mut jobs[j];
+            w.gen_func(job.grp, job.f, job.sym.clone());
+            done.push((j, w.outs.pop().unwrap()));
+            k += 1;
+        }
+        let _ = tx.send(done);
+    }
+}
+
+// %S<k> (1, k) or %L<k> (2, k); (0, 0) for a symbol.
+fn placeholder_index(s: &String) -> (u8, usize) {
+    let b = s.as_bytes();
+    if b.len() < 3 || b[0] != b'%' {
+        return (0, 0);
+    }
+    let mut k = 0usize;
+    let mut i = 2;
+    while i < b.len() {
+        k = k * 10 + (b[i] - b'0') as usize;
+        i += 1;
+    }
+    (if b[1] == b'S' { 1 } else { 2 }, k)
+}
+
+impl Gen {
+    /// A generator for a worker thread (sharing the plan, the statics and
+    /// the closure symbols, read only).
+    pub(crate) fn worker_gen(
+        &mut self,
+        m: &mut dyn Machine,
+        arch: &str,
+        ids: HashMap<String, u32>,
+    ) -> &mut Gen {
+        let w = new_gen(
+            self.p,
+            arch,
+            m,
+            self.tgt.clone(),
+            self.dwarf,
+            self.lock,
+            self.loc_ty,
+        );
+        w.worker = true;
+        // Its own layouts (the type context and the type checker's queries
+        // are safe to share while ctx.shared() is set).
+        w.lay = layout::new_computer(self.p.info);
+        w.statics = self.statics;
+        w.closure = self.closure;
+        // The symbol numbers before any function is placed (the main
+        // thread numbers more while the workers run).
+        w.main_ids = ids;
+        w
+    }
+
+    /// Places a worker's function in the text section.
+    pub(crate) fn merge(&mut self, out: &mut FuncOut) {
+        for e in out.errs.iter() {
+            self.errorf(e.clone());
+        }
+        if out.failed {
+            return;
+        }
+        // Each string and location of the function gets its symbol number
+        // once; relocations refer to them by index.
+        let mut strs: Vec<u32> = Vec::new();
+        for s in out.strs.iter() {
+            let id = match self.str_ids.get(s) {
+                Some(i) => *i,
+                None => {
+                    let sym = self.p.str_sym(s);
+                    let i = self.o.id_s(&sym);
+                    self.str_ids.insert(s.clone(), i);
+                    i
+                }
+            };
+            strs.push(id);
+        }
+        let mut locs: Vec<u32> = Vec::new();
+        for l in out.locs.iter() {
+            let id = match self.loc_ids.get(&l.sym) {
+                Some(i) => *i,
+                None => {
+                    let sym = self.loc_at(l.file.as_str(), l.line, l.col);
+                    let i = self.o.id_s(&sym);
+                    self.loc_ids.insert(l.sym.clone(), i);
+                    i
+                }
+            };
+            locs.push(id);
+        }
+        for u in out.undef.iter() {
+            self.o.undefined(u.as_str());
+        }
+        for l in out.libs.iter() {
+            self.o.import_from(l.0.as_str(), l.1.as_str());
+        }
+        let align = if self.o.arch == "amd64" {
+            16
+        } else if self.o.arch == "wasm32" {
+            1
+        } else {
+            4
+        };
+        let off = self.o.define(out.sym.as_str(), obj::TEXT, align, false);
+        let rsym = `${out.sym}.r`.to_string();
+        self.o
+            .define_at(rsym.as_str(), obj::TEXT, off + out.reg_off as u64, false);
+        if out.c_off >= 0 {
+            let csym = `${out.sym}.c`.to_string();
+            self.o
+                .define_at(csym.as_str(), obj::TEXT, off + out.c_off as u64, false);
+        }
+        self.o.append(obj::TEXT, out.code.as_slice());
+        if out.frame >= 0 {
+            self.o
+                .frames
+                .push((off, out.code.len() as u64, out.frame as u64));
+        }
+        if out.meta.len() > 0 {
+            let mo = self.fmeta.len() as u64;
+            for w in out.meta.iter() {
+                let mut b = 0;
+                while b < 8 {
+                    self.fmeta.push((*w >> (8 * b) as u32) as u8);
+                    b += 1;
+                }
+            }
+            self.ftab.push((off, out.code.len() as u64, mo));
+        }
+        if self.dwarf {
+            self.o.funcs.push(obj::FuncRange {
+                name: out.name.clone(),
+                off,
+                size: out.code.len() as u64,
+            });
+            for (o, f, line) in out.lines.iter() {
+                let fi = self.o.file_id(&f.name);
+                self.o.lines.push(obj::Line {
+                    off: off + *o,
+                    file: fi,
+                    line: *line,
+                });
+            }
+        }
+        for r in out.relocs.iter() {
+            let id = if r.id >= 0 {
+                r.id as u32
+            } else if r.ph == 1 {
+                strs[r.ix]
+            } else if r.ph == 2 {
+                locs[r.ix]
+            } else {
+                self.o.id_s(&r.name)
+            };
+            self.o.reloc_id(obj::TEXT, off as u32 + r.off, r.kind, id);
+        }
+    }
+
+    /// A worker's emit_func: the function goes to outs.
+    fn emit_out(&mut self, sym: &str) {
+        let c = self.m.finish();
+        let name = if self.cur_name.len() > 0 {
+            self.cur_name.clone()
+        } else {
+            sym.to_string()
+        };
+        // (The names are shared with the machine's relocations.)
+        let mut relocs: Vec<OutReloc> = Vec::with_capacity(c.relocs.len());
+        for r in c.relocs.iter() {
+            let (ph, ix) = placeholder_index(&r.sym);
+            if ph > 0 {
+                relocs.push(OutReloc {
+                    off: r.off,
+                    kind: r.kind,
+                    id: -1,
+                    ph,
+                    ix,
+                    name: r.sym,
+                });
+                continue;
+            }
+            let id = match self.main_ids.get(&r.sym) {
+                Some(i) => *i as i64,
+                None => -1,
+            };
+            relocs.push(OutReloc {
+                off: r.off,
+                kind: r.kind,
+                id,
+                ph: 0,
+                ix: 0,
+                name: r.sym,
+            });
+        }
+        let meta = self.finish_meta(&c.calls);
+        let reg_off = self.cur_reg_off;
+        self.cur_reg_off = 0;
+        let c_off = self.cur_c_off;
+        self.cur_c_off = -1;
+        let out = &mut FuncOut {
+            sym: sym.to_string(),
+            frame: c.frame,
+            reg_off,
+            c_off,
+            name,
+            code: c.code,
+            relocs,
+            lines: Vec::new(),
+            meta,
+            file: self.cur_file,
+            strs: self.fstrs,
+            locs: self.flocs,
+            undef: self.fundef,
+            libs: self.flibs,
+            errs: self.errs,
+            failed: false,
+        };
+        if c.err.len() > 0 {
+            out.errs.push(`${sym}: ${c.err}`.to_string());
+            out.failed = true;
+        }
+        if self.dwarf {
+            for (o, f, pos) in self.cur_lines.iter() {
+                out.lines.push((*o as u64, *f, f.line_of(*pos)));
+            }
+        }
+        self.cur_lines = Vec::new();
+        self.cur_file = None;
+        self.cur_name = String::new();
+        self.fstrs = Vec::new();
+        self.fstr_ix = HashMap::new();
+        self.flocs = Vec::new();
+        self.floc_ix = HashMap::new();
+        self.floc_pos = HashMap::new();
+        self.fundef = Vec::new();
+        self.flibs = Vec::new();
+        self.errs = Vec::new();
+        self.outs.push(out);
+    }
+
+    /// Places the machine's current function in the text section.
+    pub(crate) fn emit_func(&mut self, sym: &str, global: bool) {
+        if self.worker {
+            self.emit_out(sym);
+            return;
+        }
+        let c = self.m.finish();
+        if c.err.len() > 0 {
+            self.errorf(`${sym}: ${c.err}`.to_string());
+            return;
+        }
+        let align = if self.o.arch == "amd64" {
+            16
+        } else if self.o.arch == "wasm32" {
+            1
+        } else {
+            4
+        };
+        let off = self.o.define(sym, obj::TEXT, align, global);
+        let rsym = `${sym}.r`.to_string();
+        self.o.define_at(
+            rsym.as_str(),
+            obj::TEXT,
+            off + self.cur_reg_off as u64,
+            false,
+        );
+        self.cur_reg_off = 0;
+        if self.cur_c_off >= 0 {
+            let csym = `${sym}.c`.to_string();
+            self.o
+                .define_at(csym.as_str(), obj::TEXT, off + self.cur_c_off as u64, false);
+            self.cur_c_off = -1;
+        }
+        self.o.append(obj::TEXT, c.code.as_slice());
+        if c.frame >= 0 {
+            self.o
+                .frames
+                .push((off, c.code.len() as u64, c.frame as u64));
+        }
+        if self.dwarf {
+            let name = if self.cur_name.len() > 0 {
+                self.cur_name.clone()
+            } else {
+                sym.to_string()
+            };
+            self.o.funcs.push(obj::FuncRange {
+                name,
+                off,
+                size: c.code.len() as u64,
+            });
+            for (o, f, pos) in self.cur_lines.iter() {
+                let fi = self.o.file_id(&f.name);
+                self.o.lines.push(obj::Line {
+                    off: off + *o as u64,
+                    file: fi,
+                    line: f.line_of(*pos),
+                });
+            }
+            self.cur_lines = Vec::new();
+            self.cur_file = None;
+            self.cur_name = String::new();
+        }
+        for r in c.relocs.iter() {
+            self.o
+                .reloc(obj::TEXT, off as u32 + r.off, r.kind, r.sym.as_str());
+        }
+    }
+}

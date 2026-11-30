@@ -1,0 +1,743 @@
+//! The older helpers on MIR places and operands (see lower): addresses,
+//! loads and stores of operands, copies, allocations and runtime calls,
+//! enum tags, the write barrier, closures, panics and caller locations.
+
+use crate::{
+    backend::{fngen::*, frame::*, lower::*, machine::*},
+    codegen, layout,
+    mir::{self, Const, Func, Operand, Place},
+    syntax::source::{File, Pos},
+    types::{self, Type},
+};
+
+impl FnGen {
+    pub fn field_of(&mut self, ty: &Type, variant: i64, field: usize) -> (i64, &Type) {
+        let l = self.g.lay_of(ty);
+        if ty.kind == types::K_TUPLE {
+            return (l.fields[field], ty.elems[field]);
+        }
+        if ty.kind == types::K_ADT {
+            if variant >= 0 {
+                let ft = self.g.field_types(ty, variant)[field];
+                return (l.variants[variant as usize][field], self.reveal(ft));
+            }
+            let ft = self.g.field_types(ty, -1)[field];
+            return (l.fields[field], self.reveal(ft));
+        }
+        self.g.errorf(`${self.f.name}: field of ${ty}`.to_string());
+        (0, ty)
+    }
+
+    pub fn reveal(&mut self, t: &Type) -> &Type {
+        if t.kind == types::K_OPAQUE {
+            if let Some(h) = self.g.hidden_of(t) {
+                return self.conc(h);
+            }
+        }
+        t
+    }
+
+    /// The type of a place (no code).
+    pub fn place_type(&mut self, pl: &Place) -> &Type {
+        let mut ty = self.ltypes[pl.local];
+        let mut variant = -1i64;
+        for pr in pl.proj.iter() {
+            match pr.kind {
+                mir::P_DEREF => {
+                    ty = self.reveal(ty.el());
+                    variant = -1;
+                }
+                mir::P_DOWNCAST => {
+                    variant = pr.variant as i64;
+                }
+                mir::P_FIELD => {
+                    let (_, ft) = self.field_of(ty, variant, pr.field);
+                    ty = ft;
+                    variant = -1;
+                }
+                _ => {
+                    ty = self.reveal(ty.el());
+                }
+            }
+        }
+        ty
+    }
+
+    /// The address of a place as base register plus offset (base is FP or
+    /// RA), and its type; the metadata of an unsized place is left in RM.
+    /// Clobbers RA, I1, I2.
+    fn place_addr(&mut self, pl: &Place) -> (Reg, i64, &Type) {
+        let m = self.m;
+        let mut base = FP;
+        let mut off = self.loff[pl.local];
+        let mut ty = self.ltypes[pl.local];
+        let mut variant = -1i64;
+        let mut pi = 0;
+        for pr in pl.proj.iter() {
+            pi += 1;
+            // The metadata of an unsized place (in RM) is needed only where
+            // the place ends.
+            let last = pi == pl.proj.len();
+            match pr.kind {
+                mir::P_DEREF => {
+                    let elem = self.reveal(ty.el());
+                    if layout::is_fat(elem) && last {
+                        m.load(8, RM, base, off + 8);
+                    }
+                    m.load(8, RA, base, off);
+                    base = RA;
+                    off = 0;
+                    ty = elem;
+                    variant = -1;
+                }
+                mir::P_DOWNCAST => {
+                    variant = pr.variant as i64;
+                }
+                mir::P_FIELD => {
+                    let (foff, ft) = self.field_of(ty, variant, pr.field);
+                    ty = ft;
+                    variant = -1;
+                    off += foff;
+                }
+                _ => {
+                    let elem = self.reveal(ty.el());
+                    // A register base is used as is.
+                    let b = if off == 0 && base != FP {
+                        base
+                    } else {
+                        self.materialize(base, off);
+                        RA
+                    };
+                    m.load(8, I1, FP, self.loff[pr.index]);
+                    let ix = I1;
+                    let es = self.size(elem);
+                    if es == 1 || es == 2 || es == 4 || es == 8 {
+                        m.add_scaled(
+                            RA,
+                            b,
+                            ix,
+                            if es == 1 {
+                                0
+                            } else if es == 2 {
+                                1
+                            } else if es == 4 {
+                                2
+                            } else {
+                                3
+                            },
+                        );
+                    } else {
+                        m.mov_imm(I2, es);
+                        m.mul_add(RA, ix, I2, b);
+                    }
+                    base = RA;
+                    off = 0;
+                    ty = elem;
+                }
+            }
+        }
+        (base, off, ty)
+    }
+
+    /// Sets RA to base + off.
+    fn materialize(&mut self, base: Reg, off: i64) {
+        if base == RA {
+            if off != 0 {
+                self.m.add_imm(RA, off);
+            }
+        } else {
+            self.m.addr_of(RA, base, off);
+        }
+    }
+
+    // --- Operands ------------------------------------------------------------
+
+    pub fn operand_type(&mut self, op: &Operand) -> &Type {
+        if op.is_copy() {
+            return self.place_type(op.place());
+        }
+        self.conc(op.constant().ty.unwrap())
+    }
+
+    /// The size of a scalar used in arithmetic.
+    pub(crate) fn scalar_size(&self, t: &Type) -> i64 {
+        match t.kind {
+            types::K_INT => layout::int_size(t.int),
+            types::K_BOOL => 1,
+            types::K_CHAR => 4,
+            types::K_FLOAT => {
+                if t.f64 {
+                    8
+                } else {
+                    4
+                }
+            }
+            _ => 8,
+        }
+    }
+
+    /// Loads a value of at most 8 bytes, zero-extended, into r (fat values:
+    /// their first word). Clobbers RA, RM, I1, I2 (and T1 for function
+    /// constants).
+    pub(crate) fn load_scalar(&mut self, op: &Operand, r: Reg) -> Option<&Type> {
+        let m = self.m;
+        if op.is_copy() {
+            let (b, o, ty) = self.place_addr(op.place());
+            let mut size = self.size(ty);
+            if size > 8 {
+                size = 8;
+            }
+            match size {
+                0 => {
+                    m.mov_imm(r, 0);
+                }
+                1 | 2 | 4 | 8 => {
+                    m.load(size, r, b, o);
+                }
+                _ => {
+                    self.g
+                        .errorf(`${self.f.name}: scalar load of ${size} bytes`.to_string());
+                }
+            }
+            return Some(ty);
+        }
+        let c = op.constant();
+        let ty = self.conc_opt(c.ty);
+        let k = c.kind;
+        match k {
+            mir::C_INT | mir::C_CHAR | mir::C_BOOL => {
+                let mut v = c.int;
+                if let Some(t) = ty {
+                    if t.kind == types::K_INT && !types::int_signed(t.int) {
+                        let s = layout::int_size(t.int);
+                        if s < 8 {
+                            v = v & ((1i64 << (8 * s) as u32) - 1);
+                        }
+                    }
+                }
+                m.mov_imm(r, v);
+            }
+            mir::C_FLOAT => {
+                let f64_ = match ty {
+                    Some(t) => t.f64,
+                    None => true,
+                };
+                if f64_ {
+                    m.mov_imm(r, c.float.to_bits() as i64);
+                } else {
+                    m.mov_imm(r, (c.float as f32).to_bits() as i64);
+                }
+            }
+            mir::C_STATIC => {
+                let s = self.g.statics[&c.static_def.unwrap().id].clone();
+                m.adr_sym(r, &s);
+            }
+            mir::C_STR | mir::C_BYTES => {
+                let s = self.g.str_bytes(&c.bytes);
+                m.adr_sym(r, &s);
+            }
+            mir::C_FN => {
+                self.fn_value(c, r, T1);
+            }
+            mir::C_PARAM => {
+                let v = self.conc(c.param.unwrap());
+                if v.kind != types::K_CONST {
+                    self.g
+                        .errorf(`${self.f.name}: const parameter without a value`.to_string());
+                }
+                m.mov_imm(r, v.len);
+            }
+            _ => {
+                m.mov_imm(r, 0);
+            }
+        }
+        ty
+    }
+
+    /// A scalar operand loaded into scratch (returned).
+    pub(crate) fn opreg(&mut self, op: &Operand, scratch: Reg) -> Reg {
+        self.load_scalar(op, scratch);
+        scratch
+    }
+
+    /// Loads a value of 1, 2, 4, 8 or 16 bytes into V1 (and V2).
+    pub(crate) fn load_val(&mut self, op: &Operand, size: i64) {
+        let m = self.m;
+        if size <= 8 {
+            self.load_scalar(op, V1);
+            return;
+        }
+        if op.is_copy() {
+            let (b, o, _) = self.place_addr(op.place());
+            m.load(8, V1, b, o);
+            m.load(8, V2, b, o + 8);
+            return;
+        }
+        let c = op.constant();
+        match c.kind {
+            mir::C_STR | mir::C_BYTES => {
+                let s = self.g.str_bytes(&c.bytes);
+                m.adr_sym(V1, &s);
+                m.mov_imm(V2, c.bytes.len() as i64);
+            }
+            mir::C_FN => {
+                self.fn_value(c, V1, V2);
+            }
+            mir::C_INT => {
+                // A 128-bit integer: int holds the low word (literals are at
+                // most u64::MAX); bytes, if set, the high word.
+                m.mov_imm(V1, c.int);
+                let mut h = 0i64;
+                if c.bytes.len() == 8 {
+                    let mut i = 8;
+                    while i > 0 {
+                        i -= 1;
+                        h = h << 8 | c.bytes[i] as i64;
+                    }
+                }
+                m.mov_imm(V2, h);
+            }
+            _ => {
+                m.mov_imm(V1, 0);
+                m.mov_imm(V2, 0);
+            }
+        }
+    }
+
+    /// Materializes a function constant as (code, ctx).
+    pub(crate) fn fn_value(&mut self, c: &Const, code: Reg, ctx: Reg) {
+        let m = self.m;
+        let t = self.g.p.site_target(self.inst, c);
+        match t.kind {
+            codegen::T_INST => {
+                let i = t.inst.unwrap();
+                if c_entry(Some(t.def)) {
+                    // A C function pointer: its C entry.
+                    let cs = i.grp().csym.clone();
+                    m.adr_sym(code, &cs);
+                    m.mov_imm(ctx, 0);
+                    return;
+                }
+                m.adr_sym(code, &i.grp().sym);
+                m.mov_imm(ctx, 0);
+            }
+            codegen::T_INTRINSIC => {
+                if t.intrinsic == "extern" {
+                    let s = self.g.extern_def_sym(t.def);
+                    m.adr_sym(code, &s);
+                    m.mov_imm(ctx, 0);
+                    return;
+                }
+                self.g
+                    .errorf(`${self.f.name}: intrinsic ${t.intrinsic} used as a value`.to_string());
+            }
+            _ => {
+                self.g.errorf(
+                    `${self.f.name}: dynamic method ${t.def.name} used as a value`.to_string(),
+                );
+            }
+        }
+    }
+
+    /// Writes an operand to [dst + off]; dst must be BASE, FP or SP.
+    /// Clobbers RA, RM, V1, V2, T1, I1, I2.
+    pub(crate) fn store_operand(&mut self, op: &Operand, dst: Reg, off: i64) {
+        let m = self.m;
+        let ty = self.operand_type(op);
+        let mut size = self.size(ty);
+        if !op.is_copy()
+            && op.constant().kind == mir::C_FN
+            && ty.kind == types::K_FN
+            && ty.abi == "C"
+        {
+            size = 8;
+        }
+        if size == 0 {
+            return;
+        }
+        if op.is_copy() {
+            let (b, o, _) = self.place_addr(op.place());
+            self.copy_mem(dst, off, b, o, size);
+            return;
+        }
+        let ck = op.constant().kind;
+        if ck == mir::C_ZERO || ck == mir::C_UNIT {
+            self.zero_mem(dst, off, size);
+            return;
+        }
+        match size {
+            1 | 2 | 4 | 8 => {
+                self.load_scalar(op, V1);
+                m.store(size, V1, dst, off);
+            }
+            16 => {
+                self.load_val(op, 16);
+                m.store(8, V1, dst, off);
+                m.store(8, V2, dst, off + 8);
+            }
+            _ => {
+                self.g
+                    .errorf(`${self.f.name}: constant of ${size} bytes`.to_string());
+            }
+        }
+    }
+
+    /// Copies size bytes; clobbers V2, T1, I1, I2.
+    pub(crate) fn copy_mem(&mut self, dst: Reg, d_off: i64, src: Reg, s_off: i64, size: i64) {
+        if size > 256 {
+            self.m.addr_of(I1, src, s_off);
+            self.m.addr_of(I2, dst, d_off);
+            self.m.copy_words(I2, I1, size / 8);
+            self.copy_small(I2, 0, I1, 0, size % 8);
+            return;
+        }
+        self.copy_small(dst, d_off, src, s_off, size);
+    }
+
+    fn copy_small(&mut self, dst: Reg, d_off: i64, src: Reg, s_off: i64, size: i64) {
+        let mut pos = 0i64;
+        for chunk in [8i64, 4, 2, 1].iter() {
+            while size - pos >= *chunk {
+                self.m.load(*chunk, T1, src, s_off + pos);
+                self.m.store(*chunk, T1, dst, d_off + pos);
+                pos += *chunk;
+            }
+        }
+    }
+
+    pub(crate) fn zero_mem(&mut self, dst: Reg, off: i64, size: i64) {
+        let mut pos = 0i64;
+        for chunk in [8i64, 4, 2, 1].iter() {
+            while size - pos >= *chunk {
+                self.m.store_zero(*chunk, dst, off + pos);
+                pos += *chunk;
+            }
+        }
+    }
+
+    // --- Statements ----------------------------------------------------------
+
+    /// Records that the code from here on comes from pos (for DWARF).
+    pub(crate) fn note_line(&mut self, pos: Pos) {
+        if pos <= 0 {
+            return;
+        }
+        let (file, p) = self.f.file_pos(pos);
+        let fl = match file {
+            Some(fl) => fl,
+            None => return,
+        };
+        let off = self.m.offset();
+        let mut ls = self.g.cur_lines;
+        if ls.len() > 0 && ls[ls.len() - 1].0 == off {
+            ls[ls.len() - 1] = (off, fl, p);
+            return;
+        }
+        ls.push((off, fl, p));
+    }
+
+    /// The pointer words of a t for the collector: (mask, words), word k a
+    /// pointer if bit k of mask is set; (0, words): none; (all ones, 0):
+    /// unknown or over 64 words (ptr_bitmap).
+    pub fn ptr_mask(&mut self, t: &Type) -> (i64, i64) {
+        if t.kind == types::K_NEVER {
+            return (0, 1);
+        }
+        let l = self.g.lay_of(t);
+        let words = (l.size + 7) / 8;
+        if l.ptrs.len() == 0 {
+            return (0, if words == 0 { 1 } else { words });
+        }
+        if words > 64 || l.unsized {
+            return (-1, 0);
+        }
+        let mut mask = 0i64;
+        for o in l.ptrs.iter() {
+            mask = mask | (1i64 << (*o / 8) as u32);
+        }
+        (mask, words)
+    }
+
+    /// The pointer words of a t over 64 words with pointers: a symbol of
+    /// bytes, bit k of byte j set if word 8j+k is a pointer, and the words
+    /// (the collector takes them for mask and tw: tw over 64 means mask is
+    /// such a bitmap's address).
+    pub fn ptr_bitmap(&mut self, t: &Type) -> Option<(String, i64)> {
+        if t.kind == types::K_NEVER {
+            return None;
+        }
+        let l = self.g.lay_of(t);
+        let words = (l.size + 7) / 8;
+        if words <= 64 || l.unsized || l.ptrs.len() == 0 {
+            return None;
+        }
+        let mut b: Vec<u8> = Vec::new();
+        let mut k = 0;
+        while k < (words + 7) / 8 {
+            b.push(0);
+            k += 1;
+        }
+        for o in l.ptrs.iter() {
+            let w = *o / 8;
+            b[(w / 8) as usize] = b[(w / 8) as usize] | (1u8 << (w % 8) as u32);
+        }
+        Some((self.g.str_bytes(&b), words))
+    }
+
+    /// Calls gc_alloc_typed(size in V1, mask, words): an object whose
+    /// pointer words the collector knows.
+    pub(crate) fn call_alloc_typed(&mut self, mask: i64, words: i64) {
+        self.call_alloc_with("gc_alloc_typed", mask, words);
+    }
+
+    /// The same with the address of a pointer bitmap (ptr_bitmap) for mask.
+    pub(crate) fn call_alloc_bitmap(&mut self, entry: &str, sym: &String, words: i64) {
+        let m = self.m;
+        m.store(8, V1, SP, 0);
+        m.adr_sym(V1, sym);
+        m.store(8, V1, SP, 8);
+        m.mov_imm(V1, words);
+        m.store(8, V1, SP, 16);
+        self.call_runtime(entry);
+    }
+
+    pub(crate) fn call_alloc_with(&mut self, entry: &str, mask: i64, words: i64) {
+        let m = self.m;
+        m.store(8, V1, SP, 0);
+        m.mov_imm(V1, mask);
+        m.store(8, V1, SP, 8);
+        m.mov_imm(V1, words);
+        m.store(8, V1, SP, 16);
+        self.call_runtime(entry);
+    }
+
+    /// Calls std::rt::native::gc_alloc(size, noscan); the pointer is left in
+    /// the result buffer.
+    pub(crate) fn call_alloc(&mut self, size: i64, noscan: bool) {
+        let m = self.m;
+        m.mov_imm(V1, size);
+        m.store(8, V1, SP, 0);
+        if noscan {
+            m.mov_imm(V1, 1);
+            m.store(1, V1, SP, 8);
+        } else {
+            m.store_zero(1, SP, 8);
+        }
+        self.call_runtime("gc_alloc");
+    }
+
+    /// Whether values of t hold no pointers.
+    pub fn noscan(&mut self, t: &Type) -> bool {
+        if t.kind == types::K_NEVER {
+            return true;
+        }
+        self.g.lay_of(t).ptrs.len() == 0
+    }
+
+    pub(crate) fn call_runtime(&mut self, name: &str) {
+        let m = self.m;
+        let inst = self.g.p.runtime[&name.to_string()];
+        m.addr_of(RET, FP, self.res_off);
+        let l = self.g.loc_at("<runtime>", 0, 0);
+        m.adr_sym(LOC, &l);
+        m.mov_imm(CTX, 0);
+        m.call(&inst.grp().sym);
+    }
+
+    pub(crate) fn write_tag(&mut self, base: Reg, ty: &Type, variant: usize) {
+        let m = self.m;
+        let l = self.g.lay_of(ty);
+        match l.tag {
+            layout::TAG_INT => {
+                let d = self.g.p.info.adts[&ty.d().id].variants[variant].discr;
+                m.mov_imm(V1, d);
+                m.store(l.tag_size, V1, base, l.tag_off);
+            }
+            layout::TAG_NICHE => {
+                if variant == l.niche_variant {
+                    m.store_zero(8, base, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Leaves the variant index of the enum at RA in V1.
+    pub(crate) fn read_variant(&mut self, ty: &Type) {
+        let m = self.m;
+        let l = self.g.lay_of(ty);
+        match l.tag {
+            layout::TAG_INT => {
+                m.load(l.tag_size, V1, RA, l.tag_off);
+                let vs = self.g.p.info.adts[&ty.d().id].variants;
+                let mut identity = true;
+                let mut i = 0;
+                while i < vs.len() {
+                    if vs[i].discr != i as i64 {
+                        identity = false;
+                    }
+                    i += 1;
+                }
+                if identity {
+                    return;
+                }
+                let mask: u64 = if l.tag_size < 8 {
+                    (1u64 << (8 * l.tag_size) as u32) - 1
+                } else {
+                    0xFFFFFFFFFFFFFFFF
+                };
+                m.mov_imm(V2, 0);
+                i = 0;
+                while i < vs.len() {
+                    m.mov_imm(T1, ((vs[i].discr as u64) & mask) as i64);
+                    m.cmp(V1, T1);
+                    m.mov_imm(I1, i as i64);
+                    m.select_reg(V2, I1, V2, EQ);
+                    i += 1;
+                }
+                m.mov(V1, V2);
+            }
+            layout::TAG_NICHE => {
+                m.load(8, V1, RA, 0);
+                m.cmp_imm(V1, 0);
+                if l.niche_variant == 0 {
+                    m.set_cond(V1, NE);
+                } else {
+                    m.set_cond(V1, EQ);
+                }
+            }
+            _ => {
+                m.mov_imm(V1, 0);
+            }
+        }
+    }
+
+    /// While a mark runs, shades the pointers in the size bytes at RA (the
+    /// runtime's gc_wb; the G does not stop until it is done).
+    pub(crate) fn write_barrier(&mut self, size: i64) {
+        let m = self.m;
+        let skip = m.new_label();
+        m.load_sym(I1, &self.g.sym_marking);
+        m.branch_zero(I1, skip);
+        m.load(8, I1, GREG, RT_ABI.g_nopreempt);
+        m.add_imm(I1, 1);
+        m.store(8, I1, GREG, RT_ABI.g_nopreempt);
+        m.store(8, RA, SP, 0);
+        m.mov_imm(V1, size);
+        m.store(8, V1, SP, 8);
+        self.call_runtime("gc_wb");
+        m.bind(skip);
+    }
+
+    // A closure value (code in V1, environment in V2): ops[0] is the
+    // environment's address (a local tuple, in the frame or a heap cell:
+    // an unused word (it held a dictionary: docs/mono.md), then the
+    // captures, docs/closures.md).
+    pub(crate) fn closure(&mut self, ops: &Vec<Operand>, cf: &Func) {
+        let m = self.m;
+        self.load_scalar(&ops[0], BASE);
+        m.store_zero(8, BASE, 0);
+        let s = self.g.closure_sym(self.grp, cf);
+        m.adr_sym(V1, &s);
+        m.addr_of(V2, BASE, 8);
+    }
+
+    // --- Arithmetic ----------------------------------------------------------
+
+    pub(crate) fn panic_stub(&mut self, msg: &str, pos: Pos) -> Label {
+        let key = `${msg}@${pos}`.to_string();
+        if let Some(l) = self.stubs.get(&key) {
+            return *l;
+        }
+        let l = self.m.new_label();
+        self.stubs.insert(key, l);
+        self.stub_list.push(Stub::Panic {
+            label: l,
+            msg: msg.to_string(),
+            pos,
+        });
+        l
+    }
+
+    /// Calls panic_raw(msg, file, line, col). Compiler-generated impls
+    /// report their caller's location.
+    pub(crate) fn call_panic(&mut self, msg: &str, pos: Pos) {
+        let m = self.m;
+        let ms = self.g.str_sym(msg);
+        m.adr_sym(V1, &ms);
+        m.store(8, V1, SP, 0);
+        m.mov_imm(V1, msg.len() as i64);
+        m.store(8, V1, SP, 8);
+        if self.f.shim {
+            self.store_caller_loc(16);
+        } else {
+            match self.f.file_pos(pos) {
+                (Some(file), p) => self.store_file_pos(16, file, p),
+                (None, _) => self.store_file_line(16, "<unknown>", 0, 0),
+            }
+        }
+        self.call_runtime("panic_raw");
+        m.trap();
+    }
+
+    /// Writes the received caller location as (file, line, col) arguments
+    /// at sp+off.
+    fn store_caller_loc(&mut self, off: i64) {
+        let m = self.m;
+        let lt = self.g.loc_ty;
+        let ll = self.g.lay_of(lt);
+        m.load(8, BASE, FP, SLOT_LOC);
+        m.load(8, V1, BASE, ll.fields[0]);
+        m.store(8, V1, SP, off);
+        m.load(8, V1, BASE, ll.fields[0] + 8);
+        m.store(8, V1, SP, off + 8);
+        m.load(4, V1, BASE, ll.fields[1]);
+        m.store(4, V1, SP, off + 16);
+        m.load(4, V1, BASE, ll.fields[2]);
+        m.store(4, V1, SP, off + 24);
+    }
+
+    // store_file_line for a position in file.
+    pub(crate) fn store_file_pos(&mut self, off: i64, file: &File, pos: Pos) {
+        if file.has_directives() {
+            let p = file.position(pos);
+            self.store_file_line(off, p.file.as_str(), p.line as i64, p.col as i64);
+            return;
+        }
+        let m = self.m;
+        let (line, col) = file.line_col(pos);
+        let fs = self.g.file_name_sym(&file.name);
+        m.adr_sym(V1, &fs);
+        m.store(8, V1, SP, off);
+        m.mov_imm(V1, file.name.len() as i64);
+        m.store(8, V1, SP, off + 8);
+        m.mov_imm(V1, line as i64);
+        m.store(4, V1, SP, off + 16);
+        m.mov_imm(V1, col as i64);
+        m.store(4, V1, SP, off + 24);
+    }
+
+    pub(crate) fn store_file_line(&mut self, off: i64, file: &str, line: i64, col: i64) {
+        let m = self.m;
+        let fs = self.g.str_sym(file);
+        m.adr_sym(V1, &fs);
+        m.store(8, V1, SP, off);
+        m.mov_imm(V1, file.len() as i64);
+        m.store(8, V1, SP, off + 8);
+        m.mov_imm(V1, line);
+        m.store(4, V1, SP, off + 16);
+        m.mov_imm(V1, col);
+        m.store(4, V1, SP, off + 24);
+    }
+
+    /// Sets LOC to the location passed to a callee.
+    pub(crate) fn pass_loc(&mut self, pos: Pos) {
+        if self.inst.track_caller && !self.f.closure {
+            self.m.load(8, LOC, FP, SLOT_LOC);
+            return;
+        }
+        let (lf, lp) = self.f.file_pos(pos);
+        let l = self.g.loc(lf, lp);
+        self.m.adr_sym(LOC, &l);
+    }
+}

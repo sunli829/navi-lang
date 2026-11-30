@@ -1,0 +1,236 @@
+//! A function's frame: its fixed slots, and its stack map (stack_meta,
+//! finish_meta) for the collector and stack moves.
+
+use crate::{
+    backend::{fngen::*, lower::*, machine::*},
+    types,
+};
+
+const SLOT_CTX: i64 = -8;
+
+pub(crate) const SLOT_RET: i64 = -16;
+
+pub(crate) const SLOT_LOC: i64 = -24;
+
+pub(crate) const SLOT_DEFERS: i64 = -32;
+
+pub(crate) const FIXED_FRAME: i64 = 40;
+
+// Sets the stack map's bit of the word at FP offset off, if it is in the
+// frame and above the words that may all hold pointers (stack_meta).
+fn set_ptr_bit(bits: &mut Vec<u64>, frame: i64, any: i64, off: i64) {
+    let w = frame + off;
+    if w >= 0 && w < frame && w % 8 == 0 && w / 8 >= any {
+        let i = (w / 8 - any) as usize;
+        bits[i / 64] = bits[i / 64] | 1u64 << (i % 64) as u32;
+    }
+}
+
+impl Gen {
+    // The stack map of the function just made: its frame part (stack_meta)
+    // and each call's return offset and saved-register pointer mask.
+    pub(crate) fn finish_meta(&mut self, calls: &Vec<u64>) -> Vec<u64> {
+        let mut fm = self.cur_meta;
+        self.cur_meta = Vec::new();
+        if fm.len() == 0 {
+            return fm;
+        }
+        // Each call: (return offset / code unit) << 9 | mask, two in a word.
+        fm.push(calls.len() as u64);
+        let mut half = 0u64;
+        let mut ci = 0;
+        while ci < calls.len() {
+            let c = calls[ci];
+            let ret = c >> 32;
+            let tag = (c & 0xffffffff) as i64 - 1;
+            let mask = if tag < 0 || tag as usize >= self.cur_masks.len() {
+                self.cur_all
+            } else {
+                self.cur_masks[tag as usize] as u64
+            };
+            let e = (ret / self.tgt.code_unit) << 9 | mask;
+            if ci % 2 == 0 {
+                half = e;
+            } else {
+                fm.push(half | e << 32);
+            }
+            ci += 1;
+        }
+        if calls.len() % 2 == 1 {
+            fm.push(half);
+        }
+        // Flag 4: the four words after the calls say where this function's
+        // parameters are in its caller's outgoing area and its result in the
+        // caller's buffer, with their pointer words (a map an older compiler
+        // made has none).
+        fm[1] = fm[1] | 4;
+        fm.push(self.cur_argw);
+        fm.push(self.cur_argmask);
+        fm.push(self.cur_retw);
+        fm.push(self.cur_retmask);
+        fm
+    }
+}
+
+impl FnGen {
+    // --- Places --------------------------------------------------------------
+
+    pub(crate) fn local_addr(&mut self, r: Reg, l: usize) {
+        self.m.addr_of(r, FP, self.loff[l]);
+    }
+
+    /// The function's stack map (for moving stacks; Go's stack maps, with
+    /// the saved registers): [frame size, flags (1: any word or register
+    /// may be a pointer: the runtime, which keeps addresses in integers;
+    /// 2, std scanned conservatively, is no longer set),
+    /// the number of words from SP that may all hold pointers (the buffers
+    /// and the outgoing area), the length of a bitmap of the words above
+    /// them that may, the bitmap, then the number of saved registers and
+    /// for each its index (x19 + k) << 32 | its FP offset]. The calls are
+    /// added by finish_meta, with masks of the saved registers holding
+    /// pointers at each position (cur_masks).
+    pub(crate) fn stack_meta(&mut self) {
+        let frame = self.frame;
+        let nw = frame / 8;
+        // (Code of no owner: generated, precise.)
+        let rt = crate::mir::inline::func_in_runtime(self.f, false);
+        // The runtime's frames get the same map as others: the collector
+        // still scans them whole (flag 1: their integers may hold the only
+        // address of an object), but a stack move goes by the map, as Go's
+        // treats a uintptr as no pointer.
+        let any = (frame + self.buf_top) / 8;
+        let mut bits: Vec<u64> = Vec::new();
+        let mut k = 0;
+        while k < (nw - any + 63) / 64 {
+            bits.push(0);
+            k += 1;
+        }
+        if self.keeps_ret() {
+            set_ptr_bit(&mut bits, frame, any, SLOT_RET);
+        }
+        if self.keeps_loc() {
+            set_ptr_bit(&mut bits, frame, any, SLOT_LOC);
+        }
+        set_ptr_bit(&mut bits, frame, any, SLOT_DEFERS);
+        let n = self.f.locals.len();
+        let mut i = 0;
+        while i < n {
+            if self.loff[i] < 0 {
+                let t = self.ltypes[i];
+                if t.kind != types::K_NEVER {
+                    let l = self.g.lay_of(t);
+                    for p in l.ptrs.iter() {
+                        set_ptr_bit(&mut bits, frame, any, self.loff[i] + *p);
+                    }
+                }
+            }
+            i += 1;
+        }
+        for o in self.ptr_slots.iter() {
+            set_ptr_bit(&mut bits, frame, any, *o);
+        }
+        // The parameters are in the caller's outgoing area, which starts at
+        // its SP, this frame's FP + 16 (the frame record): their pointer
+        // words by this frame's own layout, for a stack move to take those
+        // words by (as Go's argument maps) instead of every word there that
+        // looks like an address in the stack.
+        let mut argw = 0i64;
+        let mut argmask = 0u64;
+        let mut ai = self.first_arg();
+        while ai <= self.f.nargs {
+            let at = self.ltypes[ai];
+            if at.kind != types::K_NEVER {
+                let al = self.g.lay_of(at);
+                let base = self.loff[ai] - 16;
+                let end = (base + al.size + 7) / 8;
+                if end > argw {
+                    argw = end;
+                }
+                for q in al.ptrs.iter() {
+                    let aw = (base + *q) / 8;
+                    if aw >= 0 && aw < 64 {
+                        argmask = argmask | 1u64 << aw as u32;
+                    }
+                }
+            }
+            ai += 1;
+        }
+        // More than a word mask describes: those words taken conservatively.
+        if argw > 64 {
+            argmask = 18446744073709551615;
+        }
+        self.g.cur_argw = argw as u64;
+        self.g.cur_argmask = argmask;
+        // The result, when it is in memory: every call passes RET, the
+        // address of the caller's result buffer, and the result is made
+        // there while this function runs (and calls others). A move adjusts
+        // its pointer words by this mask, as Go's argument maps cover the
+        // results, instead of every word of the caller's buffer that looks
+        // like an address: the buffer holds what earlier calls returned, and
+        // the padding of a result made over it keeps their bytes.
+        let mut retw = 0u64;
+        let mut retmask = 0u64;
+        if !self.ssa_var0 {
+            let rt0 = self.ltypes[0];
+            if rt0.kind != types::K_NEVER {
+                let rl = self.g.lay_of(rt0);
+                retw = ((rl.size + 7) / 8) as u64;
+                if retw > 64 {
+                    retmask = 18446744073709551615;
+                } else {
+                    for q in rl.ptrs.iter() {
+                        let rw = *q / 8;
+                        if rw >= 0 && rw < 64 {
+                            retmask = retmask | 1u64 << rw as u32;
+                        }
+                    }
+                }
+            }
+        }
+        self.g.cur_retw = retw;
+        self.g.cur_retmask = retmask;
+        let mut meta = self.g.cur_meta;
+        meta.clear();
+        // (Flag 2, scanned whole as the runtime's, is no longer set: std
+        // outside the runtime keeps no address only in an integer, and its
+        // frames go by their maps as user code's do. Maps an older
+        // compiler made may still have it.)
+        meta.push(frame as u64);
+        meta.push(if rt { 1 } else { 0 });
+        meta.push(any as u64);
+        meta.push(bits.len() as u64);
+        for b in bits.iter() {
+            meta.push(*b);
+        }
+        meta.push(self.saved.len() as u64);
+        let mut all = 0u64;
+        for sv in self.saved.iter() {
+            let k = (sv.0 - S0) as u64;
+            all = all | 1u64 << k as u32;
+            meta.push(k << 32 | (sv.1 as u64 & 0xffffffff));
+        }
+        self.g.cur_all = all;
+        // By call tag, from the register allocation.
+        let mut masks = self.g.cur_masks;
+        masks.clear();
+        for x in self.ssa_masks.iter() {
+            masks.push(*x);
+        }
+        self.g.cur_meta = meta;
+        self.g.cur_masks = masks;
+    }
+
+    // --- Terminators ---------------------------------------------------------
+
+    /// Whether the function reads its caller's location (LOC):
+    /// #[track_caller] and shims.
+    pub(crate) fn keeps_loc(&self) -> bool {
+        self.inst.track_caller && !self.f.closure
+    }
+
+    /// Whether the function writes a result through RET.
+    pub(crate) fn keeps_ret(&mut self) -> bool {
+        let rt0 = self.ltypes[0];
+        rt0.kind != types::K_NEVER && self.g.lay_of(rt0).size > 0
+    }
+}

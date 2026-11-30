@@ -1,0 +1,225 @@
+//! FnGen, the state of lowering one function, and its entry (gen,
+//! try_ssa).
+
+use std::collections::HashMap;
+
+use crate::{
+    backend::{lower::*, machine::*},
+    codegen::{Group, Inst},
+    mir::Func,
+    syntax::source::Pos,
+    types::{self, Type},
+};
+
+/// Out-of-line code emitted after the function body.
+pub(crate) enum Stub {
+    /// The stack check's slow path (then the check again).
+    Overflow(Label, Label, i64),
+    /// A loop's check's slow path (then back to the loop).
+    Poll(Label, Label),
+    /// A panic with a message at a position.
+    Panic { label: Label, msg: String, pos: Pos },
+}
+
+/// Generates one function body.
+pub struct FnGen {
+    pub g: &mut Gen,
+    pub(crate) m: &mut dyn Machine,
+    pub(crate) grp: &mut Group,
+    pub inst: &mut Inst,
+    pub f: &mut Func,
+    pub ltypes: Vec<&Type>,
+    /// FP-relative offsets of locals.
+    pub(crate) loff: Vec<i64>,
+    /// The call result buffer.
+    pub(crate) res_off: i64,
+    /// The local an #[asm] call being made writes its result to (-1: the
+    /// result buffer).
+    pub(crate) asm_ret: i64,
+    /// The named parameters of the variadic C function being called (-1:
+    /// not variadic).
+    pub(crate) nfixed: i64,
+    /// The staging buffer.
+    pub(crate) tmp_off: i64,
+    pub(crate) stubs: HashMap<String, Label>,
+    pub(crate) stub_list: Vec<Stub>,
+    /// The saved registers used, with their save slots.
+    pub(crate) saved: Vec<(Reg, i64)>,
+    /// conc's results, by type id.
+    pub(crate) concs: HashMap<u32, &Type>,
+    /// The frame's size, and where (from FP) the saved registers end: below
+    /// are the buffers and the outgoing area (any word may be a pointer).
+    pub(crate) frame: i64,
+    pub(crate) buf_top: i64,
+    /// The SSA backend's state: whether it made this function, its
+    /// allocation, where the spill slots start, the pointer slots, the
+    /// calls' masks, whether the result is a variable and whether the
+    /// function defers calls.
+    pub(crate) ssa_alloc: &mut crate::ssa::regalloc::Alloc,
+    pub(crate) ssa_slots: i64,
+    pub(crate) ptr_slots: Vec<i64>,
+    /// Each defer's record in the frame: (its SSA value, offset from FP).
+    pub(crate) defer_slots: Vec<(u32, i64)>,
+    pub(crate) ssa_masks: Vec<u16>,
+    pub(crate) ssa_var0: bool,
+    pub(crate) ssa_defers: bool,
+    /// The carry plan (ssa_carry_plan), by value id: an AddC/SubB's
+    /// selects (-1: none), whether its carry comes in the flags and
+    /// whether its carry out is read as a value.
+    pub(crate) ssa_sel0: Vec<i64>,
+    pub(crate) ssa_sel1: Vec<i64>,
+    pub(crate) ssa_func: Option<&mut crate::ssa::Func>,
+    pub(crate) ssa_chained: Vec<bool>,
+    pub(crate) ssa_need_carry: Vec<bool>,
+    /// The area where operands for the old helpers are put (bridge).
+    pub(crate) ssa_bridge: i64,
+    /// By local: the first argument register its parameter comes in (-1:
+    /// on the stack only).
+    pub(crate) ssa_pr: Vec<i64>,
+}
+
+pub(crate) fn is_signed(t: &Type) -> bool {
+    t.kind == types::K_INT && types::int_signed(t.int)
+}
+
+impl FnGen {
+    pub fn conc(&mut self, t: &Type) -> &Type {
+        if let Some(c) = self.concs.get(&t.id) {
+            return *c;
+        }
+        let mut c = self.g.concrete(self.inst, t);
+        if c.kind == types::K_OPAQUE {
+            if let Some(h) = self.g.hidden_of(c) {
+                c = self.conc(h);
+            }
+        }
+        self.concs.insert(t.id, c);
+        c
+    }
+
+    pub(crate) fn conc_opt(&mut self, t: Option<&Type>) -> Option<&Type> {
+        match t {
+            Some(x) => Some(self.conc(x)),
+            None => None,
+        }
+    }
+
+    pub fn size(&mut self, t: &Type) -> i64 {
+        self.g.size_of(Some(t))
+    }
+
+    /// Generates the function with the SSA backend if it can.
+    fn try_ssa(&mut self) -> bool {
+        let t0 = if self.g.ssa_time {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let built = crate::backend::ssagen::build(self);
+        if let Some(t) = t0 {
+            crate::backend::ssagen::add_time(0, t.elapsed().as_nanos() as u64);
+        }
+        let sf = match built {
+            Ok(sf) => sf,
+            Err(why) => {
+                self.g
+                    .errorf(`${self.f.name}: SSA form not built: ${why}`.to_string());
+                return false;
+            }
+        };
+        // -d ssacheck: check the form as built; -d ssadump: print it.
+        let dump = self.g.ssa_dump.len() > 0 && self.f.name.contains(self.g.ssa_dump.as_str());
+        if (self.g.ssa_check > 0 && self.g.ssa_check != 3) || dump {
+            let errs = crate::ssa::check::check(sf);
+            if errs.len() > 0 {
+                eprintln(`ssa ${self.f.name}: invalid:\n${errs}${sf.to_string()}`);
+            } else if dump {
+                eprintln(sf.to_string());
+            }
+        }
+        if let Err(why) = self.ssa_supported(sf) {
+            if self.g.ssa_check == 2 {
+                eprintln(`ssa ${self.f.name}: not generated: ${why}`);
+            }
+            crate::backend::ssagen::count(false);
+            crate::ssa::recycle(sf);
+            return false;
+        }
+        crate::backend::ssagen::count(true);
+        self.ssa_var0 = sf.is_var[0];
+        self.ssa_defers = false;
+        for b in sf.blocks.iter() {
+            for v in b.values.iter() {
+                if v.op == crate::ssa::OP_DEFER {
+                    self.ssa_defers = true;
+                }
+            }
+        }
+        self.gen_ssa(sf);
+        crate::ssa::recycle(sf);
+        true
+    }
+
+    /// The first local passed on the stack (closures receive the
+    /// environment in CTX).
+    pub fn first_arg(&self) -> usize {
+        if self.f.closure { 2 } else { 1 }
+    }
+
+    pub(crate) fn gen(&mut self) {
+        let m = self.m;
+        let f = self.f;
+        m.set_tag(0);
+        let n = f.locals.len();
+        let mut i = 0;
+        while i < n {
+            let t = self.conc(f.locals[i].ty);
+            self.ltypes.push(t);
+            self.loff.push(0);
+            i += 1;
+        }
+        // Incoming arguments.
+        let mut off = 16i64;
+        i = self.first_arg();
+        while i <= f.nargs {
+            self.loff[i] = off;
+            off += round8(self.size(self.ltypes[i]));
+            i += 1;
+        }
+        if !self.try_ssa() {
+            self.g.errorf(`${self.f.name}: not compiled`.to_string());
+        }
+    }
+}
+
+pub(crate) fn invert(c: Cond) -> Cond {
+    match c {
+        EQ => NE,
+        NE => EQ,
+        LT => GE,
+        GE => LT,
+        LE => GT,
+        GT => LE,
+        LTU => GEU,
+        GEU => LTU,
+        LEU => GTU,
+        _ => LEU,
+    }
+}
+
+// --- SSA code generation (docs/ssa.md, stage S2: arm64) ----------------------
+
+impl FnGen {
+    /// Whether the SSA backend handles every value of sf.
+    fn ssa_supported(&mut self, sf: &crate::ssa::Func) -> Result<(), String> {
+        for b in sf.blocks.iter() {
+            for v in b.values.iter() {
+                let op = v.op;
+                if op == crate::ssa::OP_INVALID {
+                    return Err("invalid value".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+}
