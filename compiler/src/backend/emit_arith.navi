@@ -175,10 +175,75 @@ impl FnGen {
         self.ssa_need_carry = need;
     }
 
+    /// An AddC or SubB: the sum and the carry made straight in its selects'
+    /// places (see ssa_carry_plan).
+    pub(crate) fn ssa_add_carry(&mut self, v: &mut crate::ssa::Value) {
+        let m = self.m;
+        let op = v.op;
+        // The sum and the carry made straight in the selects'
+        // places (see ssa_carry_plan).
+        let sub = op == crate::ssa::OP_SUBB;
+        let c = v.args[2];
+        let zero = c.op == crate::ssa::OP_CONST && c.aux_int == 0;
+        let id = v.id as usize;
+        let a = self.ssa_in(v.args[0], V1);
+        let b = self.ssa_in(v.args[1], V2);
+        if !zero && !self.ssa_chained[id] {
+            let cr = self.ssa_in(c, RA);
+            m.carry_in(cr, sub);
+        }
+        let s0 = self.ssa_sel0[id];
+        let d = if s0 >= 0 {
+            self.ssa_dst(self.f_values(s0), V1)
+        } else {
+            V1
+        };
+        m.add_carry(d, a, b, !zero, sub);
+        if s0 >= 0 {
+            self.ssa_out(self.f_values(s0), d);
+        }
+        if self.ssa_need_carry[id] {
+            let s1 = self.ssa_sel1[id];
+            let d1 = self.ssa_dst(self.f_values(s1), V2);
+            m.carry_out(d1, sub);
+            self.ssa_out(self.f_values(s1), d1);
+        }
+        return;
+    }
+
     /// Whether v is made where used (no register or slot of its own).
     fn ssa_remade(&self, v: &crate::ssa::Value) -> bool {
         let id = v.id as usize;
         self.ssa_alloc.reg[id] < 0 && self.ssa_alloc.slot[id] < 0
+    }
+
+    /// The address of an element: base + index * size.
+    pub(crate) fn ssa_index_ptr(&mut self, v: &mut crate::ssa::Value) {
+        let m = self.m;
+        let a = self.ssa_in(v.args[0], V1);
+        let ix = self.ssa_in(v.args[1], V2);
+        let d = self.ssa_dst(v, V1);
+        let es = v.aux_int;
+        if es == 1 || es == 2 || es == 4 || es == 8 {
+            m.add_scaled(
+                d,
+                a,
+                ix,
+                if es == 1 {
+                    0
+                } else if es == 2 {
+                    1
+                } else if es == 4 {
+                    2
+                } else {
+                    3
+                },
+            );
+        } else {
+            m.mov_imm(I2, es);
+            m.mul_add(d, ix, I2, a);
+        }
+        self.ssa_out(v, d);
     }
 
     pub(crate) fn ssa_arith(&mut self, v: &mut crate::ssa::Value) {
@@ -392,6 +457,185 @@ impl FnGen {
             m.zero_ext(d, d, size);
         }
         self.ssa_out(v, d);
+    }
+
+    /// A negation (checked for overflow if aux_int has 2) or a complement.
+    pub(crate) fn ssa_neg_not(&mut self, v: &mut crate::ssa::Value) {
+        let m = self.m;
+        let op = v.op;
+        let a = self.ssa_in(v.args[0], V1);
+        let d = self.ssa_dst(v, V1);
+        let size = crate::ssa::ty_size(v.ty);
+        if op == crate::ssa::OP_NOT {
+            if v.ty == crate::ssa::T_BOOL {
+                m.mov_imm(V2, 1);
+                m.arith(XOR, d, a, V2);
+            } else {
+                m.not(d, a);
+                if size < 8 {
+                    m.zero_ext(d, d, size);
+                }
+            }
+        } else {
+            if v.aux_int & 2 != 0 {
+                m.sign_ext(V2, a, size);
+                m.mov_imm(T1, int_min(size));
+                m.cmp(V2, T1);
+                let l = self.panic_stub("attempt to negate with overflow", v.pos);
+                m.branch_if(EQ, l);
+            }
+            m.neg(d, a);
+            if size < 8 {
+                m.zero_ext(d, d, size);
+            }
+        }
+        self.ssa_out(v, d);
+    }
+
+    /// Floating point arithmetic and comparisons (the remainder is C's
+    /// fmod).
+    pub(crate) fn ssa_float(&mut self, v: &mut crate::ssa::Value) {
+        let m = self.m;
+        let op = v.op;
+        match op {
+            crate::ssa::OP_FADD
+            | crate::ssa::OP_FSUB
+            | crate::ssa::OP_FMUL
+            | crate::ssa::OP_FDIV => {
+                let f64_ = v.ty == crate::ssa::T_F64;
+                let a = self.ssa_in(v.args[0], F0);
+                let b = self.ssa_in(v.args[1], F1);
+                let fop = match op {
+                    crate::ssa::OP_FADD => ADD,
+                    crate::ssa::OP_FSUB => SUB,
+                    crate::ssa::OP_FMUL => MUL,
+                    _ => FDIV,
+                };
+                let d = self.ssa_dst(v, F0);
+                m.farith(fop, d, a, b, f64_);
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_FNEG => {
+                let f64_ = v.ty == crate::ssa::T_F64;
+                let a = self.ssa_in(v.args[0], F0);
+                let d = self.ssa_dst(v, F0);
+                m.fneg(d, a, f64_);
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_FEQ | crate::ssa::OP_FNE | crate::ssa::OP_FLT | crate::ssa::OP_FLE => {
+                let f64_ = v.args[0].ty == crate::ssa::T_F64;
+                let a = self.ssa_in(v.args[0], F0);
+                let b = self.ssa_in(v.args[1], F1);
+                let c = match op {
+                    crate::ssa::OP_FEQ => EQ,
+                    crate::ssa::OP_FNE => NE,
+                    crate::ssa::OP_FLT => LT,
+                    _ => LE,
+                };
+                let d = self.ssa_dst(v, V1);
+                m.fcompare(d, c, a, b, f64_);
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_FREM => {
+                let f64_ = v.ty == crate::ssa::T_F64;
+                let a = self.ssa_in(v.args[0], F0);
+                m.fstore(8, a, SP, 0);
+                let b = self.ssa_in(v.args[1], F1);
+                m.fstore(8, b, SP, 8);
+                let name = if f64_ { "fmod" } else { "fmodf" };
+                let sym = self.g.extern_sym(name);
+                let mut cargs = Vec::new();
+                cargs.push(CArg {
+                    float: true,
+                    f64: f64_,
+                    variadic: false,
+                    size: if f64_ { 8 } else { 4 },
+                });
+                cargs.push(CArg {
+                    float: true,
+                    f64: f64_,
+                    variadic: false,
+                    size: if f64_ { 8 } else { 4 },
+                });
+                m.call_c(sym.as_str(), 0, &cargs, true, f64_, false, 0);
+                let d = self.ssa_dst(v, F0);
+                m.fmov_to(d, V1, f64_);
+                self.ssa_out(v, d);
+            }
+            _ => {}
+        }
+    }
+
+    /// Conversions: integer extensions and truncations, between floats, and
+    /// between integers and floats (saturating, as Rust's as).
+    pub(crate) fn ssa_convert(&mut self, v: &mut crate::ssa::Value) {
+        let m = self.m;
+        let op = v.op;
+        match op {
+            crate::ssa::OP_SEXT => {
+                let a = self.ssa_in(v.args[0], V1);
+                let d = self.ssa_dst(v, V1);
+                m.sign_ext(d, a, v.aux_int);
+                let size = crate::ssa::ty_size(v.ty);
+                if size < 8 {
+                    m.zero_ext(d, d, size);
+                }
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_TRUNC => {
+                let a = self.ssa_in(v.args[0], V1);
+                let d = self.ssa_dst(v, V1);
+                m.zero_ext(d, a, crate::ssa::ty_size(v.ty));
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_FCONV => {
+                let a = self.ssa_in(v.args[0], F0);
+                let to64 = v.ty == crate::ssa::T_F64;
+                let d = self.ssa_dst(v, F0);
+                m.float_conv(d, a, to64);
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_ITOF => {
+                let a = self.ssa_in(v.args[0], V1);
+                let to64 = v.ty == crate::ssa::T_F64;
+                let signed = v.aux_int & 256 != 0;
+                let size = v.aux_int & 255;
+                let d = self.ssa_dst(v, F0);
+                if signed {
+                    m.sign_ext(V1, a, size);
+                    m.int_to_float(d, V1, true, to64);
+                } else {
+                    m.int_to_float(d, a, false, to64);
+                }
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_FTOI => {
+                let a = self.ssa_in(v.args[0], F0);
+                let from64 = v.args[0].ty == crate::ssa::T_F64;
+                let signed = v.aux_int & 256 != 0;
+                let size = crate::ssa::ty_size(v.ty);
+                let d = self.ssa_dst(v, V1);
+                if size == 8 {
+                    m.float_to_int(d, a, signed, from64);
+                } else {
+                    m.float_to_int(d, a, true, from64);
+                    let (lo, hi) = if signed {
+                        (int_min(size), -int_min(size) - 1)
+                    } else {
+                        (0, (1i64 << (8 * size) as u32) - 1)
+                    };
+                    m.mov_imm(V2, lo);
+                    m.cmp(d, V2);
+                    m.select_reg(d, V2, d, LT);
+                    m.mov_imm(V2, hi);
+                    m.cmp(d, V2);
+                    m.select_reg(d, V2, d, GT);
+                    m.zero_ext(d, d, size);
+                }
+                self.ssa_out(v, d);
+            }
+            _ => {}
+        }
     }
 }
 

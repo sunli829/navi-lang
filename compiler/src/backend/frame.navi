@@ -3,6 +3,7 @@
 
 use crate::{
     backend::{fngen::*, lower::*, machine::*},
+    mir::{Stmt, Term},
     types,
 };
 
@@ -232,5 +233,183 @@ impl FnGen {
     pub(crate) fn keeps_ret(&mut self) -> bool {
         let rt0 = self.ltypes[0];
         rt0.kind != types::K_NEVER && self.g.lay_of(rt0).size > 0
+    }
+}
+
+impl FnGen {
+    /// Lays out the frame (docs: lower): the locals kept in memory, the
+    /// defer records, the saved registers, the spill slots, the buffers
+    /// and the outgoing area; sets loff, saved, the slots and frame.
+    pub(crate) fn ssa_frame(&mut self, sf: &mut crate::ssa::Func) {
+        let f = self.f;
+        let al = self.ssa_alloc;
+        let bridge = self.ssa_bridge_need(sf);
+        // The frame: the locals in memory, the saved registers, the spill
+        // slots, the buffers and the outgoing area.
+        let n = f.locals.len();
+        let mut cur = FIXED_FRAME;
+        let mut i = 0;
+        while i < n {
+            if (i >= self.first_arg() && i <= f.nargs) || sf.is_var[i] {
+                i += 1;
+                continue;
+            }
+            let t = self.ltypes[i];
+            let mut size = 0i64;
+            let mut align = 1i64;
+            if t.kind != types::K_NEVER {
+                let l = self.g.lay_of(t);
+                size = l.size;
+                align = l.align;
+            }
+            if size == 0 {
+                size = 1;
+            }
+            if align < 1 {
+                align = 1;
+            }
+            cur = (cur + size + align - 1) / align * align;
+            self.loff[i] = -cur;
+            i += 1;
+        }
+        cur = (cur + 7) / 8 * 8;
+        cur = self.ssa_defer_records(sf, cur);
+        for r in al.used_callee.iter() {
+            cur += 8;
+            self.saved.push((*r, -cur));
+        }
+        let nslots = al.slot_ptr.len() as i64;
+        self.ssa_slots = -(cur + 8);
+        cur += 8 * nslots;
+        let mut s = 0;
+        while s < al.slot_ptr.len() {
+            if al.slot_ptr[s] {
+                self.ptr_slots.push(self.ssa_slot_off(s as i32));
+            }
+            s += 1;
+        }
+        let (max_res, max_out) = self.call_buffers();
+        self.buf_top = -cur;
+        cur = (cur + max_res + 7) / 8 * 8;
+        self.res_off = -cur;
+        cur = (cur + 16 + 7) / 8 * 8;
+        self.tmp_off = -cur;
+        cur += bridge;
+        self.ssa_bridge = -cur;
+        let frame = ((cur + 15) & !15) + ((max_out + 15) & !15);
+        self.frame = frame;
+    }
+
+    /// Each defer's record (docs/defer.md): a slot of the frame, in the
+    /// defer list from the defer until its block ends; cur, the frame's
+    /// size so far, grows by them. The words that point (the next record,
+    /// the context, the arguments' pointers) are in the map: the
+    /// collector and a stack move see them.
+    fn ssa_defer_records(&mut self, sf: &mut crate::ssa::Func, start: i64) -> i64 {
+        let mut cur = start;
+        for b in sf.blocks.iter() {
+            for v in b.values.iter() {
+                if v.op != crate::ssa::OP_DEFER {
+                    continue;
+                }
+                if let crate::ssa::Aux::Stmt(st) = &v.aux {
+                    if let Stmt::PushDefer { fn_op, args } = *st {
+                        if let Some((_, arg_size, _)) = self.defer_shape(fn_op, args, false) {
+                            cur += 48 + arg_size;
+                            let off = -cur;
+                            self.defer_slots.push((v.id, off));
+                            self.ptr_slots.push(off);
+                            self.ptr_slots.push(off + 16);
+                            let virt = self.defer_virtual(fn_op);
+                            let mut ao = 48i64;
+                            let mut k = 0;
+                            while k < args.len() {
+                                if k == 0 && virt {
+                                    self.ptr_slots.push(off + ao);
+                                    ao += 8;
+                                    k += 1;
+                                    continue;
+                                }
+                                let at = self.operand_type(&args[k]);
+                                if at.kind != types::K_NEVER {
+                                    let l = self.g.lay_of(at);
+                                    for p in l.ptrs.iter() {
+                                        self.ptr_slots.push(off + ao + *p);
+                                    }
+                                }
+                                ao += round8(self.size(at));
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur
+    }
+
+    /// The sizes of the call result buffer and of the outgoing area: the
+    /// largest result and arguments of the function's calls.
+    fn call_buffers(&mut self) -> (i64, i64) {
+        let f = self.f;
+        let mut max_res = 16i64;
+        let mut max_out = 48i64;
+        for b in f.blocks.iter() {
+            if let Term::Call { args, dest, .. } = &b.term {
+                let dt = self.place_type(dest);
+                let sz = self.size(dt);
+                if sz > max_res {
+                    max_res = sz;
+                }
+                let mut na = 0i64;
+                for a in args.iter() {
+                    let at = self.operand_type(a);
+                    na += round8(self.size(at));
+                }
+                if na > max_out {
+                    max_out = na;
+                }
+            }
+        }
+        (max_res, max_out)
+    }
+
+    /// The prologue (after the stack-ABI entry): the stack check, the
+    /// frame, the saved registers and the fixed slots kept.
+    pub(crate) fn ssa_prologue(&mut self, sf: &mut crate::ssa::Func) {
+        let m = self.m;
+        let f = self.f;
+        let frame = self.frame;
+        let overflow = m.new_label();
+        let resume = m.new_label();
+        let need = frame + 16;
+        m.load(8, I1, GREG, 0);
+        m.mov(I2, SP);
+        m.add_imm(I2, -need);
+        m.cmp(I2, I1);
+        m.branch_if(LTU, overflow);
+        m.bind(resume);
+        self.stub_list.push(Stub::Overflow(overflow, resume, need));
+        m.prologue(frame);
+        for sv in self.saved.iter() {
+            m.store(8, sv.0, FP, sv.1);
+        }
+        // CTX, RET and LOC are kept only by functions that read them
+        // (direct callers do not set the others: see ssa_call).
+        if f.closure {
+            // The environment (CTX) is read by the entry's Arg 1, or kept in
+            // its slot.
+            if !sf.is_var[1] {
+                m.store(8, CTX, FP, self.loff[1]);
+            }
+        }
+        if self.keeps_ret() {
+            m.store(8, RET, FP, SLOT_RET);
+        }
+        if self.keeps_loc() {
+            m.store(8, LOC, FP, SLOT_LOC);
+        }
+        // (The unwinder reads every frame's defer chain.)
+        m.store_zero(8, FP, SLOT_DEFERS);
     }
 }

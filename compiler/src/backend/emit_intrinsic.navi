@@ -4,7 +4,7 @@
 use crate::{
     backend::{fngen::*, frame::*, lower::*, machine::*},
     codegen::{self, Target},
-    mir::{self, Operand},
+    mir::{self, Operand, Stmt, Term},
     obj,
     syntax::source::Pos,
     types::{self, Type},
@@ -171,6 +171,41 @@ impl FnGen {
             }
         }
         true
+    }
+
+    /// An intrinsic call: its operands bridged to intrinsic_body (an #[asm]
+    /// call's straight to the outgoing area).
+    pub(crate) fn ssa_intrinsic(&mut self, v: &mut crate::ssa::Value) {
+        let (t, tg) = match &v.aux {
+            crate::ssa::Aux::Call(t, Some(tg)) => (*t, *tg),
+            _ => return,
+        };
+        let (args, dest, target, pos) = match t {
+            Term::Call {
+                args,
+                dest,
+                target,
+                pos,
+                ..
+            } => (args, dest, *target, *pos),
+            _ => return,
+        };
+        let dt = self.place_type(dest);
+        if tg.intrinsic == "asm" {
+            // The arguments' words straight to the outgoing area.
+            if self.ssa_asm_args(v, args) {
+                self.asm_ret = v.aux_int - 1;
+                self.intrinsic_body(tg, &Vec::new(), target, pos, dt);
+                self.asm_ret = -1;
+                return;
+            }
+            self.asm_ret = v.aux_int - 1;
+        }
+        let mut ai = 0usize;
+        let mut off = 0i64;
+        let bargs = self.ssa_bridged(v, args, &mut ai, &mut off);
+        self.intrinsic_body(tg, &bargs, target, pos, dt);
+        self.asm_ret = -1;
     }
 
     /// An intrinsic's code: true if its result (if any) is then in V1 (and
@@ -588,6 +623,53 @@ impl FnGen {
             }
         }
         Some((is_virtual, arg_size, round8(ret_size)))
+    }
+
+    /// A defer (its record pushed) or the end of its block (the record run).
+    pub(crate) fn ssa_defer(&mut self, v: &mut crate::ssa::Value) {
+        let m = self.m;
+        let op = v.op;
+        match op {
+            crate::ssa::OP_POPDEFER => {
+                // The record is unlinked first (a deferred call that panics
+                // does not run again), then run alone.
+                m.load(8, CTX, FP, SLOT_DEFERS);
+                m.load(8, V1, CTX, 0);
+                m.store(8, V1, FP, SLOT_DEFERS);
+                m.mov_imm(V1, 0);
+                m.store(8, V1, CTX, 0);
+                m.call(&self.g.sym_rundefers);
+            }
+            crate::ssa::OP_DEFER => {
+                let st = match &v.aux {
+                    crate::ssa::Aux::Stmt(st) => *st,
+                    _ => return,
+                };
+                let (fn_op, args) = match st {
+                    Stmt::PushDefer { fn_op, args } => (fn_op, args),
+                    _ => return,
+                };
+                let mut ai = 0usize;
+                let mut off = 0i64;
+                // A constant callee has no SSA arguments.
+                let mut fo: Vec<Operand> = Vec::new();
+                fo.push(fn_op.clone());
+                let bfn = if !fn_op.is_copy() {
+                    fo
+                } else {
+                    self.ssa_bridged(v, &fo, &mut ai, &mut off)
+                };
+                let bargs = self.ssa_bridged(v, args, &mut ai, &mut off);
+                let mut slot = 0i64;
+                for d in self.defer_slots.iter() {
+                    if d.0 == v.id {
+                        slot = d.1;
+                    }
+                }
+                self.push_defer(&bfn[0], &bargs, slot);
+            }
+            _ => {}
+        }
     }
 
     /// Fills the record [next, code, ctx, argsize, retsize, loc, args...] in
