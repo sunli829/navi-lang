@@ -1,5 +1,6 @@
-//! x86-64 code: an instruction encoder with labels and relocations, and
-//! the Machine implementation (System V, or Windows x64, for C calls).
+//! x86-64 code: an instruction encoder with labels and relocations, the
+//! Machine implementation (System V, or Windows x64, for C calls) and the
+//! runtime routines (RtRoutines).
 //!
 //! Registers: RA r10, RM r11, V1 rax, V2 rcx, T1 rdx, BASE rsi, I1 r8,
 //! I2 r9, CTX rdi, RET r13, LOC r15, FP rbp, SP rsp, F0/F1 xmm0/xmm1; the
@@ -14,7 +15,7 @@
 //! 72, FP at 80, the return address at 88 and SP at 96.
 
 use crate::{
-    backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RT_ABI},
+    backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RT_ABI, RtRoutines},
     obj::{self, Reloc},
 };
 
@@ -1696,6 +1697,61 @@ impl Machine for Amd64 {
         a.jcc(CNE, lp);
     }
 
+    // V1 (rax) is always the old value's register.
+    fn atomic_cas(&mut self, old: lm::Reg, new: lm::Reg, addr: lm::Reg) {
+        let a = self.a;
+        if r(old) != RAX {
+            panic("amd64: atomic_cas needs the old value in rax");
+        }
+        a.b(0xF0);
+        a.op_rm(true, 0x0FB1, r(new), r(addr), 0, false); // lock cmpxchg
+    }
+
+    fn atomic_add(&mut self, dst: lm::Reg, delta: lm::Reg, addr: lm::Reg) {
+        let a = self.a;
+        let d = r(dst);
+        if d == r(addr) {
+            panic("amd64: atomic_add into its address register");
+        }
+        if d != r(delta) {
+            a.mov_rr(d, r(delta));
+        }
+        a.b(0xF0);
+        a.op_rm(true, 0x0FC1, d, r(addr), 0, false); // lock xadd
+    }
+
+    fn atomic_load(&mut self, dst: lm::Reg, addr: lm::Reg) {
+        self.a.load(8, r(dst), r(addr), 0);
+    }
+
+    // xchg with memory is locked (sequentially consistent).
+    fn atomic_store(&mut self, src: lm::Reg, addr: lm::Reg) {
+        self.a.mov_rr(RDX, r(src));
+        self.a.op_rm(true, 0x87, RDX, r(addr), 0, false);
+    }
+
+    // The entering function has not pushed its frame record yet: [rbp, the
+    // return address to its caller] becomes one here, as arm64's.
+    fn call_morestack(&mut self) {
+        self.a.push(RBP);
+        self.a.call(&"_navi_morestack".to_string());
+        self.a.pop(RBP);
+    }
+
+    fn call_poll(&mut self) {
+        self.a.call(&"_navi_poll".to_string());
+    }
+
+    // cmp rsp, [r14]; jb slow.
+    fn poll_check(&mut self, slow: LLabel) {
+        self.a.b(0x49);
+        self.a.b(0x3B);
+        self.a.b(0x26);
+        self.a.jcc(CB, slow);
+    }
+}
+
+impl RtRoutines for Amd64 {
     // rdi (CTX) = list head. Uses rbx/r12 (saved) to survive the calls;
     // the frame has the standard fixed slots, with an empty defer list at
     // rbp-32 so unwinding can walk through it.
@@ -1753,39 +1809,6 @@ impl Machine for Amd64 {
         a.ret();
     }
 
-    // V1 (rax) is always the old value's register.
-    fn atomic_cas(&mut self, old: lm::Reg, new: lm::Reg, addr: lm::Reg) {
-        let a = self.a;
-        if r(old) != RAX {
-            panic("amd64: atomic_cas needs the old value in rax");
-        }
-        a.b(0xF0);
-        a.op_rm(true, 0x0FB1, r(new), r(addr), 0, false); // lock cmpxchg
-    }
-
-    fn atomic_add(&mut self, dst: lm::Reg, delta: lm::Reg, addr: lm::Reg) {
-        let a = self.a;
-        let d = r(dst);
-        if d == r(addr) {
-            panic("amd64: atomic_add into its address register");
-        }
-        if d != r(delta) {
-            a.mov_rr(d, r(delta));
-        }
-        a.b(0xF0);
-        a.op_rm(true, 0x0FC1, d, r(addr), 0, false); // lock xadd
-    }
-
-    fn atomic_load(&mut self, dst: lm::Reg, addr: lm::Reg) {
-        self.a.load(8, r(dst), r(addr), 0);
-    }
-
-    // xchg with memory is locked (sequentially consistent).
-    fn atomic_store(&mut self, src: lm::Reg, addr: lm::Reg) {
-        self.a.mov_rr(RDX, r(src));
-        self.a.op_rm(true, 0x87, RDX, r(addr), 0, false);
-    }
-
     // Saves every general register in arm64's slots (see the top), records
     // the stub's SP in the G (fourth word), clears the G's limit and calls
     // sym; then moves SP and FP by the result and restores.
@@ -1822,14 +1845,6 @@ impl Machine for Amd64 {
         a.ret();
     }
 
-    // The entering function has not pushed its frame record yet: [rbp, the
-    // return address to its caller] becomes one here, as arm64's.
-    fn call_morestack(&mut self) {
-        self.a.push(RBP);
-        self.a.call(&"_navi_morestack".to_string());
-        self.a.pop(RBP);
-    }
-
     // xmm2-xmm5 (and 8 bytes keeping the stub's calls aligned), then a copy
     // of the return address under the pushed rbp: a frame record.
     fn poll_stub(&mut self) {
@@ -1854,18 +1869,6 @@ impl Machine for Amd64 {
         }
         a.add_imm(RSP, 40);
         a.ret();
-    }
-
-    fn call_poll(&mut self) {
-        self.a.call(&"_navi_poll".to_string());
-    }
-
-    // cmp rsp, [r14]; jb slow.
-    fn poll_check(&mut self, slow: LLabel) {
-        self.a.b(0x49);
-        self.a.b(0x3B);
-        self.a.b(0x26);
-        self.a.jcc(CB, slow);
     }
 
     fn mstart(&mut self, sym: &str, loc: &str) {

@@ -1,5 +1,5 @@
 //! WebAssembly code for js-wasm32 (docs/wasm.md, as Go's js/wasm): the
-//! Machine implementation.
+//! Machine implementation and the runtime routines (RtRoutines).
 //!
 //! - The machine's registers are wasm locals (i64, f64 for the floating point
 //!   ones); SP, FP, the G and the registers calls pass (CTX, RET, LOC) are
@@ -24,7 +24,7 @@
 //!   callee-saved registers).
 
 use crate::{
-    backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine},
+    backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RtRoutines},
     obj::{self, Reloc},
 };
 
@@ -1718,6 +1718,122 @@ impl Machine for Wasm {
         self.add_imm(src, 8 * n);
     }
 
+    // Single-threaded: plain loads and stores.
+    fn atomic_cas(&mut self, old: lm::Reg, new: lm::Reg, addr: lm::Reg) {
+        let o = self.addr(addr, 0);
+        self.mem(0x29, o);
+        self.lset(L_T0);
+        self.lget(L_T0);
+        self.get(old);
+        self.op(0x51);
+        self.op(0x04);
+        self.op(0x40);
+        let o2 = self.addr(addr, 0);
+        self.get(new);
+        self.mem(0x37, o2);
+        self.op(0x0b);
+        self.lget(L_T0);
+        self.set(old);
+    }
+
+    fn atomic_add(&mut self, dst: lm::Reg, delta: lm::Reg, addr: lm::Reg) {
+        let o = self.addr(addr, 0);
+        self.mem(0x29, o);
+        self.lset(L_T0);
+        let o2 = self.addr(addr, 0);
+        self.lget(L_T0);
+        self.get(delta);
+        self.op(0x7c);
+        self.mem(0x37, o2);
+        self.lget(L_T0);
+        self.set(dst);
+    }
+
+    fn atomic_load(&mut self, dst: lm::Reg, addr: lm::Reg) {
+        self.load(8, dst, addr, 0);
+    }
+
+    fn atomic_store(&mut self, src: lm::Reg, addr: lm::Reg) {
+        self.store(8, src, addr, 0);
+    }
+
+    // At a function's entry (before its prologue): a record of the caller's
+    // FP and the return address into it, then _navi_morestack with the
+    // need (I1).
+    fn call_morestack(&mut self) {
+        self.get(lm::I1);
+        self.gset(G_NEED);
+        self.push_record();
+        self.call_sym(&"_navi_morestack".to_string());
+        self.gload(G_SP, 8);
+        self.gset(G_RA);
+        self.gload(G_SP, 0);
+        self.gset(G_FP);
+        self.gadd(G_SP, 16);
+    }
+
+    // The loop's registers (locals: lost if the stack unwinds) go below its
+    // SP, where the collector scans conservatively (between the poll's
+    // record and the loop's frame), and come back after.
+    fn call_poll(&mut self) {
+        let regs = self.spilled();
+        let size = ((8 * regs.len() as i64) + 15) & !15;
+        self.gadd(G_SP, -size);
+        let mut k = 0;
+        while k < regs.len() {
+            let x = regs[k];
+            let o = self.gaddr(G_SP, 8 * k as i64);
+            self.lget(L_REG0 + x as u32);
+            self.mem(0x37, o);
+            k += 1;
+        }
+        self.call_sym(&"_navi_poll".to_string());
+        k = 0;
+        while k < regs.len() {
+            let x = regs[k];
+            let o = self.gaddr(G_SP, 8 * k as i64);
+            self.mem(0x29, o);
+            self.lset(L_REG0 + x as u32);
+            k += 1;
+        }
+        self.gadd(G_SP, size);
+    }
+
+    // SP below the G's limit.
+    fn poll_check(&mut self, slow: LLabel) {
+        self.gget(G_SP);
+        self.gload(G_G, 0);
+        self.op(0x54);
+        self.jump_if(slow);
+    }
+
+    fn memory_copy(&mut self, dst: lm::Reg, src: lm::Reg, n: lm::Reg) {
+        self.get(dst);
+        self.op(0xa7);
+        self.get(src);
+        self.op(0xa7);
+        self.get(n);
+        self.op(0xa7);
+        self.op(0xfc);
+        self.u(10);
+        self.op(0);
+        self.op(0);
+    }
+
+    fn memory_fill(&mut self, dst: lm::Reg, val: lm::Reg, n: lm::Reg) {
+        self.get(dst);
+        self.op(0xa7);
+        self.get(val);
+        self.op(0xa7);
+        self.get(n);
+        self.op(0xa7);
+        self.op(0xfc);
+        self.u(11);
+        self.op(0);
+    }
+}
+
+impl RtRoutines for Wasm {
     // CTX = the list head. A frame of 48 (the standard slots: the defer
     // list at FP-32 empty), the record at FP-8 and the next at FP-16.
     fn run_defers(&mut self) {
@@ -1833,45 +1949,6 @@ impl Machine for Wasm {
         self.scan(true);
     }
 
-    // Single-threaded: plain loads and stores.
-    fn atomic_cas(&mut self, old: lm::Reg, new: lm::Reg, addr: lm::Reg) {
-        let o = self.addr(addr, 0);
-        self.mem(0x29, o);
-        self.lset(L_T0);
-        self.lget(L_T0);
-        self.get(old);
-        self.op(0x51);
-        self.op(0x04);
-        self.op(0x40);
-        let o2 = self.addr(addr, 0);
-        self.get(new);
-        self.mem(0x37, o2);
-        self.op(0x0b);
-        self.lget(L_T0);
-        self.set(old);
-    }
-
-    fn atomic_add(&mut self, dst: lm::Reg, delta: lm::Reg, addr: lm::Reg) {
-        let o = self.addr(addr, 0);
-        self.mem(0x29, o);
-        self.lset(L_T0);
-        let o2 = self.addr(addr, 0);
-        self.lget(L_T0);
-        self.get(delta);
-        self.op(0x7c);
-        self.mem(0x37, o2);
-        self.lget(L_T0);
-        self.set(dst);
-    }
-
-    fn atomic_load(&mut self, dst: lm::Reg, addr: lm::Reg) {
-        self.load(8, dst, addr, 0);
-    }
-
-    fn atomic_store(&mut self, src: lm::Reg, addr: lm::Reg) {
-        self.store(8, src, addr, 0);
-    }
-
     // As arm64's: a frame record, 256 bytes where the registers are saved
     // (CTX as x0, RET as x8, LOC as x9, the need as x16; the rest 0), the
     // G's nesting count, SP and need, its limit cleared; then sym's result
@@ -1947,21 +2024,6 @@ impl Machine for Wasm {
         self.return0();
     }
 
-    // At a function's entry (before its prologue): a record of the caller's
-    // FP and the return address into it, then _navi_morestack with the
-    // need (I1).
-    fn call_morestack(&mut self) {
-        self.get(lm::I1);
-        self.gset(G_NEED);
-        self.push_record();
-        self.call_sym(&"_navi_morestack".to_string());
-        self.gload(G_SP, 8);
-        self.gset(G_RA);
-        self.gload(G_SP, 0);
-        self.gset(G_FP);
-        self.gadd(G_SP, 16);
-    }
-
     // _navi_poll: a record of the loop's FP and the return into it, then
     // _navi_morestack with need 0 (stop; the stack does not move).
     fn poll_stub(&mut self) {
@@ -1971,41 +2033,6 @@ impl Machine for Wasm {
         self.call_sym(&"_navi_morestack".to_string());
         self.pop_record();
         self.return0();
-    }
-
-    // The loop's registers (locals: lost if the stack unwinds) go below its
-    // SP, where the collector scans conservatively (between the poll's
-    // record and the loop's frame), and come back after.
-    fn call_poll(&mut self) {
-        let regs = self.spilled();
-        let size = ((8 * regs.len() as i64) + 15) & !15;
-        self.gadd(G_SP, -size);
-        let mut k = 0;
-        while k < regs.len() {
-            let x = regs[k];
-            let o = self.gaddr(G_SP, 8 * k as i64);
-            self.lget(L_REG0 + x as u32);
-            self.mem(0x37, o);
-            k += 1;
-        }
-        self.call_sym(&"_navi_poll".to_string());
-        k = 0;
-        while k < regs.len() {
-            let x = regs[k];
-            let o = self.gaddr(G_SP, 8 * k as i64);
-            self.mem(0x29, o);
-            self.lset(L_REG0 + x as u32);
-            k += 1;
-        }
-        self.gadd(G_SP, size);
-    }
-
-    // SP below the G's limit.
-    fn poll_check(&mut self, slow: LLabel) {
-        self.gget(G_SP);
-        self.gload(G_G, 0);
-        self.op(0x54);
-        self.jump_if(slow);
     }
 
     // No OS threads on js.
@@ -2060,31 +2087,6 @@ impl Machine for Wasm {
         self.i64c(0);
         self.gset(G_REASON);
         self.return1();
-    }
-
-    fn memory_copy(&mut self, dst: lm::Reg, src: lm::Reg, n: lm::Reg) {
-        self.get(dst);
-        self.op(0xa7);
-        self.get(src);
-        self.op(0xa7);
-        self.get(n);
-        self.op(0xa7);
-        self.op(0xfc);
-        self.u(10);
-        self.op(0);
-        self.op(0);
-    }
-
-    fn memory_fill(&mut self, dst: lm::Reg, val: lm::Reg, n: lm::Reg) {
-        self.get(dst);
-        self.op(0xa7);
-        self.get(val);
-        self.op(0xa7);
-        self.get(n);
-        self.op(0xa7);
-        self.op(0xfc);
-        self.u(11);
-        self.op(0);
     }
 
     // _navi_idle([SP] = milliseconds): back to JS until resume().
