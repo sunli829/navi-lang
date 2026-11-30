@@ -1,18 +1,12 @@
-#!/usr/bin/env python3
-"""Writes the /// docs of the integer and float types' inherent methods and
+"""The /// docs of the integer and float types' inherent methods and
 constants in lib/std/src/num.navi and lib/std/src/num/ext.navi, as Rust's
 std documents them (summary, details, # Panics, # Examples per type).
+tools/gennum.py, which generates those files, puts them in (document()).
 
-Usage: tools/numdocs.py [lib/std/src]: rewrites the docs of num.navi and
-num/ext.navi in place (the docs above each item are replaced, so running it
-again is a no-op). numdocs.py <dir> <out-dir>: reads num.navi and ext.navi
-from dir, writes them to out-dir.
-
-Prose is wrapped as navi fmt wraps comments (80 columns). Then check with
-navi test --doc lib/std src_num.
+Prose is wrapped as navi fmt wraps comments (80 columns); examples are
+written as navi fmt formats them. Check with navi test --doc lib/std num.
 """
 import re
-import sys
 import textwrap
 
 INTS = ["i8", "i16", "i32", "i64", "isize", "i128", "u8", "u16", "u32", "u64", "usize", "u128"]
@@ -92,14 +86,15 @@ def rotl(v, k, bits):
     return ((v << k) | (v >> (bits - k))) & m
 
 
-def byte_array(bs):
-    """[0x12, 0x34, ...], split over lines of 8 when long."""
+def byte_array(bs, per=8):
+    """[0x12, 0x34, ...], split over lines of per items when longer than 8
+    (as navi fmt fills them)."""
     items = [f"0x{b}" for b in bs]
     if len(items) <= 8:
         return ["[" + ", ".join(items) + "]"]
     lines = ["["]
-    for i in range(0, len(items), 8):
-        lines.append("    " + ", ".join(items[i:i + 8]) + ",")
+    for i in range(0, len(items), per):
+        lines.append("    " + ", ".join(items[i:i + per]) + ",")
     lines.append("]")
     return lines
 
@@ -133,7 +128,7 @@ def int_doc(c, name):
             if b <= 64:
                 ex = [f"assert_eq({T}::MIN, {c.min});"]
             else:
-                ex = [f'assert_eq({T}::MIN.to_string(), "{c.min}");']
+                ex = ["assert_eq(", f"    {T}::MIN.to_string(),", f'    "{c.min}",', ");"]
         else:
             what = "The smallest value that can be represented by this integer type (0)."
             ex = [f"assert_eq({T}::MIN, 0);"]
@@ -148,7 +143,7 @@ def int_doc(c, name):
         if c.max < (1 << 64):
             ex = [f"assert_eq({T}::MAX, {c.max});"]
         else:
-            ex = [f'assert_eq({T}::MAX.to_string(), "{c.max}");']
+            ex = ["assert_eq(", f"    {T}::MAX.to_string(),", f'    "{c.max}",', ");"]
         return doc(what, ex=ex)
 
     # Arithmetic: wrapping.
@@ -762,7 +757,7 @@ def int_doc(c, name):
         kind = name[3:5]
         if kind != "be":
             bs = bs[::-1]
-        arr = byte_array(bs)
+        arr = byte_array(bs, 14)
         summary = {"be": "Returns the memory representation of this integer as a byte array in big-endian "
                          "(network) byte order.",
                    "le": "Returns the memory representation of this integer as a byte array in little-endian "
@@ -786,7 +781,7 @@ def int_doc(c, name):
         kind = name[5:7]
         if kind != "be":
             bs = bs[::-1]
-        arr = byte_array(bs)
+        arr = byte_array(bs, 15)
         summary = {"be": "Creates an integer value from its representation as a byte array in big endian.",
                    "le": "Creates an integer value from its representation as a byte array in little endian.",
                    "ne": "Creates an integer value from its memory representation as a byte array in native "
@@ -799,7 +794,7 @@ def int_doc(c, name):
         if len(arr) == 1:
             ex = [f"let value = {T}::{name}({arr[0]});"]
         else:
-            ex = [f"let value = {T}::{name}("] + ["    " + l for l in arr[:-1]] + ["    " + arr[-1] + ","] + [");"]
+            ex = [f"let value = {T}::{name}(["] + arr[1:-1] + ["]);"]
         ex.append(f"assert_eq(value, {c.hexv(v)});")
         return doc(summary, details, ex=ex)
     if name == "from_str_radix":
@@ -1403,11 +1398,15 @@ def render(md, indent):
     return out
 
 
-def process(path_in, path_out, stats):
-    lines = open(path_in).read().split("\n")
+def document(text):
+    """text (num.navi or ext.navi without the docs this module writes) with
+    them: above each `pub fn` and `pub const` of an `impl <type>` block and
+    each item of OTHER, above its attributes."""
+    lines = text.split("\n")
     out = []
     cur = None
-    for i, line in enumerate(lines):
+    missing = []
+    for line in lines:
         m = re.match(r"^impl (\w+) \{$", line)
         if m and m.group(1) in INTS + FLOATS:
             cur = m.group(1)
@@ -1421,7 +1420,7 @@ def process(path_in, path_out, stats):
             c = C(cur)
             md = float_doc(c, name) if c.float else int_doc(c, name)
             if md is None:
-                stats.setdefault("missing", []).append(f"{cur}::{name}")
+                missing.append(f"{cur}::{name}")
         else:
             for k, v in OTHER.items():
                 if line == k or line.startswith(k + " ") or line.startswith(k + "("):
@@ -1430,44 +1429,15 @@ def process(path_in, path_out, stats):
         if md is None:
             out.append(line)
             continue
-        # The item's attributes and docs above it: drop its old docs, put the
-        # new ones above the attributes.
+        # The item's attributes go below its docs.
         j = len(out)
-        while j > 0 and re.match(r"^\s*(#\[|///)", out[j - 1]):
+        while j > 0 and re.match(r"^\s*#\[", out[j - 1]):
             j -= 1
-        head = [l for l in out[j:] if not re.match(r"^\s*///", l)]
+        head = out[j:]
         del out[j:]
-        if cur and out and out[-1].strip() not in ("", "{") and not out[-1].endswith("{"):
-            out.append("")
         out += render(md, indent)
         out += head
         out.append(line)
-        stats["n"] = stats.get("n", 0) + 1
-    open(path_out, "w").write("\n".join(out))
-
-
-def main():
-    if len(sys.argv) == 1:
-        here = __import__("os").path.dirname(__import__("os").path.abspath(__file__))
-        sys.argv.append(here + "/../lib/std/src")
-    src = sys.argv[1].rstrip("/")
-    dst = sys.argv[2].rstrip("/") if len(sys.argv) > 2 else src
-    if src.endswith("/src"):
-        # lib/std/src: num.navi and num/ext.navi in place.
-        stats = {}
-        process(f"{src}/num.navi", f"{dst}/num.navi", stats)
-        process(f"{src}/num/ext.navi", f"{dst}/num/ext.navi", stats)
-        print("documented:", stats.get("n"))
-        for m in stats.get("missing", []):
-            print("no template:", m)
-        return
-    stats = {}
-    for f in ("num.navi", "ext.navi"):
-        process(f"{src}/{f}", f"{dst}/{f}", stats)
-    print("documented:", stats.get("n"))
-    for m in stats.get("missing", []):
-        print("no template:", m)
-
-
-if __name__ == "__main__":
-    main()
+    if missing:
+        raise SystemExit("numdocs: no docs for " + ", ".join(missing))
+    return "\n".join(out)
