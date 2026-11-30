@@ -5,10 +5,14 @@
 //! on a concrete type becomes a call of its impl's method. The
 //! optimizations then work on concrete code only: inlining sees through
 //! the trait calls of generic code, escape analysis and SROA see concrete
-//! types. Generic bodies stay as they are: templates (escape analysis still
-//! summarizes them, for the impls a dyn or builtin call may reach), and the
-//! code generator instantiates them for what it finds only then (vtables,
-//! builtin impls).
+//! types. What the code generator would otherwise make only then is made
+//! here too, so it goes through the optimizations: the shims of builtin
+//! impls, constructor thunks, the std::rt::native functions of intrinsics
+//! the backends do not generate, and the methods of every vtable a
+//! concrete value is made into (-d mircheck reports what the code
+//! generator still builds). Generic bodies stay as they are: templates
+//! (escape analysis still summarizes them; an instance made after the
+//! optimizations boxes every local whose address is taken).
 
 use std::collections::HashMap;
 
@@ -133,6 +137,9 @@ pub fn instance(
         return None;
     }
     let tmpl = p.func(d)?;
+    if p.optimized {
+        p.late_built.push(`${d.name} (an instance)`.to_string());
+    }
     let mut m: ParamMap = HashMap::new();
     let all = p.info.generics_of(d).all();
     let mut i = 0;
@@ -142,6 +149,18 @@ pub fn instance(
     }
     let n = made.len();
     let f = crate::mir::inline::instantiate(p.info, tmpl, m, st, made);
+    if p.optimized {
+        // Made by the code generator: what the template's escape analysis
+        // did not see (a shim made since) may keep a pointer, so every
+        // local whose address is taken goes to the heap (as without escape
+        // analysis).
+        crate::mir::boxing::box_address_taken(p.info.ctx, f);
+        let mut i = n;
+        while i < made.len() {
+            crate::mir::boxing::box_address_taken(p.info.ctx, made[i]);
+            i += 1;
+        }
+    }
     p.instances.insert(key, f);
     p.inst_depth.insert(f.id, depth);
     let mut i = n;
@@ -165,9 +184,24 @@ pub fn monomorphize(p: &mut Program, funcs: &Vec<&mut Func>) -> Vec<&mut Func> {
     for f in funcs.iter() {
         m.work.push((*f, 0));
     }
-    while let Some((f, depth)) = m.work.pop() {
-        m.func(f, depth);
+    let mut late: Vec<&mut Func> = Vec::new();
+    p.late = Some(late);
+    loop {
+        while let Some((f, depth)) = m.work.pop() {
+            m.func(f, depth);
+        }
+        // Concrete functions built only now (what a shim or a vtable
+        // calls): they go through the optimizations too.
+        if late.len() == 0 {
+            break;
+        }
+        for f in late.iter() {
+            m.out.push(*f);
+            m.work.push((*f, 0));
+        }
+        late.clear();
     }
+    p.late = None;
     m.out
 }
 
@@ -223,6 +257,16 @@ impl Mono {
                     let ns = visit::rewrite_stmt(rw, s);
                     if rw.changed {
                         b.stmts[si] = ns;
+                    }
+                }
+                if let Stmt::Assign { rv, .. } = s {
+                    if let Rvalue::MakeDyn {
+                        concrete: t, to, ..
+                    } = rv
+                    {
+                        if concrete(*t) {
+                            self.vtable(*t, to.el(), depth);
+                        }
                     }
                 }
                 si += 1;
@@ -437,13 +481,10 @@ impl Mono {
             return None;
         }
         let r = c.fn_ref.unwrap();
-        if r.closure.is_some() || r.ctor || r.inst.is_some() {
+        if r.closure.is_some() || r.inst.is_some() {
             return None;
         }
         let d = r.def?;
-        if special(d) {
-            return None;
-        }
         let info = self.p.info;
         let mut args: Vec<&Type> = Vec::new();
         for a in r.args.iter() {
@@ -453,6 +494,15 @@ impl Mono {
             }
             args.push(x);
         }
+        if r.ctor {
+            return self.ctor_value(c, d, args);
+        }
+        if fn_has_attr(d, "intrinsic") {
+            return self.native(c, d, args, depth);
+        }
+        if special(d) {
+            return None;
+        }
         let mut def = d;
         let mut st: Option<&Type> = None;
         if in_trait(d) {
@@ -461,22 +511,118 @@ impl Mono {
                 return None;
             }
             let res = info.resolve_method(d, s, &args)?;
-            if res.is_virtual || res.builtin.len() > 0 {
+            if res.is_virtual {
                 return None;
+            }
+            if res.builtin.len() > 0 {
+                if crate::mir::shims::uses_shim(res.builtin.as_str(), d.name.as_str()) {
+                    return Some(self.shim(c, res.builtin.as_str(), d, s, args));
+                }
+                // (The trait's own method, for the builtin impl.)
+                return self.call_of(c, d, args, Some(s), depth);
             }
             def = res.def;
             args = res.args.clone();
             st = res.self_ty;
         }
-        if !generic_def(self.p, def) {
-            if std::ptr::eq(def, d) {
-                return None;
-            }
-            // A trait method of a concrete type: its impl's.
+        if !generic_def(self.p, def) && std::ptr::eq(def, d) {
+            return None;
+        }
+        // (A trait method of a concrete type: its impl's.)
+        self.call_of(c, def, args, st, depth)
+    }
+}
+
+impl Mono {
+    // A builtin impl's method: its shim, made now (it goes through the
+    // optimizations and is monomorphized in turn).
+    fn shim(
+        &mut self,
+        c: &Const,
+        trait_name: &str,
+        d: &mut Def,
+        self_ty: &Type,
+        args: Vec<&Type>,
+    ) -> Operand {
+        let key = crate::mir::shims::shim_key(trait_name, d, self_ty, &args);
+        let fresh = !self.p.shims.contains_key(&key);
+        let g = self.p.shim(trait_name, d, self_ty, &args);
+        if fresh {
+            self.out.push(g);
+            self.work.push((g, 0));
+        }
+        with_ref(
+            c,
+            &FnRef {
+                def: Some(d),
+                args,
+                self_ty: Some(self_ty),
+                closure: None,
+                ctor: false,
+                inst: Some(g),
+            },
+        )
+    }
+
+    // A struct or variant constructor used as a function value: its thunk.
+    fn ctor_value(&mut self, c: &Const, d: &mut Def, args: Vec<&Type>) -> Option<Operand> {
+        let ctx = self.p.info.ctx;
+        let adt = if d.kind == resolve::DEF_VARIANT {
+            ctx.adt(d.parent.unwrap(), args.clone())
+        } else {
+            ctx.adt(d, args.clone())
+        };
+        let key = `ctor.${d.id}.${adt.id}`.to_string();
+        let fresh = !self.p.shims.contains_key(&key);
+        let g = self.p.ctor_thunk(d, adt);
+        if fresh {
+            self.out.push(g);
+        }
+        Some(with_ref(
+            c,
+            &FnRef {
+                def: Some(d),
+                args,
+                self_ty: None,
+                closure: None,
+                ctor: true,
+                inst: Some(g),
+            },
+        ))
+    }
+
+    // An intrinsic the backends do not generate: a call of its function
+    // in std::rt::native (its instance, for a generic one).
+    fn native(
+        &mut self,
+        c: &Const,
+        d: &mut Def,
+        args: Vec<&Type>,
+        depth: usize,
+    ) -> Option<Operand> {
+        if crate::mir::intrinsic::has(d.name.as_str(), crate::mir::intrinsic::INLINE) {
+            return None;
+        }
+        let nd = native_def(self.p, d.name.as_str())?;
+        self.call_of(c, nd, args, None, depth)
+    }
+
+    // A call of d (args for its generic parameters): of its instance for a
+    // generic function, made the first time.
+    fn call_of(
+        &mut self,
+        c: &Const,
+        d: &mut Def,
+        args: Vec<&Type>,
+        st: Option<&Type>,
+        depth: usize,
+    ) -> Option<Operand> {
+        if !generic_def(self.p, d) {
+            self.p.func(d)?;
             return Some(with_ref(
                 c,
                 &FnRef {
-                    def: Some(def),
+                    def: Some(d),
                     args,
                     self_ty: None,
                     closure: None,
@@ -485,10 +631,10 @@ impl Mono {
                 },
             ));
         }
-        let sty = if in_trait(def) { st } else { None };
-        let key = inst_key(def, &args, sty);
+        let sty = if in_trait(d) { st } else { None };
+        let key = inst_key(d, &args, sty);
         let fresh = !self.p.instances.contains_key(&key);
-        let g = instance(self.p, def, &args, st, &mut self.made, depth + 1)?;
+        let g = instance(self.p, d, &args, st, &mut self.made, depth + 1)?;
         if fresh {
             self.out.push(g);
             self.work.push((g, depth + 1));
@@ -501,7 +647,7 @@ impl Mono {
         Some(with_ref(
             c,
             &FnRef {
-                def: Some(def),
+                def: Some(d),
                 args,
                 self_ty: sty,
                 closure: None,
@@ -509,6 +655,71 @@ impl Mono {
                 inst: Some(g),
             },
         ))
+    }
+
+    // A value of concrete type t made into dyn_ty: the methods of its vtable
+    // (the code generator finds them made).
+    fn vtable(&mut self, t: &Type, dyn_ty: &Type, depth: usize) {
+        let info = self.p.info;
+        for m in dyn_methods(info, dyn_ty).iter() {
+            let r = &FnRef {
+                def: Some(*m),
+                args: Vec::new(),
+                self_ty: Some(t),
+                closure: None,
+                ctor: false,
+                inst: None,
+            };
+            let k = cnst(C_FN, None);
+            k.fn_ref = Some(r);
+            self.op(&const_op(k), depth);
+        }
+    }
+}
+
+/// The dyn-callable methods of a dyn type's traits, in vtable order.
+pub fn dyn_methods(info: &mut crate::types::collect::Info, dyn_ty: &Type) -> Vec<&mut Def> {
+    let mut out = Vec::new();
+    for b in dyn_ty.bounds.iter() {
+        let tr = &crate::types::TraitRef {
+            tdef: b.tdef,
+            self_ty: Some(dyn_ty),
+            args: b.args.clone(),
+            bindings: Vec::new(),
+        };
+        for s in info.supertraits(tr).iter() {
+            for m in info.trait_methods(s.trait_def()).iter() {
+                if info.dyn_callable(*m) {
+                    out.push(*m);
+                }
+            }
+        }
+    }
+    out
+}
+
+// std::rt::native's function named name.
+fn native_def(p: &mut Program, name: &str) -> Option<&mut Def> {
+    for c in p.info.res.crates.iter() {
+        if !c.is_std {
+            continue;
+        }
+        let rt = c.root.unwrap().lookup("rt", resolve::TYPE_NS)?.res.def?;
+        let n = rt
+            .module
+            .unwrap()
+            .lookup("native", resolve::TYPE_NS)?
+            .res
+            .def?;
+        return n.module.unwrap().lookup(name, resolve::VALUE_NS)?.res.def;
+    }
+    None
+}
+
+fn fn_has_attr(d: &Def, name: &str) -> bool {
+    match &d.node {
+        resolve::Node::Item(crate::syntax::ast::Item::Fn(fd)) => has_attr(&fd.base.attrs, name),
+        _ => false,
     }
 }
 

@@ -152,6 +152,7 @@
 | I1 | 带捕获的闭包仍能转成 `fn(A) -> B`，编译器和 std 里有 105 处靠它（`util::par_for`、http 的处理函数、`thread::spawn`、`catch_unwind`、调度器的 `go` 等）；`fn` 因此还不是单纯的函数指针 | 每个闭包都有自己的类型（同 Rust），只有不带捕获的能转成 `fn`；if/match 的分支各是一个闭包时，不带捕获的统一转成 `fn`，带捕获的报错；接收闭包的参数和字段改成泛型或 `&dyn Fn`；运行时接口改成 `&mut dyn FnMut()` | L |
 | I2 | js-wasm32 上 `thread::spawn`、`catch_unwind` 改成 `F: FnMut` 后，`collections_release` 的 `removed_values_are_freed` 稳定失败（396 个删掉的值里 126 个活着）；原生平台通过，测试里加一行打印就通过。CI 在 macos-x64 上也偶发过一次。疑似某处陈旧的地址被当成根 | 找出留住它们的根；和 I1 一起做 | M |
 | I3 | `str` 的 `Pattern` 只对 `fn(char) -> bool` 实现，闭包不按类型生成代码：对 `F: FnMut(char) -> bool` 的通用 impl 会和 `char`、`&str` 的 impl 重叠，一致性检查没有否定推理 | 一致性检查知道闭包和函数项类型只实现 `Fn`/`FnMut`；然后改成通用 impl | S–M |
+| I4 | CI 偶发：`NAVI_DEBUG=gcverify` 下 “concurrent mark missed reachable objects”（2026-11-30 macos-arm64 的 gc_weak、linux-arm64 的 wait_cleanup），Windows 的 std 文档测试里 fs 操作报 “The handle is invalid”（同日两次）；本机复现不出 | 找出漏标的对象和句柄失效的原因 | M |
 
 D9 的“两份 shape 键”已随单态化删除（902a590）。
 
@@ -185,3 +186,5 @@ D9 的“两份 shape 键”已随单态化删除（902a590）。
 | D6（小部分） | 完成（2026-11-30）：`Bin`/`Un` 有显式的 `checked`（程序写的 + - * 和取负检查溢出；编译器生成的计数、长度检查后的偏移不会溢出，不检查）。原来 copyprop 把 `pos == 0` 当作不会溢出（可删），ssagen 却对所有加减乘都加溢出检查；`a..=b` 换成半开区间时的 `b + 1` 显式检查（`..=usize::MAX` 仍 panic）。`Operand` 改枚举（大部分）未做 |
 
 | D9 | 完成（2026-11-30）：MIR 的构造器（函数体、闭包、Debug/Display 的格式化闭包、内建 impl 的 shim、构造器 thunk、测试 harness）建完都过 `mir::build::finish_func`：i128 降级、`std::build` 的调用换成常量、逃逸分析看不到的函数把取了地址的局部变量装箱。原来 thunk、格式化闭包和 harness 不做 i128 降级，`std::build` 只对 `Program::build` 建的函数换（每次还把已有的闭包全部重扫一遍）。手拼函数用 `Func::add_local`/`add_block`。intrinsic 的性质合成一张表 `mir/intrinsic.navi`（后端是否内联生成、是否算普通运算、是否按类型生成、是否分配、逃逸摘要），原来代码生成、内联、逃逸分析、noheap 各有一份名字表。编译器的输出逐字节不变 |
+| D1 | 完成（2026-11-30）：`mir/visit.navi`，照 rustc 的 MIR visitor：`Visitor` 看到每个位置及其用法（读、写、借用）、每个操作数、装箱和声明的局部变量；`Rewriter` 重建语句或终结符，映射位置、写入的位置、操作数、局部变量、类型、源码位置、块和闭包。boxing、copyprop（扫描和改写）、refprop、SROA、内联的复制、单态化、可达性遍历、去虚化的环境检查、MIR 校验器都改用它们（少了约 1000 行各自对语句、rvalue、终结符的 match）。单态化因此看到所有操作数里的函数常量（原来漏了二元运算、MakeDyn、switch、assert 里的）。编译器的输出逐字节不变。逃逸分析、后端的降级按种类各有语义，不套用 |
+| D3、D4 | 完成（2026-11-30）：代码生成不再在优化之后造函数。单态化顺带造出：内建 impl 的 shim、构造器 thunk、后端不生成的 intrinsic 在 `std::rt::native` 里的实现（`copy<T>` 等）、每个由具体类型转成 `dyn` 的值的 vtable 方法；单态化期间才建的具体函数（shim 调用的）也加入管线。这些都过内联、copyprop、逃逸分析和 SROA。逃逸分析把 shim 当作它所实现的 trait 方法的 impl 登记（`Func::shim_for`），删掉手写的模型（Clone/Deref/Index 的结果、shim 转调各部分、“Debug 的 shim 留住 Formatter”）。编译编译器时代码生成原来还造约 490 个实例和 160 个 shim，现在是 0；`-d mircheck` 报告代码生成还造的函数（tests/run 全部为 0，`tools/test.sh` 用它编编译器）。万一还有，优化之后造的实例把取了地址的局部变量都放到堆上（同无逃逸分析）。编译器 14.05 → 14.09 MB（shim 和 `copy<T>` 被内联） |
