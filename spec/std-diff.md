@@ -8,7 +8,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | 规则 | Rust | navi | 原因 |
 |---|---|---|---|
 | 去掉生命周期 | `fn iter(&self) -> Iter<'_, T>` | `fn iter(&self) -> Iter<T>` | 没有生命周期 |
-| 闭包参数 | `F: FnMut(T) -> U`；`FnOnce` | `F: FnMut(T) -> U`（`Fn`、`FnMut` 同 Rust）；Rust 写 `FnOnce` 的地方写 `FnMut`。下列 API 还收函数指针类型 `fn(T) -> U`（带捕获的闭包也能转成它，docs/refactor.md I1）：`thread::spawn`、`panic::catch_unwind`、`Once::call_once`、`OnceLock::get_or_init`、`LazyLock::new`、`Condvar::wait_while`、原子类型的 `fetch_update`、`gc::add_cleanup`、http 的处理函数、`log::Builder::format`、`Url::socket_addrs`、`rand` 的 `Distribution::map`、`js::Func::new` | 没有 `FnOnce`：没有 move，调用闭包不会拿走任何东西；修改了捕获变量的闭包只实现 `FnMut`（通过 `&` 读出的捕获变量是 `&`，同 `&mut` 字段的降级规则） |
+| 闭包参数 | `F: FnMut(T) -> U`；`FnOnce` | `F: FnMut(T) -> U`（`Fn`、`FnMut` 同 Rust）；Rust 写 `FnOnce` 的地方写 `FnMut`。下列 API 还收函数指针类型 `fn(T) -> U`（带捕获的闭包也能转成它，docs/refactor.md I1）：http 的处理函数、`Url::socket_addrs`。存下闭包的类型不带闭包的类型参数：`LazyLock<T>`（Rust 是 `LazyLock<T, F = fn() -> T>`）、`Distribution::map` 返回的 `DistMap<D, T, U>`（Rust 是 `Map<D, F, T, S>`），闭包放在堆上，经 `dyn FnMut`/`dyn Fn` 调用；`gc::add_cleanup`、`log::Builder::format`、`js::Func::new` 同样 | 没有 `FnOnce`：没有 move，调用闭包不会拿走任何东西；修改了捕获变量的闭包只实现 `FnMut`（通过 `&` 读出的捕获变量是 `&`，同 `&mut` 字段的降级规则） |
 | 消费 `self` 的方法 | `into_iter(self)` 会 move | 名字不变，语义变为拷贝或共享 | 没有 move |
 | 宏 | `println!`、`panic!`、`assert_eq!`、`format!`、`format_args!` | 普通函数和模板字符串：模板字符串是 `fmt::Arguments`（`format_args!`），`` `...`.to_string() `` 是 `format!` | 没有宏 |
 
@@ -31,7 +31,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 |---|---|---|
 | channel 在所有 `Sender` 被 drop 后关闭 | `Sender::close()` | 新增 API |
 | 所有 `Receiver` 被 drop 后，发送方得到 `Disconnected`（`send`、`try_send`、`send_timeout` 失败，阻塞的发送方被叫醒） | `Receiver::close()`（新增 API：丢掉通道里剩下的值）；没调用时，GC 发现没有 `Receiver` 引用了，也同样关闭，只是要等到一次回收（最迟是每 2 分钟一次的强制回收） | 没有 Drop，GC 只能事后发现 |
-| `Mutex<T>`、`RwLock<T>` 带数据，`lock()` 返回 guard，drop 时解锁 | 同 Go 的 `sync.Mutex`、`sync.RWMutex`：不带数据，`lock()` / `unlock()`、`try_lock() -> bool`（`RwLock` 另有 `read_lock()` / `read_unlock()`、`try_read_lock()`），由调用者配对（通常用 `defer`）；三者都是句柄（同集合）：拷贝得到的是同一把锁，含锁的结构体可以随意拷贝，`clone()` 得到一把新的、未加锁的锁（同克隆集合得到新集合）；`Condvar::wait(&Mutex)`，`wait_while(&Mutex, fn() -> bool)`；没有锁中毒、`with_lock`、`get_mut`、`into_inner` | 没有 Drop，guard 无法在作用域结束时释放；数据放在锁旁边，需要改它的方法收 `&mut self`（同 Go，见 spec 1.14 第 5 条） |
+| `Mutex<T>`、`RwLock<T>` 带数据，`lock()` 返回 guard，drop 时解锁 | 同 Go 的 `sync.Mutex`、`sync.RWMutex`：不带数据，`lock()` / `unlock()`、`try_lock() -> bool`（`RwLock` 另有 `read_lock()` / `read_unlock()`、`try_read_lock()`），由调用者配对（通常用 `defer`）；三者都是句柄（同集合）：拷贝得到的是同一把锁，含锁的结构体可以随意拷贝，`clone()` 得到一把新的、未加锁的锁（同克隆集合得到新集合）；`Condvar::wait(&Mutex)`，`wait_while(&Mutex, F: FnMut() -> bool)`；没有锁中毒、`with_lock`、`get_mut`、`into_inner` | 没有 Drop，guard 无法在作用域结束时释放；数据放在锁旁边，需要改它的方法收 `&mut self`（同 Go，见 spec 1.14 第 5 条） |
 | 文件、socket、管道在 drop 时关闭 | `File::close()`、`ChildStdin`/`ChildStdout`/`ChildStderr::close()`，配合 `defer` | 重复调用无害；`Child::wait`/`wait_with_output` 会先关掉仍留在 `Child` 里的 `stdin`（同 Rust），被 `take()` 走的要自己 `close()`，子进程才读到输入结束 |
 
 ## 4. 行为差异
@@ -51,7 +51,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | `Once`、`OnceLock`、`LazyLock`、`Barrier` | 不能拷贝（没有 move 时也只能借用） | 句柄（同 `Mutex`）：拷贝得到的是同一个；`OnceLock` 的 `clone()` 得到一个新的、装着值的克隆的格子；`Once`、`LazyLock`、`Barrier` 没有 `clone()`（同 Rust） |
 | 线程里 panic | 只结束该线程，`join()` 返回 `Err` | 相同 |
 | panic 的载荷 | `Box<dyn Any + Send>`，通常装着消息 | `std::panic::PanicPayload`：`message()` 和 `location()`；`thread::Result<T> = Result<T, PanicPayload>` |
-| `catch_unwind` 的参数 | `F: FnOnce() -> R + UnwindSafe` | `fn() -> R`（没有 `UnwindSafe`）；被捕获的 panic 仍会先打印消息（同 Rust 的默认 hook） |
+| `catch_unwind` 的参数 | `F: FnOnce() -> R + UnwindSafe` | `F: FnMut() -> R`（没有 `UnwindSafe`）；被捕获的 panic 仍会先打印消息（同 Rust 的默认 hook） |
 | `&T` | 共享借用，保证期间没有人写 | 浅只读：只禁止通过这条路径直接写，不保证别人没在写（见 language.md 1.3） |
 | 从 `String` 取得的 `&str`（`as_str()`、`&s[..]`、`trim()` 的结果等） | 借用期间 `String` 不能改 | 是 `String` 缓冲区的视图：之后 `clear()`/`truncate()` 再 `push_str` 会复用这块缓冲区，先前取得的 `&str` 内容跟着变（例如用 `read_line` 的缓冲区做 `HashMap<&str, _>` 的键）；要保存时用 `to_string()` 拷一份。切片落在字符中间时同 Rust panic |
 
@@ -67,7 +67,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | `std::io::{print, println, eprint, eprintln}` | 代替 `print!` 系列宏，参数类型 `impl Display` |
 | `std::panic::{panic, assert, assert_msg, assert_eq, assert_ne, todo, unimplemented, unreachable}`（都在 prelude 里） | 代替对应的宏，带 `#[track_caller]`；`assert(cond: bool)` 失败时的消息只是 `assertion failed`（没有表达式的文字），要自定义消息用 navi 新增的 `assert_msg(cond: bool, msg: impl Display)`（Rust 的 `assert!(cond, "...")`）；`todo()`、`unimplemented()`、`unreachable()` 不带参数；没有 `debug_assert!` 系列：只有一种构建模式（spec 1.2），断言一直生效，用 `assert`；`assert_eq<A: PartialEq<B> + Debug, B: Debug>(left: A, right: B)` 和宏一样允许两边类型不同（如 `String` 对 `&str`），参数按值传（没有 move，只是浅拷贝） |
 | `Sender::close()` | 见第 3 节 |
-| `std::gc` | `collect()`（同 Go 的 `runtime.GC`）、`stats()`、`set_min_heap(bytes)`（M9）、`set_percent(percent)`（同 Go 的 `debug.SetGCPercent`）、`free_os_memory()`（同 Go 的 `debug.FreeOSMemory`）、`set_memory_limit(bytes)`（同 Go 的 `debug.SetMemoryLimit`；环境变量 `NAVI_GC`、`NAVI_MEMLIMIT` 同 `GOGC`、`GOMEMLIMIT`）、`Weak<T>`（同 Go 的 `weak.Pointer`：`new(&T)`、`upgrade()`）、`add_cleanup(&T, fn(A), A) -> Cleanup`（同 Go 的 `runtime.AddCleanup`）|
+| `std::gc` | `collect()`（同 Go 的 `runtime.GC`）、`stats()`、`set_min_heap(bytes)`（M9）、`set_percent(percent)`（同 Go 的 `debug.SetGCPercent`）、`free_os_memory()`（同 Go 的 `debug.FreeOSMemory`）、`set_memory_limit(bytes)`（同 Go 的 `debug.SetMemoryLimit`；环境变量 `NAVI_GC`、`NAVI_MEMLIMIT` 同 `GOGC`、`GOMEMLIMIT`）、`Weak<T>`（同 Go 的 `weak.Pointer`：`new(&T)`、`upgrade()`）、`add_cleanup(&T, F: FnMut(A), A) -> Cleanup`（同 Go 的 `runtime.AddCleanup`）|
 | `std::unique` | `Handle<T>`（同 Go 的 `unique` 包：`Handle::new(v)`、`value()`，相等的值同一个句柄；Rust 的 std 没有） |
 | `std::bench::Bencher` | `navi bench` 用（Rust 里是不稳定的 `test::Bencher`）：`iter(f)` |
 | `std::serde` | 照搬 serde 这个 crate（Rust 的 std 没有）：`Serialize`、`Serializer`、`Deserialize`、`Deserializer`、`Visitor`、`SeqAccess`、`MapAccess`、`EnumAccess` 等，签名去掉生命周期；`#[derive(Serialize, Deserialize)]` 是 std 里的派生宏（`use std::serde::{Serialize, Deserialize}` 同时引入 trait 和宏，同 serde 的 derive 特性），`#[serde(...)]` 支持 rename、rename_all、skip、skip_serializing、skip_deserializing、default、skip_serializing_if、deny_unknown_fields；枚举的四种表示都有：默认的外部标记，`tag`（内部标记）、`tag` + `content`（相邻标记）、`untagged`（反序列化时先读成 `private::Content` 再按标记或逐个变体去试，同 serde） |
@@ -239,7 +239,7 @@ Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std�
 | `StandardUniform` 的元组 | 最多 12 个元素 | 最多 6 个 | 先做常用的 |
 | `IteratorRandom::choose`、`choose_multiple`，`IndexedRandom::choose_multiple` | 有 | 有，分布相同，但抽取顺序和 crate 不同（同一个种子的结果不同） | 简化 |
 | `WeightedIndex::new` | 参数是元素可 `Borrow<X>` 的迭代器 | 元素就是 `X` 的迭代器（传数组或 `Vec`，不能传 `&[X]`） | 历史原因：当时没有 `Borrow` |
-| `Distribution::map` | 闭包是 `FnMut` | `fn(T) -> U` | 还没改成泛型（docs/refactor.md I1） |
+| `Distribution::map` | `F: Fn(T) -> S`，返回 `Map<D, F, T, S>` | `F: Fn(T) -> U`，返回 `DistMap<D, T, U>`（闭包放在堆上） | 返回类型里不带闭包的类型 |
 | `rand::distr` 的其他分布（`Slice`、`WeightedAliasIndex`、rand_distr 里的正态分布等） | 有 | 没有 | 暂不需要 |
 
 ### std::chrono（chrono crate 0.4）

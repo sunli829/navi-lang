@@ -77,7 +77,7 @@ fn get(&self, key: &str) -> Value {
 |---|---|---|
 | `Mutex` | `new()`、`lock()`、`unlock()`、`try_lock() -> bool` | `sync.Mutex` |
 | `RwLock` | `new()`、`lock()`、`unlock()`、`read_lock()`、`read_unlock()`、`try_lock()`、`try_read_lock()` | `sync.RWMutex` |
-| `Condvar` | `new()`、`wait(&Mutex)`、`wait_timeout(&Mutex, Duration)`、`wait_while(&Mutex, fn() -> bool)`、`notify_one()`、`notify_all()` | `sync.Cond` |
+| `Condvar` | `new()`、`wait(&Mutex)`、`wait_timeout(&Mutex, Duration)`、`wait_while(&Mutex, F: FnMut() -> bool)`、`notify_one()`、`notify_all()` | `sync.Cond` |
 
 - 类型名和路径保持 Rust 的（`std::sync::Mutex` 等），语义同 Go：不带类型参数，不保护任何数据，加锁和解锁由调用者配对。
 - 去掉 `Mutex<T>` 的 `with_lock`、`get_mut`、`into_inner`，`RwLock<T>` 的 `read`/`write` 返回数据的形式、`with_read`/`with_write`。
