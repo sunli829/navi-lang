@@ -1,0 +1,235 @@
+// std::net deadlines (Go's SetDeadline) and the Conn trait: a deadline
+// bounds a whole exchange where a timeout starts anew on each read, ends a
+// read already waiting, fails at once once passed, and can be moved; a
+// Dialer's deadline; a TlsStream is a Conn whose deadlines and close are
+// its TCP stream's.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Conn, Dialer, TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::tls::{Certificate, Identity, TlsAcceptor, TlsConnector};
+
+// A server sending one byte every 20 ms, 30 times, on each connection.
+fn trickler() -> (TcpListener, std::net::SocketAddr) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let srv = l.clone();
+    thread::spawn(|| {
+        for c in srv.incoming() {
+            let mut s: TcpStream = match c {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            thread::spawn(|| {
+                let mut i = 0;
+                while i < 30 {
+                    thread::sleep(Duration::from_millis(20));
+                    if s.write_all(b"x").is_err() {
+                        break;
+                    }
+                    i += 1;
+                }
+                s.close();
+            });
+        }
+    });
+    (l, addr)
+}
+
+#[test]
+fn a_deadline_bounds_the_whole_exchange() {
+    let (l, addr) = trickler();
+    // A timeout: each read waits 20 ms at most, so all 30 bytes come.
+    let mut s = TcpStream::connect(addr.clone()).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let mut all: Vec<u8> = Vec::new();
+    s.read_to_end(&mut all).unwrap();
+    assert_eq(all.len(), 30);
+    s.close();
+
+    // A deadline 150 ms away: the bytes keep coming, but it does not move.
+    let mut s = TcpStream::connect(addr.clone()).unwrap();
+    let t0 = Instant::now();
+    s.set_deadline(Some(t0 + Duration::from_millis(150))).unwrap();
+    let mut got = 0;
+    let mut buf = [0u8; 8];
+    let err = loop {
+        match s.read(&mut buf) {
+            Ok(0) => panic("the stream ended before the deadline"),
+            Ok(n) => got += n,
+            Err(e) => break e,
+        }
+    };
+    let took = t0.elapsed();
+    assert_eq(err.kind(), ErrorKind::TimedOut);
+    assert(got > 0 && got < 30);
+    assert(took >= Duration::from_millis(150) && took < Duration::from_secs(2));
+    // Passed: a read fails at once, even with bytes waiting.
+    thread::sleep(Duration::from_millis(50));
+    assert_eq(s.read(&mut buf).unwrap_err().kind(), ErrorKind::TimedOut);
+    // Moved: reading goes on.
+    s.set_read_deadline(None).unwrap();
+    let mut rest: Vec<u8> = Vec::new();
+    s.read_to_end(&mut rest).unwrap();
+    assert_eq(got + rest.len(), 30);
+    s.close();
+    l.close();
+}
+
+// (On Windows an operation keeps the deadline it started with.)
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn a_new_deadline_reaches_a_waiting_read() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (peer, _) = l.accept().unwrap();
+    // Far away, then brought near by another thread.
+    s.set_read_deadline(Some(Instant::now() + Duration::from_secs(60))).unwrap();
+    let mut r = s.clone();
+    let h = thread::spawn(|| -> (ErrorKind, Duration) {
+        let t0 = Instant::now();
+        let e = r.read(&mut [0u8; 4]).unwrap_err();
+        (e.kind(), t0.elapsed())
+    });
+    thread::sleep(Duration::from_millis(50));
+    s.set_read_deadline(Some(Instant::now() + Duration::from_millis(50))).unwrap();
+    let (kind, took) = h.join().unwrap();
+    assert_eq(kind, ErrorKind::TimedOut);
+    assert(took < Duration::from_secs(5));
+    // A deadline in the past ends a waiting read at once; writes are not
+    // affected by the read deadline.
+    s.set_read_deadline(None).unwrap();
+    let mut r = s.clone();
+    let h = thread::spawn(|| r.read(&mut [0u8; 4]).unwrap_err().kind());
+    thread::sleep(Duration::from_millis(30));
+    s.set_deadline(Some(Instant::now())).unwrap();
+    assert_eq(h.join().unwrap(), ErrorKind::TimedOut);
+    let mut w = s.clone();
+    assert_eq(w.write(b"x").unwrap_err().kind(), ErrorKind::TimedOut);
+    s.close();
+    peer.close();
+    l.close();
+}
+
+#[test]
+fn dialer() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let s = Dialer::new()
+        .timeout(Duration::from_secs(5))
+        .keepalive(Some(Duration::from_secs(30)))
+        .connect(addr.clone())
+        .unwrap();
+    s.close();
+    let s = Dialer::new().keepalive(None).connect(addr.clone()).unwrap();
+    s.close();
+    let e = Dialer::new()
+        .deadline(Some(Instant::now() - Duration::from_millis(1)))
+        .connect(addr.clone())
+        .unwrap_err();
+    assert_eq(e.kind(), ErrorKind::TimedOut);
+    l.close();
+    // Nothing listening: the address's error.
+    let e = Dialer::new().timeout(Duration::from_secs(5)).connect(addr).unwrap_err();
+    assert_eq(e.kind(), ErrorKind::ConnectionRefused);
+}
+
+// Reads a line through any connection, within d.
+fn line_within(c: &mut dyn Conn, d: Duration) -> std::io::Result<String> {
+    c.set_read_deadline(Some(Instant::now() + d))?;
+    let mut out: Vec<u8> = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        if c.read(&mut b)? == 0 || b[0] == b'\n' {
+            break;
+        }
+        out.push(b[0]);
+    }
+    Ok(String::from_utf8_lossy(out.as_slice()))
+}
+
+#[test]
+fn tls_forwards_deadlines_and_close() {
+    let identity = Identity::from_pkcs8(CERT.as_bytes(), KEY.as_bytes()).unwrap();
+    let acceptor = TlsAcceptor::new(identity).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpmc::channel::<String>();
+    let (go_tx, go_rx) = std::sync::mpmc::channel::<u8>();
+    thread::spawn(|| {
+        let (s, _) = l.accept().unwrap();
+        let mut tls = acceptor.accept(s).unwrap();
+        // Silent until told, then a line; then reads until the client's
+        // close_notify (the end of the stream).
+        go_rx.recv().unwrap();
+        tls.write_all(b"hello\n").unwrap();
+        let mut rest: Vec<u8> = Vec::new();
+        let r = tls.read_to_end(&mut rest);
+        tx.send(match r {
+            Ok(n) => `eof ${n}`.to_string(),
+            Err(e) => `error ${e}`.to_string(),
+        })
+        .unwrap();
+        tls.close();
+    });
+    let connector = TlsConnector::builder()
+        .add_root_certificate(Certificate::from_pem(ROOT.as_bytes()).unwrap())
+        .disable_built_in_roots(true)
+        .build()
+        .unwrap();
+    let tcp = TcpStream::connect(addr.clone()).unwrap();
+    let mut tls = connector.connect("localhost", tcp.clone()).unwrap();
+    assert_eq(Conn::peer_addr(&tls).unwrap(), addr);
+    assert_eq(Conn::local_addr(&tls).unwrap(), tcp.local_addr().unwrap());
+    {
+        let c: &mut dyn Conn = &mut tls;
+        // Nothing comes: the deadline, set through TLS, ends the read
+        // (between records: the stream stays usable).
+        let t0 = Instant::now();
+        let e = line_within(c, Duration::from_millis(50)).unwrap_err();
+        assert_eq(e.kind(), ErrorKind::TimedOut);
+        assert(t0.elapsed() < Duration::from_secs(5));
+        go_tx.send(1).unwrap();
+        assert_eq(line_within(c, Duration::from_secs(10)).unwrap(), "hello");
+        // A write deadline passed, on the TCP stream underneath.
+        c.set_write_deadline(Some(Instant::now())).unwrap();
+        assert_eq(tcp.clone().write(b"x").unwrap_err().kind(), ErrorKind::TimedOut);
+        c.set_deadline(None).unwrap();
+        // close: close_notify (the server reads the end of the stream),
+        // and the TCP stream is closed.
+        c.close();
+    }
+    assert_eq(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "eof 0");
+    assert(tcp.clone().write(b"x").is_err());
+    l.close();
+}
+
+// A test PKI (std::tls's examples): an Ed25519 root, and a certificate
+// for localhost (2025 to 2125) with its key.
+const ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBIDCB06ADAgECAgEBMAUGAytlcDAXMRUwEwYDVQQDEwxlZDI1NTE5IHJvb3Qw
+IBcNMjUwMTAxMDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMBcxFTATBgNVBAMTDGVk
+MjU1MTkgcm9vdDAqMAUGAytlcAMhAOqug4Ff3BRnzivlQOiloXfbZoMO+62SgSG5
+08PMs3pRo0IwQDAOBgNVHQ8BAf8EBAMCAgQwDwYDVR0TAQH/BAUwAwEB/zAdBgNV
+HQ4EFgQUPl0gIDTo2x7nu7h529GnEHmZxagwBQYDK2VwA0EAhtjpwIs07XwZdWRU
+RBHIraY1z7j+TOy9ii/PWeo76r8RTnej8nrbtb5heb8yGsga0eE/tcRW+o2SAkJW
+t3qfCg==
+-----END CERTIFICATE-----
+";
+
+const CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBOTCB7KADAgECAgECMAUGAytlcDAXMRUwEwYDVQQDEwxlZDI1NTE5IHJvb3Qw
+IBcNMjUwMTAxMDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMBQxEjAQBgNVBAMTCWxv
+Y2FsaG9zdDAqMAUGAytlcAMhAMPfosir7qhzlT6oRo6N3Dshou0cuFSeGiLED2pS
+32HRo14wXDAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYD
+VR0jBBgwFoAUPl0gIDTo2x7nu7h529GnEHmZxagwFAYDVR0RBA0wC4IJbG9jYWxo
+b3N0MAUGAytlcANBANurjGjmXB96qqGnuBQpsa/+f/Xinyvj4BUdBZCHaJ+Vf/yt
+2b2Q+ykPlft0o1Vs/d7s0lNEGx6y6mdYik/CZA4=
+-----END CERTIFICATE-----
+";
+
+const KEY: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIGXkuTV2sHFM6SgUmOqJvQUbFxRaj2i7ujaE3iQAp+dW
+-----END PRIVATE KEY-----
+";

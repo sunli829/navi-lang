@@ -6,6 +6,10 @@
 //! a [`TlsStream`](crate::tls::TlsStream), which reads and writes
 //! plaintext; a [`TlsAcceptor`](crate::tls::TlsAcceptor) does the same for
 //! a server. Streams block (there is no `WouldBlock` handshake error).
+//! Over a [`net::Conn`](crate::net::Conn) (a `TcpStream`), a `TlsStream` is
+//! a `Conn` too, as Go's `tls.Conn` is a `net.Conn`: its deadlines are the
+//! underlying connection's, and closing it sends close_notify and closes
+//! that one.
 //!
 //! # Examples
 //!
@@ -127,7 +131,9 @@ use crate::{
     },
     fmt::{self, Debug, Display, Formatter},
     io::{self, Read, Write},
+    net::{Conn as NetConn, SocketAddr},
     rand::{RngCore, rngs::OsRng},
+    time::{Duration, Instant},
 };
 
 /// A TLS error: why the handshake or a record failed.
@@ -506,8 +512,40 @@ impl TlsConnector {
 /// reading and writing it reads and writes plaintext.
 ///
 /// Call [`TlsStream::shutdown`] when done writing (there is no `Drop` to
-/// send `close_notify`). Copies share the connection's state (record
-/// sequence numbers, buffered plaintext), as they share the stream.
+/// send `close_notify`), or, over a [`Conn`](crate::net::Conn), its
+/// [`close`](crate::net::Conn::close), which also closes the underlying
+/// connection. Copies share the connection's state (record sequence
+/// numbers, buffered plaintext), as they share the stream.
+///
+/// Over a `Conn` the stream is a `Conn` (Go's `tls.Conn`): its addresses
+/// and deadlines are the underlying connection's. A read that times out
+/// between records can be tried again (with a later deadline); one that
+/// timed out inside a record, or a write that timed out, leaves the
+/// stream broken (its later reads or writes fail), as in Go.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::{
+///     io::{Read, Write},
+///     net::{Conn, TcpStream},
+///     time::{Duration, Instant},
+///     tls::TlsConnector,
+/// };
+///
+/// let connector = TlsConnector::new().unwrap();
+/// let stream = TcpStream::connect("example.com:443").unwrap();
+/// let mut tls = connector.connect("example.com", stream).unwrap();
+/// // The whole exchange within ten seconds.
+/// tls.set_deadline(Some(Instant::now() + Duration::from_secs(10)))
+///     .unwrap();
+/// tls.write_all(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+///     .unwrap();
+/// let mut page = Vec::new();
+/// tls.read_to_end(&mut page).unwrap();
+/// // close_notify, then the TCP connection.
+/// tls.close();
+/// ```
 pub struct TlsStream<S> {
     conn: &mut Conn,
     stream: S,
@@ -630,6 +668,47 @@ impl<S: Read + Write> Write for TlsStream<S> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
+    }
+}
+
+impl<S: NetConn> NetConn for TlsStream<S> {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.stream.local_addr()
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.stream.peer_addr()
+    }
+
+    fn set_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        self.stream.set_deadline(t)
+    }
+
+    fn set_read_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        self.stream.set_read_deadline(t)
+    }
+
+    fn set_write_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        self.stream.set_write_deadline(t)
+    }
+
+    /// Sends close_notify (given five seconds), then closes the underlying
+    /// connection, as Go's `Conn.Close`. A write waiting meanwhile (the
+    /// peer not reading) is taken as the reason to close: the alert is not
+    /// sent, and the write fails as the connection closes.
+    fn close(&mut self) {
+        if self.conn.out.try_lock() {
+            if !self.conn.closed_write {
+                self.conn.closed_write = true;
+                let _ = self
+                    .stream
+                    .set_write_deadline(Some(Instant::now() + Duration::from_secs(5)));
+                let _ = self.conn.write_record(&mut self.stream, ALERT, &[1, 0]);
+                let _ = self.stream.flush();
+            }
+            self.conn.out.unlock();
+        }
+        self.stream.close();
     }
 }
 

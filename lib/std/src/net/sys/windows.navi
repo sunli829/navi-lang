@@ -123,6 +123,10 @@ pub const IPPROTO_TCP: i32 = 6;
 pub const TCP_NODELAY: i32 = 1;
 pub const IPPROTO_IP: i32 = 0;
 pub const IP_TTL: i32 = 4;
+// Keep-alive (the times in seconds: Windows 10 1709 and later, as Go's).
+pub const SO_KEEPALIVE: i32 = 8;
+pub const TCP_KEEPIDLE: i32 = 3;
+pub const TCP_KEEPINTVL: i32 = 17;
 const WSA_FLAG_OVERLAPPED: u32 = 1;
 const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
 const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xc8000006;
@@ -169,15 +173,21 @@ fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "operation timed out")
 }
 
-/// A socket and its timeouts (shared by the copies of a TcpStream etc.).
-/// fd is the SOCKET (handles fit in 32 bits).
+/// A socket, its timeouts and deadlines (shared by the copies of a
+/// TcpStream etc.). fd is the SOCKET (handles fit in 32 bits).
 pub struct Socket {
     pub fd: i32,
     fam: i32,
     ty: i32,
-    /// Read and write timeouts in nanoseconds (0: none).
+    /// Read and write timeouts in nanoseconds (0: none): each operation's
+    /// own (Rust's).
     pub rto: u64,
     pub wto: u64,
+    /// Read and write deadlines, monotonic nanoseconds (0: none), for the
+    /// operations started until changed (Go's; an operation already
+    /// waiting keeps the deadline it started with).
+    pub rdl: u64,
+    pub wdl: u64,
     // 1 once closed (set by one close only).
     closed: usize,
     // An Op (with CHUNK bytes of data) kept for the next read and the next
@@ -239,6 +249,8 @@ fn open(fam: i32, ty: i32) -> io::Result<&mut Socket> {
         ty,
         rto: 0,
         wto: 0,
+        rdl: 0,
+        wdl: 0,
         closed: 0,
         oplk: 0,
         rop: 0 as *mut u8,
@@ -345,6 +357,11 @@ fn deadline(timeout: u64) -> u64 {
     }
 }
 
+/// The earlier of two deadlines (0: none).
+pub fn earliest(a: u64, b: u64) -> u64 {
+    if a == 0 || (b != 0 && b < a) { b } else { a }
+}
+
 // --- Ops ---------------------------------------------------------------------
 
 fn ov(op: usize) -> *mut u8 {
@@ -387,6 +404,21 @@ fn op_set_addr(op: usize, a: &SocketAddr) -> i32 {
 }
 
 impl Socket {
+    // The deadline of a read (or write) starting now: its timeout's or the
+    // socket's deadline, whichever is earlier; an error if the socket's
+    // has passed (Go's prepareRead).
+    fn op_deadline(&self, write: bool) -> io::Result<u64> {
+        let (to, dl) = if write {
+            (self.wto, self.wdl)
+        } else {
+            (self.rto, self.rdl)
+        };
+        if dl != 0 && crate::rt::native::monotonic_nanos() >= dl {
+            return Err(timed_out());
+        }
+        Ok(earliest(deadline(to), dl))
+    }
+
     // Ends op issued on this socket: err is 0 if the issuing call succeeded
     // (a completion comes either way, as the socket does not skip it), else
     // its WSAGetLastError (saved for the G by the issuing call): pending
@@ -459,6 +491,7 @@ impl Socket {
         if self.is_closed() {
             return Err(closed());
         }
+        let dl = self.op_deadline(false)?;
         let s = open(self.fam, self.ty)?;
         // The addresses AcceptEx writes: each its sockaddr and 16 bytes.
         let op = netpoll::op_new(2 * 44);
@@ -480,7 +513,7 @@ impl Socket {
                 crate::rt::sched::last_error() as i32
             }
         };
-        if let Err(e) = self.finish(op, err, deadline(self.rto)) {
+        if let Err(e) = self.finish(op, err, dl) {
             s.close();
             return Err(e);
         }
@@ -504,7 +537,9 @@ impl Socket {
         }
     }
 
-    pub fn connect(&self, a: &SocketAddr, timeout: u64) -> io::Result<()> {
+    /// Connects to a, until the deadline dl (monotonic nanoseconds; 0:
+    /// none).
+    pub fn connect(&self, a: &SocketAddr, dl: u64) -> io::Result<()> {
         let (b, n) = encode(a);
         if self.ty != SOCK_STREAM {
             // A datagram socket only records its peer.
@@ -540,7 +575,7 @@ impl Socket {
         } else {
             crate::rt::sched::last_error() as i32
         };
-        self.finish(op, err, deadline(timeout))?;
+        self.finish(op, err, dl)?;
         unsafe {
             setsockopt(
                 h(self.fd),
@@ -602,6 +637,7 @@ impl Socket {
         if self.is_closed() {
             return Err(closed());
         }
+        let dl = self.op_deadline(false)?;
         // A zero-byte read would wait for data and report none.
         if buf.len() == 0 {
             return Ok(0);
@@ -625,7 +661,7 @@ impl Socket {
                 crate::rt::sched::last_error() as i32
             }
         };
-        let n = self.truncated(self.finish(op, err, deadline(self.rto)), want)?;
+        let n = self.truncated(self.finish(op, err, dl), want)?;
         copy_out(op, buf, n);
         self.put_op(true, op);
         Ok(n)
@@ -644,6 +680,7 @@ impl Socket {
         if self.is_closed() {
             return Err(closed());
         }
+        let dl = self.op_deadline(true)?;
         let op = self.take_op(false);
         fill(op, buf);
         let err = unsafe {
@@ -662,7 +699,7 @@ impl Socket {
                 crate::rt::sched::last_error() as i32
             }
         };
-        let n = self.finish(op, err, deadline(self.wto))?;
+        let n = self.finish(op, err, dl)?;
         self.put_op(false, op);
         Ok(n)
     }
@@ -671,6 +708,7 @@ impl Socket {
         if self.is_closed() {
             return Err(closed());
         }
+        let dl = self.op_deadline(false)?;
         let want = if buf.len() < CHUNK { buf.len() } else { CHUNK };
         let op = self.take_op(true);
         set_buf(op, want);
@@ -695,7 +733,7 @@ impl Socket {
                 crate::rt::sched::last_error() as i32
             }
         };
-        let n = self.truncated(self.finish(op, err, deadline(self.rto)), want)?;
+        let n = self.truncated(self.finish(op, err, dl), want)?;
         copy_out(op, buf, n);
         let a = op_addr(op);
         self.put_op(true, op);
@@ -706,6 +744,7 @@ impl Socket {
         if self.is_closed() {
             return Err(closed());
         }
+        let dl = self.op_deadline(true)?;
         let op = self.take_op(false);
         fill(op, buf);
         let len = op_set_addr(op, a);
@@ -727,7 +766,7 @@ impl Socket {
                 crate::rt::sched::last_error() as i32
             }
         };
-        let n = self.finish(op, err, deadline(self.wto))?;
+        let n = self.finish(op, err, dl)?;
         self.put_op(false, op);
         Ok(n)
     }
@@ -802,6 +841,19 @@ impl Socket {
     pub fn set_wto(&self, ns: u64) {
         unsafe {
             *(&self.wto as *const u64 as *mut u64) = ns;
+        }
+    }
+
+    /// Sets the read and (or) write deadline (monotonic nanoseconds; 0:
+    /// none) of the operations started from now on.
+    pub fn set_deadlines(&self, read: bool, write: bool, dl: u64) {
+        unsafe {
+            if read {
+                *(&self.rdl as *const u64 as *mut u64) = dl;
+            }
+            if write {
+                *(&self.wdl as *const u64 as *mut u64) = dl;
+            }
         }
     }
 

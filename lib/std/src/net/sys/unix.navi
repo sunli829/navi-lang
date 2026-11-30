@@ -71,6 +71,20 @@ pub const IPPROTO_IP: i32 = 0;
 pub const IP_TTL: i32 = 4;
 #[cfg(target_os = "linux")]
 pub const IP_TTL: i32 = 2;
+// Keep-alive probes: on, the idle time before the first (TCP_KEEPALIVE on
+// macOS), the time between them; in seconds.
+#[cfg(target_os = "macos")]
+pub const SO_KEEPALIVE: i32 = 8;
+#[cfg(target_os = "linux")]
+pub const SO_KEEPALIVE: i32 = 9;
+#[cfg(target_os = "macos")]
+pub const TCP_KEEPIDLE: i32 = 0x10;
+#[cfg(target_os = "linux")]
+pub const TCP_KEEPIDLE: i32 = 4;
+#[cfg(target_os = "macos")]
+pub const TCP_KEEPINTVL: i32 = 0x101;
+#[cfg(target_os = "linux")]
+pub const TCP_KEEPINTVL: i32 = 5;
 
 #[cfg(target_os = "macos")]
 const EINPROGRESS: i32 = 36;
@@ -94,13 +108,19 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "socket closed")
 }
 
-/// A socket and its timeouts (shared by the copies of a TcpStream etc.).
+/// A socket, its timeouts and deadlines (shared by the copies of a
+/// TcpStream etc.).
 pub struct Socket {
     pub fd: i32,
     poll: &mut Polled,
-    /// Read and write timeouts in nanoseconds (0: none).
+    /// Read and write timeouts in nanoseconds (0: none): each operation's
+    /// own (Rust's).
     pub rto: u64,
     pub wto: u64,
+    /// Read and write deadlines, monotonic nanoseconds (0: none): for every
+    /// operation until changed, a waiting one too (Go's).
+    pub rdl: u64,
+    pub wdl: u64,
     // Bit 0: closed; above it, how many operations hold the descriptor
     // (twice the count; see incref).
     state: usize,
@@ -142,6 +162,8 @@ fn wrap(fd: i32) -> io::Result<&mut Socket> {
         poll,
         rto: 0,
         wto: 0,
+        rdl: 0,
+        wdl: 0,
         state: 0,
         rl: &crate::sync::Mutex::new(),
         wl: &crate::sync::Mutex::new(),
@@ -265,6 +287,7 @@ pub fn decode(b: &[u8; 28]) -> SocketAddr {
     SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from_octets(o), port, fl, sc))
 }
 
+// The deadline of an operation starting now with a timeout (0: none).
 fn deadline(timeout: u64) -> u64 {
     if timeout == 0 {
         0
@@ -273,11 +296,27 @@ fn deadline(timeout: u64) -> u64 {
     }
 }
 
+/// The earlier of two deadlines (0: none).
+pub fn earliest(a: u64, b: u64) -> u64 {
+    if a == 0 || (b != 0 && b < a) { b } else { a }
+}
+
+fn passed(dl: u64) -> bool {
+    dl != 0 && crate::rt::native::monotonic_nanos() >= dl
+}
+
 impl Socket {
-    // Waits until readable (or writable) before deadline.
-    fn wait(&self, write: bool, dl: u64) -> io::Result<()> {
+    // Waits until readable (or writable) before the operation's deadline
+    // op_dl or the socket's, whichever is earlier. The socket's is looked
+    // at on each wait: a changed one wakes the waiter (set_deadlines), which
+    // tries again and comes back here.
+    fn wait(&self, write: bool, op_dl: u64) -> io::Result<()> {
         if self.is_closed() {
             return Err(closed());
+        }
+        let dl = earliest(op_dl, if write { self.wdl } else { self.rdl });
+        if passed(dl) {
+            return Err(timed_out());
         }
         let r = self.poll.wait(write, dl);
         if r == netpoll::TIMED_OUT {
@@ -305,7 +344,17 @@ impl Socket {
         Ok(())
     }
 
+    // Whether the socket's read (or write) deadline has passed: an
+    // operation then fails at once, even one that would not block (Go's
+    // prepareRead).
+    fn expired(&self, write: bool) -> bool {
+        passed(if write { self.wdl } else { self.rdl })
+    }
+
     fn accept_held(&self) -> io::Result<(&mut Socket, SocketAddr)> {
+        if self.expired(false) {
+            return Err(timed_out());
+        }
         let dl = deadline(self.rto);
         loop {
             let mut b = [0u8; 28];
@@ -331,7 +380,7 @@ impl Socket {
         }
     }
 
-    fn connect_held(&self, a: &SocketAddr, timeout: u64) -> io::Result<()> {
+    fn connect_held(&self, a: &SocketAddr, dl: u64) -> io::Result<()> {
         let (b, n) = encode(a);
         if unsafe { connect(self.fd, &b as *const [u8; 28] as *const u8, n) } == 0 {
             return Ok(());
@@ -340,7 +389,7 @@ impl Socket {
         if e != EINPROGRESS && e != EINTR {
             return Err(os_error(e));
         }
-        self.wait(true, deadline(timeout))?;
+        self.wait(true, dl)?;
         let err = get_int(self.fd, SOL_SOCKET, SO_ERROR)?;
         if err != 0 {
             return Err(os_error(err));
@@ -349,6 +398,9 @@ impl Socket {
     }
 
     fn read_held(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.expired(false) {
+            return Err(timed_out());
+        }
         let dl = deadline(self.rto);
         loop {
             let n = unsafe { recv(self.fd, crate::rt::slice_ptr(buf) as *mut u8, buf.len(), 0) };
@@ -367,6 +419,9 @@ impl Socket {
     }
 
     fn write_held(&self, buf: &[u8]) -> io::Result<usize> {
+        if self.expired(true) {
+            return Err(timed_out());
+        }
         let dl = deadline(self.wto);
         loop {
             let n = unsafe { send(self.fd, crate::rt::slice_ptr(buf), buf.len(), SEND_FLAGS) };
@@ -385,6 +440,9 @@ impl Socket {
     }
 
     fn recv_from_held(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        if self.expired(false) {
+            return Err(timed_out());
+        }
         let dl = deadline(self.rto);
         loop {
             let mut b = [0u8; 28];
@@ -414,6 +472,9 @@ impl Socket {
     }
 
     fn send_to_held(&self, buf: &[u8], a: &SocketAddr) -> io::Result<usize> {
+        if self.expired(true) {
+            return Err(timed_out());
+        }
         let dl = deadline(self.wto);
         let (b, an) = encode(a);
         loop {
@@ -540,10 +601,12 @@ impl Socket {
         self.decref();
         r
     }
-    pub fn connect(&self, a: &SocketAddr, timeout: u64) -> io::Result<()> {
+    /// Connects to a, until the deadline dl (monotonic nanoseconds; 0:
+    /// none).
+    pub fn connect(&self, a: &SocketAddr, dl: u64) -> io::Result<()> {
         self.incref()?;
         self.wl.lock();
-        let r = self.connect_held(a, timeout);
+        let r = self.connect_held(a, dl);
         self.wl.unlock();
         self.decref();
         r
@@ -626,6 +689,23 @@ impl Socket {
     pub fn set_wto(&self, ns: u64) {
         unsafe {
             *(&self.wto as *const u64 as *mut u64) = ns;
+        }
+    }
+
+    /// Sets the read and (or) write deadline (monotonic nanoseconds; 0:
+    /// none) and wakes the operations waiting, which wait again until the
+    /// new one (or fail if it has passed), as Go's SetDeadline.
+    pub fn set_deadlines(&self, read: bool, write: bool, dl: u64) {
+        unsafe {
+            if read {
+                *(&self.rdl as *const u64 as *mut u64) = dl;
+            }
+            if write {
+                *(&self.wdl as *const u64 as *mut u64) = dl;
+            }
+        }
+        if !self.is_closed() {
+            self.poll.kick(read, write);
         }
     }
 

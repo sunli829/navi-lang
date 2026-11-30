@@ -12,8 +12,17 @@ use crate::{
         Shutdown, SocketAddr, ToSocketAddrs, each_addr,
         sys::{self, Socket},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// A deadline as the sockets keep it: monotonic nanoseconds, 0 for none.
+pub(crate) fn deadline_nanos(t: Option<Instant>) -> u64 {
+    match t {
+        // (An instant is never 0: the clock started before the program.)
+        Some(x) => crate::cmp::max(x.mono_nanos(), 1),
+        None => 0,
+    }
+}
 
 fn nanos(d: Option<Duration>) -> io::Result<u64> {
     match d {
@@ -317,14 +326,23 @@ impl Iterator for Incoming {
 ///
 /// Unlike Rust's, the connection is not closed when the stream goes away: call
 /// [`close`] (or [`shutdown`] for one direction). Copies of a `TcpStream`
-/// (and [`try_clone`]) share the socket and its timeouts. Reading and writing
-/// park only the calling green thread.
+/// (and [`try_clone`]) share the socket, its timeouts and its deadlines.
+/// Reading and writing park only the calling green thread.
+///
+/// Besides Rust's timeouts (each read or write's own), a stream has Go's
+/// deadlines: [`set_deadline`], [`set_read_deadline`] and
+/// [`set_write_deadline`] take an [`Instant`] after which every read (or
+/// write) fails, one already waiting too. A `TcpStream` is a
+/// [`Conn`](crate::net::Conn).
 ///
 /// [`accept`]: TcpListener::accept
 /// [`connect`]: TcpStream::connect
 /// [`close`]: TcpStream::close
 /// [`shutdown`]: TcpStream::shutdown
 /// [`try_clone`]: TcpStream::try_clone
+/// [`set_deadline`]: TcpStream::set_deadline
+/// [`set_read_deadline`]: TcpStream::set_read_deadline
+/// [`set_write_deadline`]: TcpStream::set_write_deadline
 /// [reading]: crate::io::Read
 /// [writing]: crate::io::Write
 ///
@@ -379,7 +397,7 @@ impl TcpStream {
     /// listener.close();
     /// ```
     pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
-        each_addr(&addr, |a| TcpStream::connect_timeout_nanos(a, 0))
+        each_addr(&addr, |a| TcpStream::connect_until(a, 0))
     }
 
     /// Opens a TCP connection to a remote host with a timeout.
@@ -415,12 +433,15 @@ impl TcpStream {
     /// listener.close();
     /// ```
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-        TcpStream::connect_timeout_nanos(addr, nanos(Some(timeout))?)
+        let t = nanos(Some(timeout))?;
+        TcpStream::connect_until(addr, crate::rt::native::monotonic_nanos() + t)
     }
 
-    fn connect_timeout_nanos(a: &SocketAddr, t: u64) -> io::Result<TcpStream> {
+    // A connection to a, made before the deadline dl (monotonic
+    // nanoseconds; 0: none).
+    pub(crate) fn connect_until(a: &SocketAddr, dl: u64) -> io::Result<TcpStream> {
         let s = sys::new_socket(a, sys::SOCK_STREAM)?;
-        if let Err(e) = s.connect(a, t) {
+        if let Err(e) = s.connect(a, dl) {
             s.close();
             return Err(e);
         }
@@ -512,6 +533,172 @@ impl TcpStream {
             Shutdown::Write => 1,
             Shutdown::Both => 2,
         })
+    }
+
+    /// Sets the read and write deadlines (Go's `SetDeadline`): after `t`,
+    /// reads and writes fail with an error of kind
+    /// [`ErrorKind::TimedOut`](crate::io::ErrorKind::TimedOut), the ones
+    /// already waiting too. `None` removes them.
+    ///
+    /// Unlike a timeout ([`set_read_timeout`](TcpStream::set_read_timeout)),
+    /// which each read or write starts anew, a deadline is a point in time:
+    /// it bounds everything done on the stream until it is changed, and
+    /// data that keeps coming slowly does not extend it. A stream has
+    /// both; an operation ends at the earlier. Copies of the stream share
+    /// the deadlines. After a timed-out operation the stream can be used
+    /// again once the deadline is moved.
+    ///
+    /// # Errors
+    ///
+    /// None: the `Result` is for [`Conn`](crate::net::Conn)'s other
+    /// streams.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{
+    ///     io::{ErrorKind, Read},
+    ///     net::{TcpListener, TcpStream},
+    ///     time::{Duration, Instant},
+    /// };
+    ///
+    /// let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    /// let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    /// stream
+    ///     .set_deadline(Some(Instant::now() + Duration::from_millis(20)))
+    ///     .unwrap();
+    /// // Nothing is ever sent: the read waits until the deadline.
+    /// let err = stream.read(&mut [0u8; 16]).unwrap_err();
+    /// assert_eq(err.kind(), ErrorKind::TimedOut);
+    /// // And the next fails at once, as the deadline has passed.
+    /// let err = stream.read(&mut [0u8; 16]).unwrap_err();
+    /// assert_eq(err.kind(), ErrorKind::TimedOut);
+    /// stream.set_deadline(None).unwrap();
+    /// stream.close();
+    /// listener.close();
+    /// ```
+    pub fn set_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        self.s.set_deadlines(true, true, deadline_nanos(t));
+        Ok(())
+    }
+
+    /// Sets the read deadline (Go's `SetReadDeadline`): after `t`, reads
+    /// fail with an error of kind
+    /// [`ErrorKind::TimedOut`](crate::io::ErrorKind::TimedOut), one
+    /// already waiting too (on Windows, a read started before the change
+    /// keeps the deadline it started with). `None` removes it. See
+    /// [`set_deadline`](TcpStream::set_deadline).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{
+    ///     io::{ErrorKind, Read, Write},
+    ///     net::{TcpListener, TcpStream},
+    ///     time::{Duration, Instant},
+    /// };
+    ///
+    /// let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    /// let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    /// let (mut peer, _) = listener.accept().unwrap();
+    /// stream
+    ///     .set_read_deadline(Some(Instant::now() + Duration::from_millis(10)))
+    ///     .unwrap();
+    /// assert_eq(
+    ///     stream.read(&mut [0u8; 16]).unwrap_err().kind(),
+    ///     ErrorKind::TimedOut,
+    /// );
+    /// // Writing is not limited, and reading goes on with a later deadline.
+    /// stream.write_all(b"ping").unwrap();
+    /// peer.write_all(b"pong").unwrap();
+    /// stream
+    ///     .set_read_deadline(Some(Instant::now() + Duration::from_secs(10)))
+    ///     .unwrap();
+    /// let mut buf = [0u8; 4];
+    /// stream.read_exact(&mut buf).unwrap();
+    /// assert_eq(&buf, b"pong");
+    /// stream.close();
+    /// peer.close();
+    /// listener.close();
+    /// ```
+    pub fn set_read_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        self.s.set_deadlines(true, false, deadline_nanos(t));
+        Ok(())
+    }
+
+    /// Sets the write deadline (Go's `SetWriteDeadline`): after `t`, writes
+    /// fail with an error of kind
+    /// [`ErrorKind::TimedOut`](crate::io::ErrorKind::TimedOut), one
+    /// already waiting (the peer not reading) too. `None` removes it. See
+    /// [`set_deadline`](TcpStream::set_deadline).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{
+    ///     io::{ErrorKind, Write},
+    ///     net::{TcpListener, TcpStream},
+    ///     time::Instant,
+    /// };
+    ///
+    /// let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    /// let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    /// stream.set_write_deadline(Some(Instant::now())).unwrap();
+    /// assert_eq(
+    ///     stream.write(b"late").unwrap_err().kind(),
+    ///     ErrorKind::TimedOut,
+    /// );
+    /// stream.set_write_deadline(None).unwrap();
+    /// assert_eq(stream.write(b"on time").unwrap(), 7);
+    /// stream.close();
+    /// listener.close();
+    /// ```
+    pub fn set_write_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        self.s.set_deadlines(false, true, deadline_nanos(t));
+        Ok(())
+    }
+
+    /// Turns TCP keep-alive probes on, sent after the connection has been
+    /// idle for `period` and then every `period` until the peer answers
+    /// (`Some`), or off (`None`), as Go's `SetKeepAlive` and
+    /// `SetKeepAlivePeriod`. Rust's `TcpStream` has no such method (the
+    /// `socket2` crate does). The period is rounded to whole seconds (at
+    /// least one).
+    ///
+    /// A connection whose peer went away without closing it (a host that
+    /// crashed, a NAT that forgot it) is then found dead: reads and writes
+    /// fail instead of waiting forever.
+    ///
+    /// # Errors
+    ///
+    /// The operating system's error if it refuses the options.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{
+    ///     net::{TcpListener, TcpStream},
+    ///     time::Duration,
+    /// };
+    ///
+    /// let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    /// let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    /// stream.set_keepalive(Some(Duration::from_secs(15))).unwrap();
+    /// stream.set_keepalive(None).unwrap();
+    /// stream.close();
+    /// listener.close();
+    /// ```
+    pub fn set_keepalive(&self, period: Option<Duration>) -> io::Result<()> {
+        match period {
+            None => self.s.set_opt(sys::SOL_SOCKET, sys::SO_KEEPALIVE, 0),
+            Some(d) => {
+                let secs = crate::cmp::max((d.as_millis() + 999) / 1000, 1);
+                let secs = crate::cmp::min(secs, 32767) as i32;
+                self.s.set_opt(sys::SOL_SOCKET, sys::SO_KEEPALIVE, 1)?;
+                self.s.set_opt(sys::IPPROTO_TCP, sys::TCP_KEEPIDLE, secs)?;
+                self.s.set_opt(sys::IPPROTO_TCP, sys::TCP_KEEPINTVL, secs)
+            }
+        }
     }
 
     /// Sets the read timeout to the timeout specified.

@@ -1,0 +1,188 @@
+// std::http's client timeout is the whole request's (Go's Client.Timeout,
+// reqwest's total timeout): connecting, sending, the response's head and
+// its body, over HTTP/1.1, HTTP/2 and https. A body that keeps coming
+// slowly times out too; a server that accepts and says nothing; one that
+// never finishes the TLS handshake. And the server's read timeout is a
+// deadline.
+
+use std::http::{Body, Client, Protocols, Request, Response, Server};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// A body of n bytes, one every 20 ms.
+struct Slow {
+    left: usize,
+}
+
+impl Read for Slow {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 || buf.len() == 0 {
+            return Ok(0);
+        }
+        thread::sleep(Duration::from_millis(20));
+        buf[0] = b'x';
+        self.left -= 1;
+        Ok(1)
+    }
+}
+
+fn handler(req: &mut Request) -> Response {
+    if req.path() == "/slow" {
+        // 50 bytes over a second.
+        return Response::from_body(Body::from_reader(&mut Slow { left: 50 }, None));
+    }
+    if req.path() == "/late" {
+        thread::sleep(Duration::from_millis(600));
+    }
+    Response::from_string("ok")
+}
+
+fn serve(h2: bool) -> (Server, String, thread::JoinHandle<Result<(), io::Error>>) {
+    let mut p = Protocols::default();
+    p.set_unencrypted_http2(h2);
+    let server = Server::bind("127.0.0.1:0").unwrap().protocols(p);
+    let base = `http://${server.local_addr()}`.to_string();
+    let srv = server.clone();
+    let h = thread::spawn(|| srv.serve(handler));
+    (server, base, h)
+}
+
+fn total_timeout(h2: bool) {
+    let (server, base, h) = serve(h2);
+    let b = Client::builder().timeout(Duration::from_millis(300));
+    let c = if h2 {
+        b.http2_prior_knowledge().build().unwrap()
+    } else {
+        b.build().unwrap()
+    };
+    // Fast: fine, and the connection is reused after it.
+    assert_eq(c.get(`${base}/`.to_string()).send().unwrap().text().unwrap(), "ok");
+    // The head comes at once, the body over a second: reading it fails at
+    // the request's deadline, though each byte comes within 20 ms.
+    let t0 = Instant::now();
+    let resp = c.get(`${base}/slow`.to_string()).send().unwrap();
+    let e = resp.text().unwrap_err();
+    assert(e.is_timeout());
+    let took = t0.elapsed();
+    assert(took >= Duration::from_millis(300) && took < Duration::from_secs(5));
+    // A late head.
+    let e = c.get(`${base}/late`.to_string()).send().unwrap_err();
+    assert(e.is_timeout());
+    // The client goes on, and a request's own timeout replaces the
+    // client's.
+    assert_eq(c.get(`${base}/`.to_string()).send().unwrap().text().unwrap(), "ok");
+    let r = c
+        .get(`${base}/slow`.to_string())
+        .timeout(Duration::from_secs(20))
+        .send()
+        .unwrap();
+    assert_eq(r.text().unwrap().len(), 50);
+    // Without a timeout the slow body is read whole.
+    let c2 = if h2 {
+        Client::builder().http2_prior_knowledge().build().unwrap()
+    } else {
+        Client::new()
+    };
+    assert_eq(c2.get(`${base}/slow`.to_string()).send().unwrap().text().unwrap().len(), 50);
+    server.close();
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn http1_total_timeout() {
+    total_timeout(false);
+}
+
+#[test]
+fn http2_total_timeout() {
+    total_timeout(true);
+}
+
+// A listener that accepts and never answers (nor reads).
+fn silent() -> (TcpListener, u16) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let srv = l.clone();
+    thread::spawn(|| {
+        let mut held: Vec<TcpStream> = Vec::new();
+        for c in srv.incoming() {
+            match c {
+                Ok(s) => held.push(s),
+                Err(_) => break,
+            }
+        }
+        for s in held.iter() {
+            s.close();
+        }
+    });
+    (l, port)
+}
+
+#[test]
+fn a_silent_server_times_out() {
+    let (l, port) = silent();
+    let cases = [
+        (`http://127.0.0.1:${port}/`.to_string(), false),
+        (`http://127.0.0.1:${port}/`.to_string(), true),
+        // (The TLS handshake waits for the server's hello.)
+        (`https://127.0.0.1:${port}/`.to_string(), false),
+    ];
+    for (url, h2) in cases.iter() {
+        let b = Client::builder().timeout(Duration::from_millis(200));
+        let c = if *h2 {
+            b.http2_prior_knowledge().build().unwrap()
+        } else {
+            b.build().unwrap()
+        };
+        let t0 = Instant::now();
+        let e = c.get(url.as_str()).send().unwrap_err();
+        assert(e.is_timeout());
+        assert(t0.elapsed() < Duration::from_secs(5));
+    }
+    // The connect timeout bounds the TLS handshake too.
+    let c = Client::builder()
+        .connect_timeout(Duration::from_millis(200))
+        .tcp_keepalive(None)
+        .build()
+        .unwrap();
+    let e = c
+        .get(`https://127.0.0.1:${port}/`.to_string())
+        .send()
+        .unwrap_err();
+    assert(e.is_timeout());
+    l.close();
+}
+
+// The server's read timeout is a deadline: a client sending its request a
+// byte at a time does not extend it.
+#[test]
+fn server_read_timeout_is_a_deadline() {
+    let server = Server::bind("127.0.0.1:0")
+        .unwrap()
+        .read_timeout(Some(Duration::from_millis(200)));
+    let addr = server.local_addr();
+    let srv = server.clone();
+    let h = thread::spawn(|| srv.serve(handler));
+    let mut s = TcpStream::connect(addr).unwrap();
+    let req = b"GET / HTTP/1.1\r\nHost: x\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n";
+    let t0 = Instant::now();
+    let mut i = 0;
+    while i < req.len() {
+        if s.write_all(&req[i..i + 1]).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+        i += 1;
+    }
+    // Closed (or answered with an error) before the request was all sent.
+    let mut out: Vec<u8> = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(out.as_slice());
+    assert(!text.starts_with("HTTP/1.1 200"));
+    assert(t0.elapsed() < Duration::from_secs(10));
+    s.close();
+    server.close();
+    h.join().unwrap().unwrap();
+}

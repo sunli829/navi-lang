@@ -10,7 +10,7 @@ use crate::{
         wire::{self, NetStream},
     },
     io::{self, BufReader, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    net::{Conn as NetConn, Dialer, TcpStream, ToSocketAddrs},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
     tls::{Certificate, TlsConnector},
@@ -189,6 +189,7 @@ fn new_pool<T>() -> &Pool<T> {
 pub struct Client {
     timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
+    tcp_keepalive: Option<Duration>,
     max_redirects: usize,
     user_agent: String,
     headers: HeaderMap,
@@ -235,12 +236,17 @@ pub struct ClientBuilder {
 }
 
 impl ClientBuilder {
-    /// Sets the timeout of each connect, read and write of a request.
+    /// Sets the time a whole request may take: from when it starts
+    /// connecting until its response's body has been read (reqwest's
+    /// total timeout, Go's `Client.Timeout`), redirects included.
     ///
-    /// There is no timeout by default. Unlike reqwest's, where this is the
-    /// time the whole request may take, here it applies to each step on
-    /// its own: a response whose bytes keep coming does not time out. A
-    /// request's own [`RequestBuilder::timeout`] takes its place.
+    /// There is none by default. Past it, whatever the request is doing
+    /// fails with an error of kind [`ErrorKind::Timeout`]: connecting,
+    /// sending, waiting for the response's head, or reading its body (a
+    /// body that keeps coming slowly times out too). A request's own
+    /// [`RequestBuilder::timeout`] takes its place. Over HTTP/1.1 the
+    /// connection of a request that timed out is closed; over HTTP/2 only
+    /// its stream is reset.
     ///
     /// # Examples
     ///
@@ -258,10 +264,12 @@ impl ClientBuilder {
         b
     }
 
-    /// Sets the timeout for connecting to a server.
+    /// Sets the time connecting to a server may take: the TCP connection
+    /// (all the addresses its name has, as [`Dialer`]'s timeout) and the
+    /// TLS handshake.
     ///
-    /// Without one, connecting has the timeout of
-    /// [`ClientBuilder::timeout`], if set, and none otherwise.
+    /// There is none by default; connecting is bounded by
+    /// [`ClientBuilder::timeout`] too, if set.
     ///
     /// # Examples
     ///
@@ -276,6 +284,29 @@ impl ClientBuilder {
     pub fn connect_timeout(&self, d: Duration) -> ClientBuilder {
         let mut b = self.clone();
         b.c.connect_timeout = Some(d);
+        b
+    }
+
+    /// Sets the keep-alive probes of the client's TCP connections: sent
+    /// after a connection has been idle for `period`, then every `period`
+    /// (`None`: off). On by default, every 30 seconds (Go's
+    /// `DefaultTransport`).
+    ///
+    /// They find a connection whose server went away without closing it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{http::Client, time::Duration};
+    ///
+    /// let client = Client::builder()
+    ///     .tcp_keepalive(Some(Duration::from_secs(60)))
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn tcp_keepalive(&self, period: Option<Duration>) -> ClientBuilder {
+        let mut b = self.clone();
+        b.c.tcp_keepalive = period;
         b
     }
 
@@ -518,7 +549,8 @@ impl Default for Client {
 impl Client {
     /// Creates a client with the default settings.
     ///
-    /// It has no timeouts, follows up to 10 redirects, sends
+    /// It has no timeouts, sends TCP keep-alive probes every 30 seconds,
+    /// follows up to 10 redirects, sends
     /// `User-Agent: navi-http/1.0` and trusts the system's root
     /// certificates. Use [`Client::builder`] to change these.
     ///
@@ -533,6 +565,7 @@ impl Client {
         Client {
             timeout: None,
             connect_timeout: None,
+            tcp_keepalive: Some(Duration::from_secs(30)),
             max_redirects: 10,
             user_agent: "navi-http/1.0".to_string(),
             headers: HeaderMap::new(),
@@ -659,7 +692,8 @@ impl Client {
     /// [`ClientBuilder::max_redirects`]).
     ///
     /// The function returns once the response's head has arrived; its
-    /// body is read from the connection as the response is read.
+    /// body is read from the connection as the response is read, within
+    /// what is left of the client's [`ClientBuilder::timeout`].
     ///
     /// # Errors
     ///
@@ -686,11 +720,13 @@ impl Client {
         self.execute_timeout(req, self.timeout)
     }
 
+    // The request and its redirects, all before the deadline of timeout.
     fn execute_timeout(&self, req: Request, timeout: Option<Duration>) -> Result<Response, Error> {
+        let deadline = wire::after(timeout);
         let mut req = req;
         let mut redirects = 0;
         loop {
-            let resp = self.send_once(&mut req, timeout)?;
+            let resp = self.send_once(&mut req, deadline)?;
             let code = resp.status.as_u16();
             let location = resp.headers.get("location");
             if !(code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
@@ -746,12 +782,14 @@ impl Client {
     // js-wasm32: the browser's fetch does the rest (as Go's net/http on js:
     // connections, TLS, redirects and cookies are its).
     #[cfg(target_os = "js")]
-    fn send_once(&self, req: &mut Request, timeout: Option<Duration>) -> Result<Response, Error> {
-        crate::http::fetch::round_trip(req, &self.headers, timeout)
+    fn send_once(&self, req: &mut Request, deadline: Option<Instant>) -> Result<Response, Error> {
+        crate::http::fetch::round_trip(req, &self.headers, deadline)
     }
 
+    // One request and its response's head, before the deadline (which
+    // then bounds reading the body).
     #[cfg(not(target_os = "js"))]
-    fn send_once(&self, req: &mut Request, timeout: Option<Duration>) -> Result<Response, Error> {
+    fn send_once(&self, req: &mut Request, deadline: Option<Instant>) -> Result<Response, Error> {
         let url = req.url.clone();
         let https = url.scheme() == "https";
         if url.scheme() != "http" && !https {
@@ -772,10 +810,6 @@ impl Client {
         // (Pooled by scheme too: http and https to one port differ.)
         let key = `${url.scheme()}://${host}:${port}`.to_string();
         let h2_ok = (https && !self.http1_only) || (!https && self.h2_prior);
-        let deadline = match timeout {
-            Some(d) => Some(Instant::now() + d),
-            None => None,
-        };
         // An HTTP/2 connection to the host: the request on it. (Refused, as
         // when the server is going away: again on a new connection.)
         let resendable = req.body.as_bytes().is_some();
@@ -800,7 +834,7 @@ impl Client {
             let (mut conn, reused) = match self.take_idle(key.as_str()) {
                 Some(c) => (c, true),
                 None => (
-                    self.connect(key.as_str(), url.host(), port, timeout, &url)?,
+                    self.connect(key.as_str(), url.host(), port, deadline, &url)?,
                     false,
                 ),
             };
@@ -822,9 +856,10 @@ impl Client {
                     Err(None) => Err(Error::new(ErrorKind::Connect, "http2: stream refused")),
                 };
             }
+            // The connection is the request's until its response's body
+            // has been read (put_idle): its deadline is the request's.
             let mut stream = conn.stream.clone();
-            let _ = stream.set_read_timeout(timeout);
-            let _ = stream.set_write_timeout(timeout);
+            let _ = stream.set_deadline(deadline);
             let r = self.round_trip(&mut conn, req, head.as_str(), &url);
             match r {
                 Ok(resp) => return Ok(resp),
@@ -962,6 +997,7 @@ impl Client {
         let old = self.expired();
         let mut c = c;
         c.since = Instant::now();
+        let _ = c.stream.set_deadline(None);
         self.pool.mu.lock();
         let kept = self.pool.items.len() < self.pool_max_idle;
         if kept {
@@ -1040,7 +1076,7 @@ impl Client {
         key: &str,
         host: Option<crate::url::Host>,
         port: u16,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
         url: &Url,
     ) -> Result<Conn, Error> {
         let addrs = match host {
@@ -1064,34 +1100,35 @@ impl Client {
                 return Err(x);
             }
         };
-        let ct = match self.connect_timeout {
-            Some(d) => Some(d),
-            None => timeout,
+        // Connecting (TCP and TLS) ends at the earlier of the connect
+        // timeout and the request's deadline (as Go's Transport: the
+        // dialer's timeout, and the request's context).
+        let cdl = match self.connect_timeout {
+            Some(d) => match &deadline {
+                Some(t) if *t < Instant::now() + d => Some(t.clone()),
+                _ => Some(Instant::now() + d),
+            },
+            None => deadline,
         };
-        let mut last: Option<io::Error> = None;
-        for a in addrs {
-            let r = match ct {
-                Some(d) => TcpStream::connect_timeout(&a, d),
-                None => TcpStream::connect(a.clone()),
-            };
-            match r {
-                Ok(s) => {
-                    let _ = s.set_nodelay(true);
-                    let stream = if url.scheme() == "https" {
-                        self.tls_handshake(s, url, timeout)?
-                    } else {
-                        NetStream::plain(s)
-                    };
-                    return Ok(Conn {
-                        key: key.to_string(),
-                        stream: stream.clone(),
-                        r: &mut BufReader::new(stream),
-                        since: Instant::now(),
-                    });
-                }
-                Err(e) => last = Some(e),
+        let dialer = Dialer::new().deadline(cdl).keepalive(self.tcp_keepalive);
+        let addrs: Vec<crate::net::SocketAddr> = addrs.collect();
+        let last = match dialer.connect(addrs.as_slice()) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                let stream = if url.scheme() == "https" {
+                    self.tls_handshake(s, url, cdl)?
+                } else {
+                    NetStream::plain(s)
+                };
+                return Ok(Conn {
+                    key: key.to_string(),
+                    stream: stream.clone(),
+                    r: &mut BufReader::new(stream),
+                    since: Instant::now(),
+                });
             }
-        }
+            Err(e) => Some(e),
+        };
         let msg = match last {
             Some(e) => {
                 if e.kind() == io::ErrorKind::TimedOut {
@@ -1120,7 +1157,7 @@ impl Client {
         &self,
         s: TcpStream,
         url: &Url,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<NetStream, Error> {
         let mut b = TlsConnector::builder();
         for c in self.tls_roots.iter() {
@@ -1135,7 +1172,14 @@ impl Client {
             b.request_alpns(&["h2", "http/1.1"]);
         }
         let fail = |e: crate::tls::Error| -> Error {
-            let mut x = Error::new(ErrorKind::Connect, e.to_string());
+            // (A handshake past the deadline is a timeout.)
+            let timed = io::Error::from(e.clone()).kind() == io::ErrorKind::TimedOut;
+            let kind = if timed {
+                ErrorKind::Timeout
+            } else {
+                ErrorKind::Connect
+            };
+            let mut x = Error::new(kind, e.to_string());
             x.url = Some(url.clone());
             x.source = Some(e.into());
             x
@@ -1150,8 +1194,7 @@ impl Client {
             Some(crate::url::Host::Ipv6(a)) => a.to_string(),
             None => String::new(),
         };
-        let _ = s.set_read_timeout(timeout);
-        let _ = s.set_write_timeout(timeout);
+        let _ = s.set_deadline(deadline);
         match c.connect(host.as_str(), s.clone()) {
             Ok(t) => Ok(NetStream::tls(t)),
             Err(e) => {
@@ -1547,8 +1590,9 @@ impl RequestBuilder {
         b
     }
 
-    /// Sets the timeout of each connect, read and write of this request,
-    /// in place of the client's ([`ClientBuilder::timeout`]).
+    /// Sets the time this request may take, from connecting until its
+    /// response's body has been read, in place of the client's
+    /// ([`ClientBuilder::timeout`]: see there).
     ///
     /// # Examples
     ///

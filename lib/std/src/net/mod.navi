@@ -16,6 +16,10 @@
 //! * [`ToSocketAddrs`] is a trait used for generic address resolution when
 //!   interacting with networking objects like [`TcpListener`], [`TcpStream`] or
 //!   [`UdpSocket`]
+//! * [`Conn`] is a connection whatever carries it (Go's `net.Conn`): a
+//!   [`TcpStream`], a [`TlsStream`](crate::tls::TlsStream) over one, ...;
+//!   [`Dialer`] makes TCP connections with a timeout, a deadline and keep-alive
+//!   (Go's `net.Dialer`)
 //! * Other types are return or parameter types for various methods in this
 //!   module
 //!
@@ -28,7 +32,9 @@
 //! ([`TcpListener::close`], [`TcpStream::close`], [`UdpSocket::close`]);
 //! copies of a socket (and [`TcpStream::try_clone`]) share it, and closing any
 //! copy closes it for all. A timeout gives [`ErrorKind::TimedOut`] (Rust gives
-//! `WouldBlock` on Unix). See spec/std-diff.md.
+//! `WouldBlock` on Unix). Streams have Go's deadlines besides Rust's
+//! timeouts ([`TcpStream::set_deadline`]), and [`Conn`] and [`Dialer`] are
+//! Go's. See spec/std-diff.md.
 //!
 //! # Examples
 //!
@@ -69,11 +75,147 @@
 pub mod ip;
 pub use ip::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+mod dial;
 mod sys;
 mod tcp;
+pub use dial::Dialer;
+pub(crate) use tcp::deadline_nanos;
 pub use tcp::{Incoming, TcpListener, TcpStream, UdpSocket};
 
-use crate::io;
+use crate::{
+    io::{self, Read, Write},
+    time::Instant,
+};
+
+/// A stream-oriented network connection, whatever carries it (Go's
+/// `net.Conn`): a [`TcpStream`], a [`TlsStream`](crate::tls::TlsStream)
+/// over a `Conn`, or a type of one's own. Code written for a `Conn` (as
+/// the HTTP client and server are) takes any of them, as `&mut dyn Conn`
+/// or a type parameter.
+///
+/// Besides reading and writing ([`Read`], [`Write`]) a connection has its
+/// addresses, Go's deadlines and a close.
+///
+/// A deadline is a point in time ([`Instant`]) after which reads (or
+/// writes) fail with an error of kind
+/// [`ErrorKind::TimedOut`](crate::io::ErrorKind::TimedOut), those already
+/// waiting too; it holds until it is changed, however many reads and
+/// writes come before it, so it bounds a whole exchange (Rust's per-call
+/// timeouts, as [`TcpStream::set_read_timeout`], start anew on each call).
+/// An idle-timeout is had by moving the deadline after each successful
+/// read. A connection that wraps another (as TLS does) passes its
+/// deadlines and its close on to that one.
+///
+/// # Examples
+///
+/// A function for any connection, bounding its exchange:
+///
+/// ```
+/// use std::{
+///     io::{self, Read, Write},
+///     net::{Conn, TcpListener, TcpStream},
+///     thread,
+///     time::{Duration, Instant},
+/// };
+///
+/// // Sends a line and reads the answer, all within one second.
+/// fn ask(c: &mut dyn Conn, line: &str) -> io::Result<String> {
+///     c.set_deadline(Some(Instant::now() + Duration::from_secs(1)))?;
+///     c.write_all(line.as_bytes())?;
+///     let mut answer = String::new();
+///     c.read_to_string(&mut answer)?;
+///     c.set_deadline(None)?;
+///     Ok(answer)
+/// }
+///
+/// let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+/// let addr = listener.local_addr().unwrap();
+/// let h = thread::spawn(|| {
+///     let (mut s, _) = listener.accept().unwrap();
+///     let mut buf = [0u8; 5];
+///     s.read_exact(&mut buf).unwrap();
+///     s.write_all(&buf).unwrap();
+///     s.close();
+/// });
+/// let mut stream = TcpStream::connect(addr).unwrap();
+/// assert_eq(ask(&mut stream, "hello").unwrap(), "hello");
+/// stream.close();
+/// h.join().unwrap();
+/// listener.close();
+/// ```
+pub trait Conn: Read + Write {
+    /// Returns the local address of the connection.
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+
+    /// Returns the address of the remote peer.
+    fn peer_addr(&self) -> io::Result<SocketAddr>;
+
+    /// Sets both the read and the write deadline (`None`: none), as
+    /// [`set_read_deadline`](Conn::set_read_deadline) and
+    /// [`set_write_deadline`](Conn::set_write_deadline) together.
+    ///
+    /// # Errors
+    ///
+    /// Those of the two.
+    fn set_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        self.set_read_deadline(t)?;
+        self.set_write_deadline(t)
+    }
+
+    /// Sets the read deadline: after `t`, reads fail with an error of kind
+    /// [`ErrorKind::TimedOut`](crate::io::ErrorKind::TimedOut), one already
+    /// waiting too (`None`: no deadline). After such an error the
+    /// connection may be read again once the deadline is moved, unless it
+    /// had read part of a unit it cannot resume (a TLS record).
+    ///
+    /// # Errors
+    ///
+    /// The connection's, if it cannot have a deadline.
+    fn set_read_deadline(&self, t: Option<Instant>) -> io::Result<()>;
+
+    /// Sets the write deadline: after `t`, writes fail with an error of
+    /// kind [`ErrorKind::TimedOut`](crate::io::ErrorKind::TimedOut), one
+    /// already waiting too (`None`: no deadline). A write that timed out
+    /// may have written part of its bytes.
+    ///
+    /// # Errors
+    ///
+    /// The connection's, if it cannot have a deadline.
+    fn set_write_deadline(&self, t: Option<Instant>) -> io::Result<()>;
+
+    /// Closes the connection (navi's replacement for Rust's drop, Go's
+    /// `Close`): reads and writes waiting on it, on any copy, fail. A
+    /// connection that wraps another closes that one too, after saying
+    /// goodbye in its protocol (TLS's close_notify). Calling it again does
+    /// nothing.
+    fn close(&mut self);
+}
+
+impl Conn for TcpStream {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        TcpStream::local_addr(self)
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        TcpStream::peer_addr(self)
+    }
+
+    fn set_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        TcpStream::set_deadline(self, t)
+    }
+
+    fn set_read_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        TcpStream::set_read_deadline(self, t)
+    }
+
+    fn set_write_deadline(&self, t: Option<Instant>) -> io::Result<()> {
+        TcpStream::set_write_deadline(self, t)
+    }
+
+    fn close(&mut self) {
+        TcpStream::close(self)
+    }
+}
 
 /// Possible values which can be passed to the [`TcpStream::shutdown`] method.
 ///

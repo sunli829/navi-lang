@@ -148,9 +148,13 @@ socket 底层都是非阻塞的：会阻塞的操作只挂起当前绿色线程�
 | 项目 | Rust | navi | 原因 |
 |---|---|---|---|
 | 关闭 socket | drop 时关闭 | `TcpListener`、`TcpStream`、`UdpSocket` 提供 `close()`；拷贝共享同一个 socket，任何一份 `close()` 都会关闭它，正阻塞在上面的线程得到错误 | 没有 Drop |
-| `try_clone` | `dup` 出新的描述符 | 返回共享同一个 socket（和它的超时设置）的拷贝 | 值语义 |
+| `try_clone` | `dup` 出新的描述符 | 返回共享同一个 socket（和它的超时、deadline）的拷贝 | 值语义 |
 | `TcpListener::incoming` | 迭代器借用监听器 | 迭代器持有监听器的拷贝 | 没有生命周期 |
 | 超时 | `SO_RCVTIMEO` / `SO_SNDTIMEO` | 由轮询器计时，超时返回 `ErrorKind::TimedOut`（Rust 在 Unix 上是 `WouldBlock`） | 非阻塞 socket 不用内核超时 |
+| deadline（新增） | 没有（只有每次读写各自的 `set_read_timeout`） | 照 Go 的 `SetDeadline`：`TcpStream::set_deadline`、`set_read_deadline`、`set_write_deadline` 收 `Option<Instant>`，是时间点而不是时长：到点后读（写）失败（`TimedOut`），已经在等的也是（Windows 上已经开始的操作用开始时的 deadline），过了点的立即失败，改掉 deadline 后可继续用；和 Rust 的超时并存，取早的那个 | 一段交互（如一个 HTTP 请求）的总时限要用时间点：每次读写重新计时的超时挡不住慢慢来的数据 |
+| `net::Conn`（新增） | 没有（Rust 用 `Read + Write` 泛型） | 照 Go 的 `net.Conn`：`Read + Write` 加 `local_addr`、`peer_addr`、三个 deadline 方法和 `close`；`TcpStream`、`TlsStream<C: Conn>` 实现它，http 的客户端和服务端只经它用连接 | 传输层要能换（TLS 套在 TCP 上，还要转发 deadline 和关闭） |
+| `net::Dialer`（新增） | 没有（`connect_timeout` 只收一个地址） | 照 Go 的 `net.Dialer`：`timeout`、`deadline`（取早的）、`keepalive`（默认 15 秒，同 Go），`connect` 依次试名字解析出的地址，剩下的时间按 Go 的 `partialDeadline` 分给各个地址（每个至少 2 秒）；名字解析不受时限约束（`getaddrinfo` 是阻塞调用） | Rust 要靠 socket2 |
+| `TcpStream::set_keepalive`（新增） | 没有（socket2 有） | `Option<Duration>`：`Some(d)` 打开 TCP keep-alive，空闲 `d` 后开始探测、之后每 `d` 一次（同 Go 的 `SetKeepAlive` 加 `SetKeepAlivePeriod`，取整到秒）；`None` 关掉 | — |
 | Windows | 阻塞 socket | 同 Go：重叠 I/O 和完成端口，会阻塞的操作只挂起绿色线程，超时用 `CancelIoEx` 取消；数据经运行时的缓冲（每次读写至多 64KB，每个 socket 的读、写各留一个复用）；`connect` 用 ConnectEx，要先 bind，临时端口不能和 TIME_WAIT 的连接共用；不设 `SO_REUSEADDR` | 绿色线程不占 OS 线程；内核不写绿色线程的栈（栈会移动） |
 
 ## 10. 照着常用 crate 做的模块
@@ -184,7 +188,9 @@ Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std�
 | `http::get` / `http::post` | reqwest `blocking::get` 每次新建 `Client` | 共用一个默认 `Client`（同 Go 的 `DefaultClient`），连接复用 | 每次新建会留下打开的连接 |
 | 空闲连接 | `Client` drop 时关闭；`pool_idle_timeout` 默认 90 秒 | `pool_idle_timeout` 相同（下次取用或归还连接时关掉超时的）；另有 `Client::close_idle_connections()`（同 Go） | 没有 Drop |
 | 复用的连接上请求失败 | 重发（hyper：请求未写出时） | 只重发可重放的请求：幂等方法（GET、HEAD、OPTIONS、TRACE、PUT、DELETE）或带 `Idempotency-Key`，且 body 可以再发（同 Go 的 `shouldRetryRequest`）；超时不重发 | POST 可能已被服务端处理 |
-| 客户端超时 | reqwest `timeout` 是整个请求的时限 | 每次连接、读、写各自的时限 | 简化 |
+| 客户端超时 | reqwest `timeout` 是整个请求的时限（从开始连接到响应体读完） | 相同（同 Go 的 `Client.Timeout`）：连接、TLS 握手、发请求、等响应头、读响应体共用一个时间点，跟随的重定向也算在内，HTTP/1.1 和 HTTP/2 一样；超时后 HTTP/1.1 关掉连接，HTTP/2 只重置这个流。`RequestBuilder::timeout` 同 reqwest，替换客户端的。`connect_timeout` 同 reqwest，管 TCP 连接（名字的所有地址，同 `net::Dialer`）和 TLS 握手 | — |
+| TCP keep-alive | reqwest `tcp_keepalive(Option<Duration>)` | 同名；默认每 30 秒（同 Go 的 `DefaultTransport`） | — |
+| 服务端超时 | Go `ReadTimeout`、`WriteTimeout`、`IdleTimeout` | `Server::read_timeout` 同 Go 的 `ReadTimeout`：从请求开始（连接上后面的请求从它的第一行起）读完头和 body 的时限，是 deadline，慢慢发不会延长；`write_timeout` 同 `WriteTimeout`：从读完请求头到写完响应（处理函数的时间也算）；两者也管 TLS 握手；`idle_timeout` 同 Go；读请求超时直接断开，不回应答（同 Go）；不管 HTTP/2 的流 | — |
 | 服务端 | Go `http.Handler` 接口 | 处理函数是 `fn(&mut Request) -> Response`；每个连接一个绿色线程；`Router::handle` 自己也是这种函数，用闭包 `\|req\| r.handle(req)` 传给 `Server::serve` | 还没改成泛型（docs/refactor.md I1） |
 | 处理函数 panic | Go 的服务器恢复 panic，只断开这个连接 | 相同（打印 panic 的消息；HTTP/2 只重置这个流，同 Go 的 `INTERNAL_ERROR`） | — |
 | `Content-Type` | Go 用 `DetectContentType` 嗅探 | 有 body 又没设时一律 `text/plain; charset=utf-8` | 简化 |
@@ -205,6 +211,7 @@ Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std�
 | 客户端证书 | `TlsConnectorBuilder::identity`；服务端没有 | 客户端同 native-tls；服务端照 Go：`TlsAcceptorBuilder::client_auth(ClientAuth::…)`（Go 的五种 ClientAuthType）和 `add_client_ca`，`TlsStream::peer_certificate` 取客户端证书 | native-tls 服务端不支持 |
 | 会话恢复、0-RTT | 有（由平台决定） | 同 Go：服务端默认发 ticket（会话状态用每个 `TlsAcceptor` 随机的密钥 AES-GCM 加密，7 天有效，带客户端证书）；客户端默认不缓存，`TlsConnectorBuilder::session_cache(n)` 开启（Go 的 ClientSessionCache，按服务器名的 LRU，同一个 connector 的克隆共享）；`TlsStream::did_resume()`（Go 的 DidResume）。TLS 1.3 用 PSK 加 (EC)DHE，TLS 1.2 用 RFC 5077 的 session ticket（客户端只在开了缓存时发这个扩展）；没有 0-RTT，也没有 TLS 1.2 的会话 ID 缓存（同 Go） | 0-RTT 不做（同 Go 的默认） |
 | 没有 close_notify 就断开 | 视实现而定 | 记录边界上的断开当作数据结束（同 Go） | 很多服务器这样关连接 |
+| `net::Conn` | 没有 | 同 Go 的 `tls.Conn` 是 `net.Conn`：`TlsStream<C: net::Conn>` 实现 `net::Conn`，地址和 deadline 是底下连接的；`close()` 先发 close_notify（给 5 秒），再关底下的连接，有写正在等时不发（同 Go 的 `Conn.Close`）；记录之间的读超时可以重试，记录中间的读超时和写超时之后流不再可用（同 Go） | 没有 Drop，要能关掉底下的连接 |
 
 ### std::regex（regex crate）
 

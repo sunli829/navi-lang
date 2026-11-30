@@ -7,7 +7,7 @@ use crate::{
         wire::{self, NetStream},
     },
     io::{self, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    net::{Conn, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
     tls::{Identity, TlsAcceptor},
@@ -369,11 +369,17 @@ impl Server {
         self.addr.clone()
     }
 
-    /// Returns a copy of the server with the timeout for reading a
-    /// request's head (`None`, the default: no timeout).
+    /// Returns a copy of the server with the time it gives to reading a
+    /// request, its head and its body (`None`, the default: no limit), as
+    /// Go's `ReadTimeout`.
     ///
-    /// It also bounds the TLS handshake of an https connection. Reading
-    /// the body is up to the handler.
+    /// The time is a deadline from when the request starts (for a request
+    /// after the first on a connection: from its first line): a client
+    /// sending slowly does not extend it, and a handler reading the body
+    /// after it gets an error of kind
+    /// [`ErrorKind::TimedOut`](crate::io::ErrorKind::TimedOut). It also
+    /// bounds the TLS handshake of an https connection. HTTP/2 streams are
+    /// not bounded by it.
     ///
     /// # Examples
     ///
@@ -391,8 +397,12 @@ impl Server {
         s
     }
 
-    /// Returns a copy of the server with the timeout for each write of a
-    /// response (`None`, the default: no timeout).
+    /// Returns a copy of the server with the time it gives to answering a
+    /// request (`None`, the default: no limit), as Go's `WriteTimeout`: a
+    /// deadline from the end of the request's head until the response has
+    /// been written, so the handler's time counts. A response not written
+    /// by then is cut off, and the connection closed. It also bounds the
+    /// TLS handshake. HTTP/2 streams are not bounded by it.
     pub fn write_timeout(&self, d: Option<Duration>) -> Server {
         let mut s = self.clone();
         s.write_timeout = d;
@@ -430,9 +440,9 @@ impl Server {
     /// handshake of each connection done by `acceptor`.
     ///
     /// The handshake runs on the connection's thread, within the
-    /// [`Server::read_timeout`]. An acceptor without ALPN protocols of its
-    /// own offers `h2` and `http/1.1` (those of the server's
-    /// [`Protocols`]).
+    /// [`Server::read_timeout`] and [`Server::write_timeout`]. An acceptor
+    /// without ALPN protocols of its own offers `h2` and `http/1.1` (those
+    /// of the server's [`Protocols`]).
     ///
     /// # Examples
     ///
@@ -575,8 +585,10 @@ impl Server {
         let net = match &self.tls {
             None => NetStream::plain(stream.clone()),
             Some(a) => {
-                let _ = stream.set_read_timeout(self.read_timeout);
-                let _ = stream.set_write_timeout(self.read_timeout);
+                // The handshake within the read and write timeouts (as
+                // Go's).
+                let _ = stream.set_read_deadline(wire::after(self.read_timeout));
+                let _ = stream.set_write_deadline(wire::after(self.write_timeout));
                 match a.accept(stream.clone()) {
                     Ok(t) => NetStream::tls(t),
                     Err(_) => {
@@ -612,11 +624,16 @@ impl Server {
         let mut w = net.clone();
         let mut first = true;
         loop {
-            let _ = stream.set_read_timeout(if first {
+            // The first request within the read timeout; a later one's
+            // request line within the idle timeout, the rest of it within
+            // the read timeout from there (deadlines: bytes trickling in
+            // do not extend them).
+            let _ = net.set_read_deadline(wire::after(if first {
                 self.read_timeout
             } else {
                 self.idle_timeout
-            });
+            }));
+            let _ = net.set_write_deadline(None);
             let line = match wire::read_line(r, self.max_header_bytes) {
                 Ok(Some(l)) => l,
                 Ok(None) => break,
@@ -642,12 +659,15 @@ impl Server {
             if first && !self.protocols.http1() {
                 break;
             }
+            let was_first = first;
             first = false;
             // Empty lines before a request are ignored (RFC 9112 2.2).
             if line.len() == 0 {
                 continue;
             }
-            let _ = stream.set_read_timeout(self.read_timeout);
+            if !was_first {
+                let _ = net.set_read_deadline(wire::after(self.read_timeout));
+            }
             let (method, target, version) = match parse_request_line(line.as_str()) {
                 Ok(x) => x,
                 Err(code) => {
@@ -670,7 +690,11 @@ impl Server {
                     break;
                 }
                 Err(wire::HeadError::Io(e)) => {
-                    reply_error(&mut w, StatusCode::BAD_REQUEST, e.to_string().as_str());
+                    // (A client past the read timeout is not answered, as
+                    // Go's.)
+                    if e.kind() != io::ErrorKind::TimedOut {
+                        reply_error(&mut w, StatusCode::BAD_REQUEST, e.to_string().as_str());
+                    }
                     break;
                 }
             };
@@ -694,6 +718,9 @@ impl Server {
                     break;
                 }
             };
+            // The handler and the response within the write timeout (Go's
+            // WriteTimeout: from the end of the request's head).
+            let _ = net.set_write_deadline(wire::after(self.write_timeout));
             let addr = if headers.contains_key("host") {
                 String::new()
             } else {
@@ -747,7 +774,6 @@ impl Server {
             if resp.headers.has_token("connection", "close") {
                 keep = false;
             }
-            let _ = stream.set_write_timeout(self.write_timeout);
             if write_response(&mut w, &mut resp, version, is_head, &mut keep).is_err() {
                 break;
             }

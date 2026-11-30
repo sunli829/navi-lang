@@ -1,0 +1,174 @@
+//! [`Dialer`]: TCP connections with a timeout, a deadline and keep-alive,
+//! as Go's `net.Dialer`.
+
+use crate::{
+    io,
+    net::{SocketAddr, TcpStream, ToSocketAddrs, deadline_nanos, sys},
+    time::{Duration, Instant},
+};
+
+/// Options for making TCP connections (Go's `net.Dialer`): how long
+/// connecting may take, and the keep-alive of the connections made.
+///
+/// Rust's std has only [`TcpStream::connect`] and
+/// [`TcpStream::connect_timeout`] (one address); a `Dialer` bounds the whole
+/// attempt over every address a name resolves to, as Go's does: the time
+/// left is shared among the addresses still to try (each gets at least two
+/// seconds, or what is left), so that one address that does not answer
+/// does not use it all.
+///
+/// [`Dialer::new`] has no timeout and turns keep-alive on with Go's period
+/// of 15 seconds; the methods return a changed copy.
+///
+/// # Examples
+///
+/// ```
+/// use std::{
+///     net::{Dialer, TcpListener},
+///     time::Duration,
+/// };
+///
+/// let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+/// let dialer = Dialer::new()
+///     .timeout(Duration::from_secs(5))
+///     .keepalive(Some(Duration::from_secs(30)));
+/// let stream = dialer.connect(listener.local_addr().unwrap()).unwrap();
+/// stream.close();
+/// listener.close();
+/// ```
+#[derive(Clone, Debug)]
+pub struct Dialer {
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    keepalive: Option<Duration>,
+}
+
+impl Default for Dialer {
+    fn default() -> Dialer {
+        Dialer::new()
+    }
+}
+
+impl Dialer {
+    /// A dialer without a timeout or deadline, whose connections send
+    /// keep-alive probes every 15 seconds once idle (Go's default).
+    pub fn new() -> Dialer {
+        Dialer {
+            timeout: None,
+            deadline: None,
+            keepalive: Some(Duration::from_secs(15)),
+        }
+    }
+
+    /// Returns a copy that gives up connecting after `d` (Go's
+    /// `Dialer.Timeout`); with a [`deadline`](Dialer::deadline) too, the
+    /// earlier wins. Resolving a host name is not bounded (it blocks in
+    /// the C library).
+    pub fn timeout(&self, d: Duration) -> Dialer {
+        let mut x = self.clone();
+        x.timeout = Some(d);
+        x
+    }
+
+    /// Returns a copy that gives up connecting at `t` (Go's
+    /// `Dialer.Deadline`); `None`: no deadline.
+    pub fn deadline(&self, t: Option<Instant>) -> Dialer {
+        let mut x = self.clone();
+        x.deadline = t;
+        x
+    }
+
+    /// Returns a copy whose connections have keep-alive probes with this
+    /// period (`None`: off), as
+    /// [`TcpStream::set_keepalive`](crate::net::TcpStream::set_keepalive).
+    pub fn keepalive(&self, period: Option<Duration>) -> Dialer {
+        let mut x = self.clone();
+        x.keepalive = period;
+        x
+    }
+
+    /// Connects to `addr`, trying its addresses in order until one
+    /// accepts.
+    ///
+    /// # Errors
+    ///
+    /// An error of kind [`ErrorKind::TimedOut`](crate::io::ErrorKind::TimedOut)
+    /// if the timeout or deadline passes; otherwise the last address's
+    /// error, or the resolver's.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{
+    ///     io::ErrorKind,
+    ///     net::{Dialer, TcpListener},
+    ///     time::Instant,
+    /// };
+    ///
+    /// let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    /// let addr = listener.local_addr().unwrap();
+    /// // A deadline already passed.
+    /// let late = Dialer::new().deadline(Some(Instant::now()));
+    /// assert_eq(
+    ///     late.connect(addr.clone()).unwrap_err().kind(),
+    ///     ErrorKind::TimedOut,
+    /// );
+    /// listener.close();
+    /// ```
+    pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> io::Result<TcpStream> {
+        let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+        let mut dl = deadline_nanos(self.deadline);
+        if let Some(d) = self.timeout {
+            let t = crate::rt::native::monotonic_nanos() + d.as_nanos() as u64;
+            dl = sys::earliest(dl, crate::cmp::max(t, 1));
+        }
+        let mut last: Option<io::Error> = None;
+        let mut i = 0;
+        while i < addrs.len() {
+            let part = match partial(dl, addrs.len() - i) {
+                Some(p) => p,
+                None => {
+                    last = Some(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
+                    break;
+                }
+            };
+            match TcpStream::connect_until(&addrs[i], part) {
+                Ok(s) => {
+                    // (As Go's: a system without the options still
+                    // connects.)
+                    let _ = s.set_keepalive(self.keepalive);
+                    return Ok(s);
+                }
+                Err(e) => last = Some(e),
+            }
+            i += 1;
+        }
+        Err(match last {
+            Some(e) => e,
+            None => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "could not resolve to any addresses",
+            ),
+        })
+    }
+}
+
+// The deadline of one of n addresses left to try before dl (Go's
+// partialDeadline): an equal share of the time left, at least two seconds
+// (or all that is left). None if dl has passed; 0 (none) for none.
+fn partial(dl: u64, n: usize) -> Option<u64> {
+    if dl == 0 {
+        return Some(0);
+    }
+    let now = crate::rt::native::monotonic_nanos();
+    if now >= dl {
+        return None;
+    }
+    let left = dl - now;
+    let min = 2000000000u64;
+    let mut t = left / n as u64;
+    if t < min {
+        t = if left < min { left } else { min };
+    }
+    Some(now + t)
+}
