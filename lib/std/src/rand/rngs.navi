@@ -12,7 +12,7 @@
 use crate::{
     fmt::{self, Debug, Formatter},
     rand::core::{ChaChaCore, CryptoRng, OsError, RngCore, SeedableRng, TryRngCore, Xoshiro256},
-    sync::{LazyLock, Mutex},
+    sync::Mutex,
 };
 
 // --- ThreadRng ---------------------------------------------------------------
@@ -46,63 +46,100 @@ struct ThreadState {
 
 const RESEED_AFTER: i64 = 65536;
 
-// The shared state and the lock that guards it.
-struct Shared {
-    mu: Mutex,
-    st: ThreadState,
-}
+// One generator per OS thread (M), as Go's fastrand: a G uses its M's with
+// preemption off (it cannot move to another M meanwhile), so no lock is
+// taken. (One generator behind one lock, a lock per word, serialized every
+// thread.) The generators live in STATES (the M records are not scanned);
+// an M holds its index.
+static mut STATES: Vec<&mut ThreadState> = Vec::new();
+static STATES_MU: Mutex = Mutex::new();
 
-fn new_shared() -> Shared {
+fn seed() -> [u8; 32] {
     let mut seed = [0u8; 32];
     match crate::rand::os::fill(&mut seed[..]) {
         Ok(()) => {}
         Err(e) => panic(`could not initialize ThreadRng: ${e}`),
     }
-    Shared {
-        mu: Mutex::new(),
-        st: ThreadState {
-            core: ChaChaCore::new(&seed, 12),
-            left: RESEED_AFTER,
-        },
-    }
+    seed
 }
 
-// (Lazy: seeding reads the OS's entropy, only once a ThreadRng is used.)
-static mut THREAD_RNG: LazyLock<Shared> = LazyLock::new(new_shared);
-
-// The shared state, locked; n bytes are about to be taken.
-fn lock_thread_rng(n: i64) -> &mut Shared {
-    let sh = LazyLock::force_mut(&mut THREAD_RNG);
-    sh.mu.lock();
-    sh.st.left -= n;
-    if sh.st.left < 0 {
-        // A failed reseed keeps the old key (as rand's ReseedingRng).
-        let mut seed = [0u8; 32];
-        if crate::rand::os::fill(&mut seed[..]).is_ok() {
-            sh.st.core = ChaChaCore::new(&seed, 12);
+// Runs f on the current M's generator, n bytes being taken (made, and
+// reseeded after RESEED_AFTER bytes, with preemption on: they allocate and
+// read the OS's entropy).
+fn with_state<R>(n: i64, f: fn(&mut ThreadState) -> R) -> R {
+    loop {
+        crate::rt::sched::preempt_off();
+        let i = unsafe { *crate::rt::sched::m_rng_slot() };
+        if i != 0 {
+            let st = STATES[i - 1];
+            if st.left >= n {
+                st.left -= n;
+                let r = f(st);
+                crate::rt::sched::preempt_on();
+                return r;
+            }
+            crate::rt::sched::preempt_on();
+            // A new key (a failed read keeps the old one, as rand's
+            // ReseedingRng), for whichever M's generator is current then.
+            let mut s = [0u8; 32];
+            let ok = crate::rand::os::fill(&mut s[..]).is_ok();
+            crate::rt::sched::preempt_off();
+            let j = unsafe { *crate::rt::sched::m_rng_slot() };
+            if j != 0 {
+                let st2 = STATES[j - 1];
+                if ok {
+                    st2.core = ChaChaCore::new(&s, 12);
+                }
+                st2.left = RESEED_AFTER;
+            }
+            crate::rt::sched::preempt_on();
+            continue;
         }
-        sh.st.left = RESEED_AFTER - n;
+        crate::rt::sched::preempt_on();
+        let st = &mut ThreadState {
+            core: ChaChaCore::new(&seed(), 12),
+            left: RESEED_AFTER,
+        };
+        STATES_MU.lock();
+        let mut v = STATES;
+        v.push(st);
+        let k = v.len();
+        STATES_MU.unlock();
+        crate::rt::sched::preempt_off();
+        let slot = crate::rt::sched::m_rng_slot();
+        unsafe {
+            if *slot == 0 {
+                *slot = k;
+            }
+        }
+        crate::rt::sched::preempt_on();
     }
-    sh
 }
 
 impl RngCore for ThreadRng {
     fn next_u32(&mut self) -> u32 {
-        let sh = lock_thread_rng(4);
-        defer sh.mu.unlock();
-        sh.st.core.next_u32()
+        with_state(4, |st: &mut ThreadState| -> u32 { st.core.next_u32() })
     }
 
     fn next_u64(&mut self) -> u64 {
-        let sh = lock_thread_rng(8);
-        defer sh.mu.unlock();
-        sh.st.core.next_u64()
+        with_state(8, |st: &mut ThreadState| -> u64 { st.core.next_u64() })
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        let sh = lock_thread_rng(dest.len() as i64);
-        defer sh.mu.unlock();
-        sh.st.core.fill_bytes(dest);
+        // (In pieces: the reseeding bound stays per piece.)
+        let mut i = 0;
+        while i < dest.len() {
+            let end = if dest.len() - i > 4096 {
+                i + 4096
+            } else {
+                dest.len()
+            };
+            let part = &mut dest[i..end];
+            with_state(part.len() as i64, |st: &mut ThreadState| {
+                st.core.fill_bytes(part);
+            });
+            i = end;
+        }
     }
 }
 
