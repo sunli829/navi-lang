@@ -880,6 +880,16 @@ impl FnCtx {
             return self.ctx().err;
         }
         if ft.kind != K_FN {
+            // A FnMut closure is called through a mutable place (&mut self).
+            let mut via = ft;
+            let mut derefs = 0;
+            if via.kind == K_REF {
+                via = self.inf.shallow(via.el());
+                derefs = 1;
+            }
+            if self.call_needs_mut(via) && is_place_expr(fun) {
+                self.check_mut_place(fun, derefs, "call a FnMut closure in", lparen);
+            }
             if let Some(sig) = self.callable_sig(ft) {
                 ft = sig;
             }
@@ -926,7 +936,7 @@ impl FnCtx {
         match t.kind {
             K_FN => Some(t),
             K_CLOSURE => Some(t.el()),
-            K_PARAM | K_OPAQUE => {
+            K_PARAM | K_OPAQUE | K_DYN => {
                 let mut bounds: Vec<&TraitRef> = Vec::new();
                 if t.kind == K_PARAM {
                     for p in self.preds.iter() {
@@ -1583,8 +1593,10 @@ impl FnCtx {
         let old_loops = self.loops;
         self.ret = Some(ret);
         self.loops = Vec::new();
+        self.closures.push((id, false));
         let bt = self.infer(body, Some(ret));
         self.coerce_to(body, bt, ret, body.pos());
+        let (_, writes) = self.closures.pop().unwrap();
         self.ret = old_ret;
         self.loops = old_loops;
         let sig = self.ctx().func(ps, ret, "");
@@ -1601,7 +1613,79 @@ impl FnCtx {
                 args.push(self.ctx().self_param(p));
             }
         }
-        self.ctx().closure(owner, id, sig, args)
+        self.ctx().closure(owner, id, sig, args, writes)
+    }
+
+    // x (a place) is assigned to or borrowed &mut: the closures being
+    // checked that capture its variable write what they capture (FnMut
+    // only: through & their captures read as &, as any &mut field does).
+    fn note_write(&mut self, x: &Expr) {
+        if self.closures.len() == 0 {
+            return;
+        }
+        let mut e = x;
+        loop {
+            match &e.kind {
+                ExprKind::Paren { x: inner, .. } => e = *inner,
+                ExprKind::Field { x: base, .. } | ExprKind::Index { x: base, .. } => e = *base,
+                ExprKind::Unary { x: inner, .. } => e = *inner,
+                _ => break,
+            }
+        }
+        let p = match &e.kind {
+            ExprKind::Path(p) => *p,
+            _ => return,
+        };
+        let l = match self.info.res.paths.get(&p.id) {
+            Some(r) if r.kind == resolve::RES_LOCAL => r.local.unwrap(),
+            _ => return,
+        };
+        let home = l.fn_node.id();
+        let mut i = self.closures.len();
+        while i > 0 {
+            i -= 1;
+            if self.closures[i].0 == home {
+                return;
+            }
+            self.closures[i].1 = true;
+        }
+    }
+
+    // Whether calling a value of type t needs it mutable: a closure that
+    // writes what it captures, or a type with a FnMut bound and no Fn one.
+    fn call_needs_mut(&mut self, t0: &Type) -> bool {
+        let t = self.inf.shallow(t0);
+        match t.kind {
+            K_CLOSURE => t.is_mut,
+            K_PARAM | K_OPAQUE | K_DYN => {
+                let mut fn_mut = false;
+                let mut fn_ = false;
+                let mut bounds: Vec<&TraitRef> = Vec::new();
+                if t.kind == K_PARAM {
+                    for p in self.preds.iter() {
+                        if let Some(st) = p.self_ty {
+                            if same(st, t) {
+                                bounds.push(*p);
+                            }
+                        }
+                    }
+                } else {
+                    for b in t.bounds.iter() {
+                        bounds.push(*b);
+                    }
+                }
+                for b in bounds.iter() {
+                    let n = self.lang_name(b.trait_def());
+                    if n == "Fn" {
+                        fn_ = true;
+                    } else if n == "FnMut" {
+                        fn_mut = true;
+                    }
+                }
+                fn_mut && !fn_
+            }
+            _ => false,
+        }
     }
 
     // The signature a Fn or FnMut obligation on inference variable v gives
@@ -1788,6 +1872,7 @@ impl FnCtx {
     /// Reports an error unless x (after derefs dereferences) is a place that
     /// may be mutated or mutably borrowed.
     pub fn check_mut_place(&mut self, x: &Expr, derefs: i32, what: &str, pos: Pos) {
+        self.note_write(x);
         if derefs > 0 {
             if let Some(t0) = self.body.types.get(&x.id) {
                 let t = self.inf.shallow(*t0);
@@ -1838,6 +1923,7 @@ impl FnCtx {
     }
 
     fn check_assignable(&mut self, x: &Expr, pos: Pos) {
+        self.note_write(x);
         if !is_place_expr(x) {
             self.errorf(x.pos(), "invalid left-hand side of assignment".to_string());
             return;

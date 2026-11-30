@@ -8,7 +8,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | 规则 | Rust | navi | 原因 |
 |---|---|---|---|
 | 去掉生命周期 | `fn iter(&self) -> Iter<'_, T>` | `fn iter(&self) -> Iter<T>` | 没有生命周期 |
-| 闭包参数 | `F: FnMut(T) -> U` | `fn(T) -> U` | 没有 `Fn*` trait，闭包统一为函数类型 |
+| 闭包参数 | `F: FnMut(T) -> U`；`FnOnce` | `F: FnMut(T) -> U`（`Fn`、`FnMut` 同 Rust）；Rust 写 `FnOnce` 的地方写 `FnMut`。std 的高阶 API 在迁移完之前仍是 `fn(T) -> U`（docs/mono.md） | 没有 `FnOnce`：没有 move，调用闭包不会拿走任何东西；修改了捕获变量的闭包只实现 `FnMut`（通过 `&` 读出的捕获变量是 `&`，同 `&mut` 字段的降级规则） |
 | 消费 `self` 的方法 | `into_iter(self)` 会 move | 名字不变，语义变为拷贝或共享 | 没有 move |
 | 宏 | `println!`、`panic!`、`assert_eq!`、`format!`、`format_args!` | 普通函数和模板字符串：模板字符串是 `fmt::Arguments`（`format_args!`），`` `...`.to_string() `` 是 `format!` | 没有宏 |
 
