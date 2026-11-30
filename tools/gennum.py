@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Generates lib/std/src/num.navi and lib/std/src/num/ext.navi, the
-integer and float types' inherent methods and the conversions between them
-(Rust writes these with macros), from the templates in tools/gennum/.
+integer and float types' inherent methods and the conversions between them,
+and lib/std/src/sync/atomic.navi, the atomic integers (Rust writes these
+with macros), from the templates in tools/gennum/.
 
 Usage:
-  tools/gennum.py           writes the two files
+  tools/gennum.py           writes the three files
   tools/gennum.py --check   fails if they differ from what it would write
-  tools/gennum.py --stdout FILE   prints one (num.navi or ext.navi)
+  tools/gennum.py --stdout FILE   prints one (num.navi, ext.navi or atomic.navi)
 
 A template is navi source with these additions:
 
@@ -23,8 +24,8 @@ signed type of its width), BITS, NBYTES, MIN, MAX (Python ints), signed,
 size (isize or usize), wide (128 bits); for a float: T, U and S (the
 integer types of its bits), BITS, NBYTES, F64 (f64 or not).
 
-The docs of the types' public methods and constants are not in the
-templates: tools/numdocs.py writes them (as Rust's, with an example for
+The docs of the number types' public methods and constants are not in the
+templates (atomic.navi's are): tools/numdocs.py writes them (as Rust's, with an example for
 each type) above each `pub fn` and `pub const` of an `impl <type>` block,
 and above the items it lists in OTHER.
 
@@ -47,6 +48,7 @@ TEMPLATES = os.path.join(ROOT, "tools", "gennum")
 FILES = {
     "num.navi": "lib/std/src/num.navi",
     "ext.navi": "lib/std/src/num/ext.navi",
+    "atomic.navi": "lib/std/src/sync/atomic.navi",
 }
 
 SIGNED = ["i8", "i16", "i32", "i64", "isize"]
@@ -219,7 +221,9 @@ def render(name):
         out += if_else(line)
     while out and out[-1] == "":
         out.pop()
-    return numdocs.document("\n".join(out)) + "\n"
+    text = "\n".join(out)
+    # (atomic.navi's docs are in its template.)
+    return (text if name == "atomic.navi" else numdocs.document(text)) + "\n"
 
 
 def main():

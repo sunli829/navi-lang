@@ -133,10 +133,11 @@ fi
 for d in lib/std compiler; do
 	if "$navi" fmt --check $d > "$tmp/stdfmt.out" 2>&1; then echo "ok   navi fmt --check $d"; else echo "FAIL navi fmt --check $d"; head -20 "$tmp/stdfmt.out"; fail=1; fi
 done
-# std's per-type integer and float code (num.navi, num/ext.navi) is what
-# tools/gennum.py makes of its templates in tools/gennum/.
+# std's per-type integer, float and atomic code (num.navi, num/ext.navi,
+# sync/atomic.navi) is what tools/gennum.py makes of its templates in
+# tools/gennum/.
 if command -v python3 > /dev/null; then
-	if python3 tools/gennum.py --check > "$tmp/gennum.out" 2>&1; then echo "ok   generated num code"; else echo "FAIL generated num code"; cat "$tmp/gennum.out"; fail=1; fi
+	if python3 tools/gennum.py --check > "$tmp/gennum.out" 2>&1; then echo "ok   generated num and atomic code"; else echo "FAIL generated num and atomic code"; cat "$tmp/gennum.out"; fail=1; fi
 fi
 # navi fmt on a module's file finds its modules where the compiler does
 # (src/a.navi's mod b: src/a/b.navi), and on a directory that is no
