@@ -146,6 +146,6 @@ for r in ROUTES.items() { ... }   // &[Route]
 2. **注册表**：`std::registry::Registry`、`#[register]`、导出数据里记下注册项、生成程序时汇总；测试：多个 crate 注册到同一张表，顺序确定，被 `cfg` 去掉的不算。（已完成，2026-12-01：做法改成上面"注册表"一节写的运行时插入，不需要导出数据另记；测试：`tests/run/registry.navi`（本 crate、子模块、空表）、`tests/derive`（属性宏生成的注册、单独编译的库自己的注册，开关构建缓存各一次）、`tests/ui/register.navi`（报错）。顺带修了生成代码里名字解析错误的位置：解析条目时用条目自己的文件。）
 3. **`#[link_section]`**：静态字节数组按段名拼接；wasm 的自定义段、原生的只读数据段；测试：读回段的内容。（已完成，2026-12-01：只做了 wasm；内容取自 `static` 的字面量（字符串、字节串、`*b"..."`），driver 从所有 crate 收集，链接后追加到模块末尾；原生目标上报错。测试：`tests/run/link_section.navi`。）
 4. **给 `extern` 声明补函数体**：`extern "js"` 块的属性宏生成实现，签名检查，未补的报错。（已完成，2026-12-01：解析器只在块上接受 `extern "js"`，块里只能声明函数；这些声明自己不定义任何东西，展开结束后检查块所在的模块里有同名、参数和返回类型写法相同的函数（`resolve/expand.navi` 的 `check_js_decls`）。测试：`tests/derive` 的 `doubled`（实现）和 `lopsided`（签名不符），以及没有宏的块、`extern "js" fn` 的报错。）
-5. **缓存、`.navih`、LSP**：照派生宏的做法接上，`tests/derive/session.jsonl` 加属性宏的用例。
+5. **缓存、`.navih`、LSP**：照派生宏的做法接上，`tests/derive/session.jsonl` 加属性宏的用例。（已完成，2026-12-01：回答缓存、生成文件存进 `.navih` 在第 1 步已经和派生宏共用；`tests/derive/plugins` 是一个用属性宏的库，`tests/derive/app` 依赖它，单独编译后从导出数据读回生成的代码和注册；LSP 悬停显示属性宏展开的代码，跳转到宏函数。）
 
 每一步跑全部测试、自举定点、wasm 测试，量 std 和编译器自举的编译时间：没有用属性宏的代码，编译时间不应该有可见的变化。
