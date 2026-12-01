@@ -100,9 +100,11 @@ static __ROUTE_GET_USER: Route = Route { ... };
 for r in ROUTES.items() { ... }   // &[Route]
 ```
 
-- `Registry<T>` 是 std 里的类型；`items()` 是编译器内建函数，返回程序里所有注册到这张表的 `static` 组成的切片。
-- 每个 crate 的导出数据记下它注册的项（表的路径、项的符号）。生成程序时，编译器把所有 crate 的注册项按表汇总，生成每张表的只读数组（元素是各个 `static` 的值的拷贝，所以 `T` 的值必须是常量表达式，同 `static` 的规则）。
-- 没有被链接进来的 crate 里的注册项不算，同 `#[test]`。项按符号名排序，和 crate 的编译顺序、并行度无关，所以两次构建的结果相同（自举定点照常成立）。
+- `Registry<T>` 是 std 里的类型（`std::registry`），`items()` 返回 `&[T]`。
+- 实现：编译器在收集条目时，为每个 `#[register(P)] static X` 生成一个 `static __NAVI_REGISTER_X: () = ::std::registry::Registry::add(&P, "X 的路径", X);`（`resolve/expand.navi` 的 `expand_register`）。它的初始化把 `X` 的值加进注册表，按 `X` 的路径插入到排好序的位置。静态变量的初始化本来就按依赖排序（同 Go），所以注册表和 `X` 先于它初始化。
+- 没有代码引用这些 `__NAVI_REGISTER_` 静态变量，所以它们是根：整个程序一起编译时由 driver 加进 MIR 的根和代码生成的计划；单独编译的 crate 的对象里本来就有它们，合并（`merge.navi`）时按名字保留。
+- 没有被链接进来的 crate 里的注册项不算，同 `#[test]`。项按路径排序，和 crate 的编译顺序、静态变量的初始化顺序无关，两次构建的结果相同。
+- 注册在 `main` 之前、静态变量初始化时完成；初始化时就读注册表的静态变量可能只看到一部分（文档写明）。
 - 用户也可以手写 `#[register]`，不一定要经过宏。
 
 ## 什么时候展开
@@ -141,7 +143,7 @@ for r in ROUTES.items() { ... }   // &[Route]
 ## 分步计划
 
 1. **`Item` 和展开流程**：`FnInfo`、`ImplInfo`、`ExternInfo` 及编码；`#[attr_macro]`；`resolve/expand.navi` 查找属性宏、按宏 crate 分组请求、解析生成的文件；`std::macros::serve` 分派属性宏；函数和 `impl` 上未知属性报错（先清理 std 和测试）。测试：`tests/derive` 加属性宏的 crate 和用例（生成包装函数、生成 impl、报错位置），`navi expand`。（已完成，2026-12-01：派生宏和属性宏的请求发给同一个宏程序，它的 main 调用新的 `std::macros::serve_all`，`serve` 保留给旧版编译器生成的 main；展开按轮进行，生成的代码里再用到的派生和属性宏在下一轮展开，最多 8 轮；`impl` 块里各个方法上的属性、参数上的属性还不检查也不传给宏（解析器还不支持参数属性），`FnInfo` 的参数属性暂时总是空的。测试：`tests/derive/macros` 的 `also_named`、`methods`、`tagged`，`tests/derive/app`、`tests/derive/bad`）
-2. **注册表**：`std::registry::Registry`、`#[register]`、导出数据里记下注册项、生成程序时汇总；测试：多个 crate 注册到同一张表，顺序确定，被 `cfg` 去掉的不算。
+2. **注册表**：`std::registry::Registry`、`#[register]`、导出数据里记下注册项、生成程序时汇总；测试：多个 crate 注册到同一张表，顺序确定，被 `cfg` 去掉的不算。（已完成，2026-12-01：做法改成上面"注册表"一节写的运行时插入，不需要导出数据另记；测试：`tests/run/registry.navi`（本 crate、子模块、空表）、`tests/derive`（属性宏生成的注册、单独编译的库自己的注册，开关构建缓存各一次）、`tests/ui/register.navi`（报错）。顺带修了生成代码里名字解析错误的位置：解析条目时用条目自己的文件。）
 3. **`#[link_section]`**：静态字节数组按段名拼接；wasm 的自定义段、原生的只读数据段；测试：读回段的内容。
 4. **给 `extern` 声明补函数体**：`extern "js"` 块的属性宏生成实现，签名检查，未补的报错。
 5. **缓存、`.navih`、LSP**：照派生宏的做法接上，`tests/derive/session.jsonl` 加属性宏的用例。
