@@ -2,12 +2,8 @@
 //! operations (registers stored, bulk memory, atomics), and defer records.
 
 use crate::{
-    backend::{fngen::*, frame::*, lower::*, machine::*},
-    codegen::{self, Target},
-    mir::{self, Operand, Stmt, Term},
-    obj,
-    syntax::source::Pos,
-    types::{self, Type},
+    backend::{abi, fngen::*, frame::*, machine::*},
+    obj, types,
 };
 
 impl FnGen {
@@ -25,18 +21,13 @@ impl FnGen {
                 self.g.errorf(`${f.name}: a parameter of an extern "C" fn must be a number, bool, char or pointer`.to_string());
                 return;
             }
-            let float = t.kind == types::K_FLOAT;
-            if float {
+            let a = abi::c_arg(self, t, false);
+            if a.float {
                 nflt += 1;
             } else {
                 nint += 1;
             }
-            args.push(CArg {
-                float,
-                f64: t.f64,
-                variadic: false,
-                size,
-            });
+            args.push(a);
             i += 1;
         }
         // The arguments must all come in registers.
@@ -92,121 +83,71 @@ impl FnGen {
         self.m.c_callback(cb);
     }
 
-    /// A C call (OP_CCALL): the argument words to the outgoing area, then
-    /// Machine::call_c; the result in V1 (a narrow integer extended: C
-    /// leaves the rest of the register undefined, Windows' BOOLEAN is AL
-    /// alone).
+    /// A C call (OP_CCALL): the argument words to the outgoing area (its
+    /// descriptor's slots), then Machine::call_c; the result in V1 (a narrow
+    /// integer extended: C leaves the rest of the register undefined,
+    /// Windows' BOOLEAN is AL alone).
     pub(crate) fn ssa_ccall(&mut self, v: &mut crate::ssa::Value) {
         let m = self.m;
-        let mut cargs: Vec<CArg> = Vec::new();
-        // The arguments after the function pointer, if any.
-        let mut first = 0;
-        let mut sym = String::new();
-        // On the G's C stack: calls that may block or call back.
-        let mut sys = false;
-        let mut float_ret = false;
-        let mut f64_ = false;
-        let mut ret = v.aux_int;
-        let mut ext = 0i64;
-        let mut signed = false;
-        match &v.aux {
-            crate::ssa::Aux::Call(t, tg) => {
-                let (args, dest) = match *t {
-                    Term::Call { args, dest, .. } => (args, dest),
-                    _ => return,
-                };
-                let mut nfixed = -1i64;
-                match *tg {
-                    Some(tt) => {
-                        sym = self.g.extern_def_sym(tt.def);
-                        sys = !tt.def.nonblocking;
-                        let decl = crate::types::collect::fn_decl(tt.def);
-                        if decl.variadic {
-                            nfixed = decl.params.len() as i64;
-                        }
-                    }
-                    None => {
-                        first = 1;
-                        sys = true;
-                    }
-                }
-                let mut i = 0;
-                while i < args.len() {
-                    let ty = self.operand_type(&args[i]);
-                    let var = nfixed >= 0 && i as i64 >= nfixed;
-                    if ty.kind == types::K_FLOAT {
-                        cargs.push(CArg {
-                            float: true,
-                            f64: ty.f64 || var,
-                            variadic: var,
-                            size: if ty.f64 || var { 8 } else { 4 },
-                        });
-                    } else {
-                        let sz = self.size(ty);
-                        cargs.push(CArg {
-                            float: false,
-                            f64: false,
-                            variadic: var,
-                            size: if sz > 0 { sz } else { 8 },
-                        });
-                    }
-                    i += 1;
-                }
-                let dt = self.place_type(dest);
-                float_ret = dt.kind == types::K_FLOAT;
-                f64_ = float_ret && dt.f64;
-                let rsize = self.size(dt);
-                ret = if float_ret { 0 } else { rsize };
-                if !float_ret
-                    && rsize > 0
-                    && rsize < 8
-                    && (dt.kind == types::K_INT
-                        || dt.kind == types::K_BOOL
-                        || dt.kind == types::K_CHAR)
-                {
-                    ext = rsize;
-                    signed = dt.kind == types::K_INT && is_signed(dt);
-                }
-            }
-            crate::ssa::Aux::Str(s) => {
-                sym = s.clone();
-                let mut i = 1;
-                while i < v.args.len() {
-                    cargs.push(int_arg());
-                    i += 1;
-                }
-            }
+        let d = match &v.aux {
+            crate::ssa::Aux::Call(d) => *d,
             _ => return,
-        }
-        let mut i = 0;
-        while i < cargs.len() {
-            let x = v.args[first + i];
-            let r = self.ssa_in(x, V1);
-            let off = (8 * i) as i64;
-            if x.ty == crate::ssa::T_F64 {
-                m.fstore(8, r, SP, off);
-            } else if x.ty == crate::ssa::T_F32 {
-                m.fmov_from(V1, r, false);
-                m.store(8, V1, SP, off);
+        };
+        // (The extern fn's symbol declared first.)
+        let sym = match d.c_def {
+            Some(def) => self.g.extern_def_sym(def),
+            None => d.sym.clone(),
+        };
+        let mut fptr: Option<&mut crate::ssa::Value> = None;
+        let mut k = 0;
+        while k < d.slots.len() {
+            let s = &d.slots[k];
+            let x = v.args[k];
+            if s.kind == abi::S_CODE {
+                fptr = Some(x);
             } else {
-                m.store(8, r, SP, off);
+                let r = self.ssa_in(x, V1);
+                if x.ty == crate::ssa::T_F64 {
+                    m.fstore(8, r, SP, s.off);
+                } else if x.ty == crate::ssa::T_F32 {
+                    m.fmov_from(V1, r, false);
+                    m.store(8, V1, SP, s.off);
+                } else {
+                    m.store(8, r, SP, s.off);
+                }
             }
-            i += 1;
+            k += 1;
         }
-        if first == 1 {
-            let f = self.ssa_in(v.args[0], BASE);
+        if let Some(fv) = fptr {
+            let f = self.ssa_in(fv, BASE);
             if f != BASE {
                 m.mov(BASE, f);
             }
-            m.call_c("", BASE, &cargs, float_ret, f64_, sys, ret);
+            m.call_c(
+                "",
+                BASE,
+                &d.cargs,
+                d.float_ret,
+                d.f64_ret,
+                d.sys,
+                d.ret_size,
+            );
         } else {
-            m.call_c(sym.as_str(), 0, &cargs, float_ret, f64_, sys, ret);
+            m.call_c(
+                sym.as_str(),
+                0,
+                &d.cargs,
+                d.float_ret,
+                d.f64_ret,
+                d.sys,
+                d.ret_size,
+            );
         }
-        if ext > 0 {
-            if signed {
-                m.sign_ext(V1, V1, ext);
+        if d.ext > 0 {
+            if d.signed {
+                m.sign_ext(V1, V1, d.ext);
             } else {
-                m.zero_ext(V1, V1, ext);
+                m.zero_ext(V1, V1, d.ext);
             }
         }
     }
@@ -268,86 +209,6 @@ impl FnGen {
 
     // --- Defer ---------------------------------------------------------------
 
-    // Whether a defer's callee is a trait method called through a vtable
-    // (its first argument the receiver).
-    pub(crate) fn defer_virtual(&mut self, fn_op: &Operand) -> bool {
-        if !fn_op.is_copy() && fn_op.constant().kind == mir::C_FN {
-            let t = self.g.p.site_target(self.inst, fn_op.constant());
-            return t.kind == codegen::T_VIRTUAL;
-        }
-        false
-    }
-
-    // A defer's record sizes: (virtual, the arguments' bytes, the result's
-    // bytes); None for a callee that cannot be deferred (reported if
-    // report).
-    pub(crate) fn defer_shape(
-        &mut self,
-        fn_op: &Operand,
-        args: &Vec<Operand>,
-        report: bool,
-    ) -> Option<(bool, i64, i64)> {
-        let mut is_virtual = false;
-        let mut ret_ty: Option<&Type> = None;
-        if !fn_op.is_copy() && fn_op.constant().kind == mir::C_FN {
-            let t = self.g.p.site_target(self.inst, fn_op.constant());
-            match t.kind {
-                codegen::T_VIRTUAL => {
-                    is_virtual = true;
-                    let sig = self.g.fn_sig_of(t.def);
-                    ret_ty = Some(self.conc(sig.ret));
-                }
-                codegen::T_INST => {
-                    let i = t.inst.unwrap();
-                    // (A separately compiled crate's function has no body
-                    // here: its signature's.)
-                    let rt = if i.func.locals.len() > 0 {
-                        i.func.locals[0].ty
-                    } else {
-                        self.g.fn_sig_of(t.def).ret
-                    };
-                    ret_ty = Some(self.g.concrete(i, rt));
-                }
-                _ => {
-                    if report {
-                        self.g.errorf(
-                            `${self.f.name}: cannot defer intrinsic ${t.intrinsic}`.to_string(),
-                        );
-                    }
-                    return None;
-                }
-            }
-        } else {
-            let mut ft = self.operand_type(fn_op);
-            if ft.kind == types::K_CLOSURE {
-                ft = ft.el();
-            }
-            if ft.kind == types::K_FN {
-                ret_ty = ft.ret;
-            }
-        }
-        let mut arg_size = 0i64;
-        let mut i = 0;
-        while i < args.len() {
-            if i == 0 && is_virtual {
-                arg_size += 8;
-                i += 1;
-                continue;
-            }
-            let at = self.operand_type(&args[i]);
-            arg_size += round8(self.size(at));
-            i += 1;
-        }
-        let mut ret_size = 16i64;
-        if let Some(rt) = ret_ty {
-            let rs = self.size(rt);
-            if rs > ret_size {
-                ret_size = rs;
-            }
-        }
-        Some((is_virtual, arg_size, round8(ret_size)))
-    }
-
     /// A defer (its record pushed) or the end of its block (the record run).
     pub(crate) fn ssa_defer(&mut self, v: &mut crate::ssa::Value) {
         let m = self.m;
@@ -366,12 +227,9 @@ impl FnGen {
             crate::ssa::OP_DEFER => {
                 // The record (filled by the stores before) goes first in the
                 // list: [rec] = head, head = rec.
-                if let crate::ssa::Aux::Stmt(st) = &v.aux {
-                    if let Stmt::PushDefer { fn_op, .. } = *st {
-                        if self.defer_virtual(fn_op) {
-                            let t = self.g.p.site_target(self.inst, fn_op.constant());
-                            m.mark(obj::DYN_USE, &codegen::dyn_key(t.def));
-                        }
+                if let crate::ssa::Aux::Defer(dd) = &v.aux {
+                    if dd.virt {
+                        m.mark(obj::DYN_USE, &dd.dyn_key);
                     }
                 }
                 let (b, o) = self.ssa_addr(v.args[0], 0, BASE);
@@ -387,30 +245,4 @@ impl FnGen {
             _ => {}
         }
     }
-}
-
-/// Whether cloning a t is a bitwise copy.
-fn copy_clone(t: &Type) -> bool {
-    let k = t.kind;
-    match k {
-        types::K_INT
-        | types::K_FLOAT
-        | types::K_BOOL
-        | types::K_CHAR
-        | types::K_PTR
-        | types::K_FN
-        | types::K_CLOSURE
-        | types::K_REF => return true,
-        types::K_ARRAY => return copy_clone(t.el()),
-        types::K_TUPLE => {
-            for e in t.elems.iter() {
-                if !copy_clone(*e) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        _ => {}
-    }
-    false
 }

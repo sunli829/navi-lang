@@ -10,25 +10,15 @@
 use std::collections::HashMap;
 
 use crate::{
-    backend::fngen::FnGen,
+    backend::{
+        abi::{self, C_MEM, C_NONE, C_ONE, C_TWO, Class, int_ty},
+        fngen::FnGen,
+    },
     codegen, layout,
     mir::{self, Func as MFunc, Operand, Place, Rvalue, Stmt, Term},
     ssa::{self, Block, Ty, Value},
     types::{self, Type},
 };
-
-/// How a type is held: not at all (zero-sized), in one or two words, or in
-/// memory.
-const C_NONE: u8 = 0;
-const C_ONE: u8 = 1;
-const C_TWO: u8 = 2;
-const C_MEM: u8 = 3;
-
-struct Class {
-    kind: u8,
-    t0: Ty,
-    t1: Ty,
-}
 
 /// A local split into variables (struct, tuple or enum used only through
 /// its fields, its variant and whole copies among such locals).
@@ -265,94 +255,9 @@ impl Builder {
 
     // --- Variables -----------------------------------------------------------
 
+    /// t's class (abi::class).
     fn class(&mut self, t: &Type) -> Class {
-        // Only aggregates look at their layout (a cache costs more than
-        // the kinds).
-        self.class_of(t)
-    }
-
-    fn class_of(&mut self, t: &Type) -> Class {
-        let none = Class {
-            kind: C_NONE,
-            t0: ssa::T_VOID,
-            t1: ssa::T_VOID,
-        };
-        match t.kind {
-            types::K_NEVER => none,
-            types::K_INT => {
-                let s = layout::int_size(t.int);
-                if s == 16 {
-                    return Class {
-                        kind: C_TWO,
-                        t0: ssa::T_I64,
-                        t1: ssa::T_I64,
-                    };
-                }
-                Class {
-                    kind: C_ONE,
-                    t0: int_ty(s),
-                    t1: ssa::T_VOID,
-                }
-            }
-            types::K_BOOL => Class {
-                kind: C_ONE,
-                t0: ssa::T_BOOL,
-                t1: ssa::T_VOID,
-            },
-            types::K_CHAR => Class {
-                kind: C_ONE,
-                t0: ssa::T_I32,
-                t1: ssa::T_VOID,
-            },
-            types::K_FLOAT => Class {
-                kind: C_ONE,
-                t0: if t.f64 { ssa::T_F64 } else { ssa::T_F32 },
-                t1: ssa::T_VOID,
-            },
-            types::K_REF | types::K_PTR => {
-                let el = self.fg.reveal(t.el());
-                if layout::is_fat(el) {
-                    Class {
-                        kind: C_TWO,
-                        t0: ssa::T_PTR,
-                        t1: ssa::T_I64,
-                    }
-                } else {
-                    Class {
-                        kind: C_ONE,
-                        t0: ssa::T_PTR,
-                        t1: ssa::T_VOID,
-                    }
-                }
-            }
-            types::K_CLOSURE => return self.class(t.el()),
-            types::K_FN => {
-                if t.abi == "C" {
-                    Class {
-                        kind: C_ONE,
-                        t0: ssa::T_I64,
-                        t1: ssa::T_VOID,
-                    }
-                } else {
-                    Class {
-                        kind: C_TWO,
-                        t0: ssa::T_I64,
-                        t1: ssa::T_PTR,
-                    }
-                }
-            }
-            _ => {
-                if self.fg.size(t) == 0 {
-                    none
-                } else {
-                    Class {
-                        kind: C_MEM,
-                        t0: ssa::T_VOID,
-                        t1: ssa::T_VOID,
-                    }
-                }
-            }
-        }
+        abi::class(self.fg, t)
     }
 
     /// Whether a local is a variable of two words.
@@ -1358,7 +1263,7 @@ impl Builder {
                 };
                 self.assign_words(&mir::local_place(*local), &c, p, None);
             }
-            Stmt::PushDefer { fn_op, args } => self.push_defer(st, fn_op, args),
+            Stmt::PushDefer { fn_op, args } => self.push_defer(fn_op, args),
             Stmt::PopDefer => {
                 let d = self.f.new_value(ssa::OP_POPDEFER, ssa::T_MEM, 0);
                 d.args.clear();
@@ -1376,30 +1281,27 @@ impl Builder {
     /// slot, then linked into the frame's defer list (OP_DEFER). A trait
     /// method through dyn takes its code and context from the vtable and
     /// only the receiver's data pointer as its first argument.
-    fn push_defer(&mut self, st: &Stmt, fn_op: &Operand, args: &Vec<Operand>) {
-        let (virt, arg_size, ret_size) = match self.fg.defer_shape(fn_op, args, true) {
+    fn push_defer(&mut self, fn_op: &Operand, args: &Vec<Operand>) {
+        let dd = match abi::defer_record(self.fg, fn_op, args) {
             Some(x) => x,
             None => return,
         };
         let k = self.ndefers;
         self.ndefers += 1;
         let rec = self.value0(ssa::OP_DEFERREC, ssa::T_PTR, k);
-        rec.aux = ssa::Aux::Stmt(st);
-        let mut off = 48i64;
+        rec.aux = ssa::Aux::Defer(dd);
         let mut first = 0;
-        let (code, ctx) = if virt {
-            let t = self.fg.g.p.site_target(self.fg.inst, fn_op.constant());
+        let (code, ctx) = if dd.virt {
             let rt = self.op_type(&args[0]);
             let rc = self.class(rt);
             let (data, vt) = self.operand(&args[0], &rc);
-            let p = self.off_ptr(rec, off);
+            let p = self.off_ptr(rec, dd.offs[0]);
             self.store(p, data);
-            off += 8;
             first = 1;
             let vt = vt.unwrap();
-            let cp = self.off_ptr(vt, (16 * t.method) as i64);
+            let cp = self.off_ptr(vt, 16 * dd.method);
             let c = self.load(ssa::T_I64, cp);
-            let xp = self.off_ptr(vt, (16 * t.method + 8) as i64);
+            let xp = self.off_ptr(vt, 16 * dd.method + 8);
             (c, self.load(ssa::T_PTR, xp))
         } else if fn_op.is_copy() {
             let ft = self.op_type(fn_op);
@@ -1421,10 +1323,10 @@ impl Builder {
         let p = self.off_ptr(rec, 16);
         self.store(p, ctx);
         let p = self.off_ptr(rec, 24);
-        let x = self.cnst(ssa::T_I64, arg_size);
+        let x = self.cnst(ssa::T_I64, dd.arg_size);
         self.store(p, x);
         let p = self.off_ptr(rec, 32);
-        let x = self.cnst(ssa::T_I64, ret_size);
+        let x = self.cnst(ssa::T_I64, dd.ret_size);
         self.store(p, x);
         let loc = self.loc_ptr(self.mf.file, 0);
         let p = self.off_ptr(rec, 40);
@@ -1432,14 +1334,13 @@ impl Builder {
         let mut i = first;
         while i < args.len() {
             let t = self.op_type(&args[i]);
-            let p = self.off_ptr(rec, off);
+            let p = self.off_ptr(rec, dd.offs[i]);
             self.store_operand(p, &args[i], t);
-            off += crate::backend::lower::round8(self.fg.size(t));
             i += 1;
         }
         let m = self.mem();
         let d = self.value2(ssa::OP_DEFER, ssa::T_MEM, k, rec, m);
-        d.aux = ssa::Aux::Stmt(st);
+        d.aux = ssa::Aux::Defer(dd);
         self.set_var(0, d);
     }
 
@@ -1459,19 +1360,24 @@ impl Builder {
         v
     }
 
-    /// Adds the call arguments to v: the words of register-class ones, the
-    /// addresses of ones in memory (constants in memory: a zero word).
-    fn args_into(&mut self, v: &mut Value, fn_op: &Operand, args: &Vec<Operand>) {
+    /// Adds the call arguments to v as its descriptor has them: the words
+    /// of register-class ones, the addresses of ones in memory (constants
+    /// in memory: a zero word).
+    fn args_into(
+        &mut self,
+        v: &mut Value,
+        d: &abi::CallDesc,
+        fn_op: &Operand,
+        args: &Vec<Operand>,
+    ) {
         // The callee, unless it is a constant.
         if fn_op.is_copy() {
-            let t = self.op_type(fn_op);
-            let c = self.class(t);
-            self.word_args(v, fn_op, &c);
+            self.word_args(v, fn_op, &d.callee);
         }
-        for a in args.iter() {
-            let t = self.op_type(a);
-            let c = self.class(t);
-            self.word_args(v, a, &c);
+        let mut i = 0;
+        while i < args.len() {
+            self.word_args(v, &args[i], &d.args[i]);
+            i += 1;
         }
     }
 
@@ -1594,8 +1500,7 @@ impl Builder {
                     self.store(e, z);
                     let env = self.off_ptr(e, 8);
                     let code = self.value0(ssa::OP_CLOSURECODE, ssa::T_I64, 0);
-                    code.aux = ssa::Aux::Rv(rv);
-                    let _ = closure;
+                    code.aux = ssa::Aux::Str(self.fg.g.closure_sym(self.fg.grp, closure.unwrap()));
                     self.assign_words(place, &c, code, Some(env));
                     return;
                 }
@@ -1701,7 +1606,8 @@ impl Builder {
                 };
                 let (a, _) = self.operand(x, &pc);
                 let vt = self.value0(ssa::OP_VTABLE, ssa::T_I64, (bi as i64) << 32 | si as i64);
-                vt.aux = ssa::Aux::Rv(rv);
+                let key = codegen::dyn_site(self.mf, bi, si);
+                vt.aux = ssa::Aux::Str(self.fg.g.p.site_vtable(self.fg.inst, &key).sym.clone());
                 self.assign_words(place, &c, a, Some(vt));
             }
         }
@@ -2046,7 +1952,7 @@ impl Builder {
                 dest,
                 target,
                 pos,
-            } => self.call(t, fn_op, args, dest, *target, *pos),
+            } => self.call(fn_op, args, dest, *target, *pos),
             Term::Assert {
                 cond,
                 msg,
@@ -2105,7 +2011,6 @@ impl Builder {
 
     fn call(
         &mut self,
-        t: &Term,
         fn_op: &Operand,
         args: &Vec<Operand>,
         dest: &Place,
@@ -2121,7 +2026,7 @@ impl Builder {
             // (An #[asm] function is called as others are.)
             if tg.kind == codegen::T_INTRINSIC && tg.intrinsic != "asm" {
                 if tg.intrinsic == "extern" {
-                    self.c_call(t, site, fn_op, args, dest, dt, &dc, target, pos);
+                    self.c_call(site, fn_op, args, dest, dt, &dc, target, pos);
                 } else if !self.intrinsic(tg, args, dest, dt, &dc, target, pos) {
                     self.failf(
                         `${self.mf.name}: intrinsic ${tg.intrinsic} has no native implementation`
@@ -2132,17 +2037,14 @@ impl Builder {
             }
         }
         if self.c_fn_pointer(fn_op) {
-            self.c_call(t, site, fn_op, args, dest, dt, &dc, target, pos);
+            self.c_call(site, fn_op, args, dest, dt, &dc, target, pos);
             return;
         }
         // A direct call returns a result of up to two words in registers
-        // (as Go's register ABI, lower's reg_words): a tuple of the words
-        // and the memory.
-        let direct = match site {
-            Some(tg) => tg.kind == codegen::T_INST,
-            None => false,
-        };
-        let nw = if direct { self.fg.reg_words(dt) } else { 0 };
+        // (as Go's register ABI, abi::ret_words): a tuple of the words and
+        // the memory.
+        let d = abi::call(self.fg, fn_op, args, site, dt);
+        let nw = d.ret_words;
         // A result in memory going to a whole local in the frame is made
         // there: RET points at it (the callee copies its result there only
         // on returning, after every use of the arguments), no buffer, no
@@ -2158,9 +2060,9 @@ impl Builder {
             if nw > 0 { ssa::T_TUPLE } else { ssa::T_MEM },
             if rvo { dest.local as i64 + 1 } else { 0 },
         );
-        v.aux = ssa::Aux::Call(t, site);
+        v.aux = ssa::Aux::Call(d);
         v.pos = pos;
-        self.args_into(v, fn_op, args);
+        self.args_into(v, d, fn_op, args);
         let m = self.mem();
         v.add_arg(m);
         self.cur.unwrap().add(v);
@@ -2212,7 +2114,6 @@ impl Builder {
     /// word, comes back as one.
     fn c_call(
         &mut self,
-        t: &Term,
         site: Option<&mut codegen::Target>,
         fn_op: &Operand,
         args: &Vec<Operand>,
@@ -2222,30 +2123,21 @@ impl Builder {
         target: i64,
         pos: crate::syntax::source::Pos,
     ) {
-        // A variadic function's arguments after the named ones.
-        let mut nfixed = -1i64;
-        if let Some(tg) = site {
-            let decl = crate::types::collect::fn_decl(tg.def);
-            if decl.variadic {
-                nfixed = decl.params.len() as i64;
-            }
-        }
         if self.fg.size(dt) > 8 {
             self.failf(`${self.mf.name}: a C function's result of ${dt}`.to_string());
             return;
         }
+        let d = abi::c_call(self.fg, fn_op, args, site, dt);
         let v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, 0);
-        v.aux = ssa::Aux::Call(t, site);
+        v.aux = ssa::Aux::Call(d);
         v.pos = pos;
         if fn_op.is_copy() {
-            let ft = self.op_type(fn_op);
-            let fc = self.class(ft);
-            let (w, _) = self.operand(fn_op, &fc);
+            let (w, _) = self.operand(fn_op, &d.callee);
             v.add_arg(w);
         }
         let mut i = 0;
         while i < args.len() {
-            let w = self.c_arg(&args[i], nfixed >= 0 && i as i64 >= nfixed);
+            let w = self.c_arg(&args[i], &d.args[i], d.cargs[i].variadic);
             v.add_arg(w);
             i += 1;
         }
@@ -2576,12 +2468,15 @@ impl Builder {
         ret: i64,
         pos: crate::syntax::source::Pos,
     ) -> &mut Value {
+        let d = abi::c_routine(self.fg, sym, args, ret);
         let v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, ret);
-        v.aux = ssa::Aux::Str(sym);
+        v.aux = ssa::Aux::Call(d);
         v.pos = pos;
-        for a in args.iter() {
-            let w = self.c_arg(a, false);
+        let mut i = 0;
+        while i < args.len() {
+            let w = self.c_arg(&args[i], &d.args[i], false);
             v.add_arg(w);
+            i += 1;
         }
         let m = self.mem();
         v.add_arg(m);
@@ -2594,11 +2489,10 @@ impl Builder {
     /// A C argument as a word: an integer extended to 64 bits (as its
     /// signedness), a float as is (a variadic one a double, C's default
     /// promotion), something else of 1, 2, 4 or 8 bytes as an integer.
-    fn c_arg(&mut self, a: &Operand, variadic: bool) -> &mut Value {
+    fn c_arg(&mut self, a: &Operand, c: &Class, variadic: bool) -> &mut Value {
         let at = self.op_type(a);
-        let c = self.class(at);
         if c.kind == C_ONE {
-            let (w, _) = self.operand(a, &c);
+            let (w, _) = self.operand(a, c);
             if ssa::is_float(c.t0) {
                 if variadic && c.t0 == ssa::T_F32 {
                     return self.value1(ssa::OP_FCONV, ssa::T_F64, 0, w);
@@ -2817,15 +2711,6 @@ fn phis_first(b: &mut Block) {
         phis.push(*v);
     }
     b.values = phis;
-}
-
-fn int_ty(size: i64) -> Ty {
-    match size {
-        1 => ssa::T_I8,
-        2 => ssa::T_I16,
-        4 => ssa::T_I32,
-        _ => ssa::T_I64,
-    }
 }
 
 fn ty_bytes(t: Ty) -> i64 {

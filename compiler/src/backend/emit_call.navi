@@ -1,68 +1,35 @@
-//! Calls from SSA: arguments in registers (reg_params) and on the stack,
-//! results in registers or memory; the entry's arguments and the return.
+//! Calls from SSA: arguments in registers and on the stack, results in
+//! registers or memory, as the calls' descriptors and the function's
+//! signature have them (crate::backend::abi); the entry's arguments and
+//! the return.
 
 use crate::{
-    backend::{emit_ssa::*, fngen::*, frame::*, lower::*, machine::*},
-    codegen, layout,
-    mir::{self, Operand, Rvalue, Term},
+    backend::{abi, emit_ssa::*, fngen::*, frame::*, lower::*, machine::*},
     obj,
-    types::{self, Type},
 };
 
 impl FnGen {
-    /// The registers direct calls pass argument words in (arm64 x1-x7;
-    /// amd64 the scratch registers no call sequence or prologue uses).
-    pub(crate) fn arg_regs(&self) -> Vec<Reg> {
-        self.g.ti.arg_regs.clone()
-    }
-
-    /// For each parameter type, its first argument register (index into
-    /// arg_regs) or -1 (on the stack): values of one or two words, in order,
-    /// while registers last. Callers and callees agree (word counts are the
-    /// same for every type of a shape).
-    pub(crate) fn reg_params(&mut self, types: &Vec<&Type>) -> Vec<i64> {
-        let n = self.arg_regs().len() as i64;
-        let mut out: Vec<i64> = Vec::new();
-        let mut k = 0i64;
-        for t in types.iter() {
-            let w = if self.size(*t) == 0 {
-                0
-            } else {
-                self.ssa_words(*t)
-            };
-            if w > 0 && k + w <= n {
-                out.push(k);
-                k += w;
-            } else {
-                out.push(-1);
-            }
-        }
-        out
-    }
-
     /// Stores (or loads back) the register arguments at their stack slots,
     /// before the frame is made (SP as at the entry).
     pub(crate) fn ssa_spill_args(&mut self, store: bool) {
         let m = self.m;
-        let aregs = self.arg_regs();
-        let entry_arg = self.g.ti.entry_sp;
-        let mut l = 0;
-        while l < self.ssa_pr.len() {
-            if self.ssa_pr[l] >= 0 {
-                let words = self.ssa_words(self.ltypes[l]);
-                let mut w = 0;
-                while w < words {
-                    let r = aregs[(self.ssa_pr[l] + w) as usize];
-                    let off = self.loff[l] + entry_arg + 8 * w;
-                    if store {
-                        m.store(8, r, SP, off);
-                    } else {
-                        m.load(8, r, SP, off);
-                    }
-                    w += 1;
+        let aregs = &self.g.ti.arg_regs;
+        let first = self.first_arg();
+        let mut k = 0;
+        while k < self.sig.params.len() {
+            let p = &self.sig.params[k];
+            let off = self.loff[first + k] + self.g.ti.entry_sp;
+            let mut w = 0;
+            while p.reg >= 0 && w < p.class.words() {
+                let r = aregs[(p.reg + w) as usize];
+                if store {
+                    m.store(8, r, SP, off + 8 * w);
+                } else {
+                    m.load(8, r, SP, off + 8 * w);
                 }
+                w += 1;
             }
-            l += 1;
+            k += 1;
         }
     }
 
@@ -71,45 +38,20 @@ impl FnGen {
     /// follows.
     pub(crate) fn ssa_stack_entry(&mut self) {
         let m = self.m;
-        let f = self.f;
-        let n = f.locals.len();
-        let aregs = self.arg_regs();
-        let mut pi = 0;
-        while pi < n {
-            self.ssa_pr.push(-1);
-            pi += 1;
-        }
-        if !f.closure {
-            let mut ts: Vec<&Type> = Vec::new();
-            pi = self.first_arg();
-            while pi <= f.nargs {
-                ts.push(self.ltypes[pi]);
-                pi += 1;
+        let aregs = &self.g.ti.arg_regs;
+        let first = self.first_arg();
+        let mut k = 0;
+        while k < self.sig.params.len() {
+            let p = &self.sig.params[k];
+            let words = p.class.words();
+            let off = self.loff[first + k] + self.g.ti.entry_sp;
+            let mut w = 0;
+            while p.reg >= 0 && w < words {
+                let size = if words == 1 { p.size } else { 8 };
+                m.load(size, aregs[(p.reg + w) as usize], SP, off + 8 * w);
+                w += 1;
             }
-            let rp = self.reg_params(&ts);
-            let entry_arg = self.g.ti.entry_sp;
-            pi = self.first_arg();
-            let mut k = 0;
-            while pi <= f.nargs {
-                self.ssa_pr[pi] = rp[k];
-                if rp[k] >= 0 {
-                    let t = self.ltypes[pi];
-                    let words = self.ssa_words(t);
-                    let mut w = 0;
-                    while w < words {
-                        let size = if words == 1 { self.size(t) } else { 8 };
-                        m.load(
-                            size,
-                            aregs[(rp[k] + w) as usize],
-                            SP,
-                            self.loff[pi] + entry_arg + 8 * w,
-                        );
-                        w += 1;
-                    }
-                }
-                pi += 1;
-                k += 1;
-            }
+            k += 1;
         }
         self.g.cur_reg_off = m.entry_point() as i64;
     }
@@ -119,23 +61,18 @@ impl FnGen {
     /// registers (a parallel copy).
     pub(crate) fn ssa_entry_args(&mut self, sf: &crate::ssa::Func, b: &crate::ssa::Block) {
         let m = self.m;
-        let aregs = self.arg_regs();
-        let mut l = 0;
-        while l < self.ssa_pr.len() {
-            if self.ssa_pr[l] >= 0 && !sf.is_var[l] {
-                let words = self.ssa_words(self.ltypes[l]);
-                let mut w = 0;
-                while w < words {
-                    m.store(
-                        8,
-                        aregs[(self.ssa_pr[l] + w) as usize],
-                        FP,
-                        self.loff[l] + 8 * w,
-                    );
-                    w += 1;
-                }
+        let aregs = &self.g.ti.arg_regs;
+        let first = self.first_arg();
+        let mut k = 0;
+        while k < self.sig.params.len() {
+            let p = &self.sig.params[k];
+            let l = first + k;
+            let mut w = 0;
+            while p.reg >= 0 && !sf.is_var[l] && w < p.class.words() {
+                m.store(8, aregs[(p.reg + w) as usize], FP, self.loff[l] + 8 * w);
+                w += 1;
             }
-            l += 1;
+            k += 1;
         }
         let mut ds: Vec<Loc> = Vec::new();
         let mut ss: Vec<Loc> = Vec::new();
@@ -144,15 +81,18 @@ impl FnGen {
             if v.op != crate::ssa::OP_ARG {
                 continue;
             }
-            let lv = (v.aux_int >> 1) as usize;
-            if self.ssa_pr[lv] < 0 {
+            let reg = match self.param((v.aux_int >> 1) as usize) {
+                Some(p) => p.reg,
+                None => -1,
+            };
+            if reg < 0 {
                 continue;
             }
             let d = self.ssa_loc(v);
             if d.kind == 2 {
                 continue;
             }
-            let r = aregs[(self.ssa_pr[lv] + (v.aux_int & 1)) as usize];
+            let r = aregs[(reg + (v.aux_int & 1)) as usize];
             let src = Loc {
                 kind: 0,
                 fp: false,
@@ -176,8 +116,10 @@ impl FnGen {
         let m = self.m;
         let l = (v.aux_int >> 1) as usize;
         // Moved from its register at the entry.
-        if l < self.ssa_pr.len() && self.ssa_pr[l] >= 0 {
-            return;
+        if let Some(p) = self.param(l) {
+            if p.reg >= 0 {
+                return;
+            }
         }
         let w = v.aux_int & 1;
         let d = self.ssa_dst(v, V1);
@@ -205,7 +147,7 @@ impl FnGen {
         let m = self.m;
         let nargs = v.args.len();
         let size = self.size(self.ltypes[0]);
-        let rw = self.reg_words(self.ltypes[0]);
+        let rw = self.sig.ret_words;
         if rw > 0 {
             self.ssa_return_regs(v, rw, size);
             return;
@@ -290,132 +232,63 @@ impl FnGen {
         m.ret();
     }
 
-    /// A call: the arguments to the outgoing area, then the call as call's.
+    /// A call: each argument where its descriptor's slot says (registers,
+    /// the outgoing area), then the call as the descriptor's kind.
     pub(crate) fn ssa_call(&mut self, v: &mut crate::ssa::Value) {
         let m = self.m;
-        let (t, tgt) = match &v.aux {
-            crate::ssa::Aux::Call(t, tg) => (*t, *tg),
+        let d = match &v.aux {
+            crate::ssa::Aux::Call(d) => *d,
             _ => return,
         };
-        let (fn_op, args, pos) = match t {
-            Term::Call {
-                fn_op, args, pos, ..
-            } => (fn_op, args, *pos),
-            _ => return,
-        };
-        let thin_recv = match tgt {
-            Some(tt) => tt.kind == codegen::T_VIRTUAL,
-            None => false,
-        };
-        // The SSA arguments: the callee's words (not constant), then each
-        // argument's words or address.
-        let mut ai = 0;
         let mut code: Option<&mut crate::ssa::Value> = None;
         let mut env: Option<&mut crate::ssa::Value> = None;
-        if fn_op.is_copy() {
-            code = Some(v.args[0]);
-            env = Some(v.args[1]);
-            ai = 2;
-        }
         let mut vtable: Option<&mut crate::ssa::Value> = None;
-        // Direct calls take their words in registers (to the .r entry).
-        let direct = match tgt {
-            Some(tt) => tt.kind == codegen::T_INST,
-            None => false,
-        };
-
-        let aregs = self.arg_regs();
-        let mut regp: Vec<i64> = Vec::new();
-        if direct {
-            let mut ts: Vec<&Type> = Vec::new();
-            for a in args.iter() {
-                ts.push(self.operand_type(a));
-            }
-            regp = self.reg_params(&ts);
-        }
-        let mut mdst: Vec<Loc> = Vec::new();
-        let mut msrc: Vec<Loc> = Vec::new();
-        let mut off = 0i64;
-        let mut i = 0;
-        while i < args.len() {
-            let at = self.operand_type(&args[i]);
-            let size = self.size(at);
-            if size == 0 {
-                i += 1;
-                continue;
-            }
-            let words = self.ssa_words(at);
-            if words == 0 {
-                // In memory: v.args[ai] is its address (0: a zero constant).
-                let a = v.args[ai];
-                ai += 1;
-                if a.op == crate::ssa::OP_CONST
-                    && a.ty == crate::ssa::T_PTR
-                    && a.aux_int == 0
-                    && !args[i].is_copy()
-                {
-                    self.zero_mem(SP, off, size);
-                } else {
-                    // (Through I1: the other arguments' registers stay.)
-                    self.ssa_into(a, I1);
-                    self.copy_mem(SP, off, I1, 0, size);
-                }
-                off += round8(size);
-                i += 1;
-                continue;
-            }
-            if direct && regp[i] >= 0 {
-                let mut w = 0;
-                while w < words {
-                    let r = aregs[(regp[i] + w) as usize];
-                    mdst.push(Loc {
+        // The register arguments are moved together at the end.
+        let mut ds: Vec<Loc> = Vec::new();
+        let mut ss: Vec<Loc> = Vec::new();
+        let mut k = 0;
+        while k < d.slots.len() {
+            let s = &d.slots[k];
+            let a = v.args[k];
+            match s.kind {
+                abi::S_REG => {
+                    let dst = Loc {
                         kind: 0,
                         fp: false,
                         f64: false,
-                        reg: r,
+                        reg: s.reg,
                         off: 0,
                         val: None,
-                    });
-                    msrc.push(self.ssa_loc(v.args[ai + w as usize]));
-                    w += 1;
+                    };
+                    let src = self.ssa_loc(a);
+                    // Values already where they go need no move.
+                    if !same_loc(&dst, &src) {
+                        ds.push(dst);
+                        ss.push(src);
+                    }
                 }
-                ai += words as usize;
-                off += round8(size);
-                i += 1;
-                continue;
-            }
-            let w0 = v.args[ai];
-            let r0 = self.ssa_in(w0, V1);
-            self.ssa_store_word(w0, r0, if words == 1 { size } else { 8 }, SP, off);
-            if words == 2 {
-                let w1 = v.args[ai + 1];
-                if i == 0 && thin_recv {
-                    vtable = Some(w1);
-                } else {
-                    let r1 = self.ssa_in(w1, V1);
-                    self.ssa_store_word(w1, r1, 8, SP, off + 8);
+                abi::S_STACK => {
+                    let r = self.ssa_in(a, V1);
+                    self.ssa_store_word(a, r, s.size, SP, s.off);
                 }
+                abi::S_COPY => {
+                    // (Through I1: the other arguments' registers stay.)
+                    self.ssa_into(a, I1);
+                    self.copy_mem(SP, s.off, I1, 0, s.size);
+                }
+                abi::S_ZERO => self.zero_mem(SP, s.off, s.size),
+                abi::S_VTABLE => vtable = Some(a),
+                abi::S_CODE => code = Some(a),
+                abi::S_ENV => env = Some(a),
+                _ => {}
             }
-            ai += words as usize;
-            off += if i == 0 && thin_recv { 8 } else { round8(size) };
-            i += 1;
+            k += 1;
         }
-        if mdst.len() > 0 {
-            // Values already where they go need no move.
-            let mut ds: Vec<Loc> = Vec::new();
-            let mut ss: Vec<Loc> = Vec::new();
-            let mut k = 0;
-            while k < mdst.len() {
-                if !same_loc(&mdst[k], &msrc[k]) {
-                    ds.push(mdst[k].clone());
-                    ss.push(msrc[k].clone());
-                }
-                k += 1;
-            }
+        if ds.len() > 0 {
             self.ssa_parallel(&mut ds, &mut ss);
         }
-        match tgt {
-            None => {
+        match d.kind {
+            abi::K_CLOSURE => {
                 let c = self.ssa_in(code.unwrap(), BASE);
                 if c != BASE {
                     m.mov(BASE, c);
@@ -424,49 +297,43 @@ impl FnGen {
                 if e != CTX {
                     m.mov(CTX, e);
                 }
-                self.pass_loc(pos);
+                self.pass_loc(v.pos);
                 self.ssa_ret_addr(v);
                 m.call_reg(BASE);
             }
-            Some(tt) => {
-                if tt.kind == codegen::T_VIRTUAL {
-                    let mut vt = self.ssa_in(vtable.unwrap(), V2);
-                    if vt == CTX {
-                        m.mov(V2, vt);
-                        vt = V2;
-                    }
-                    m.mark(obj::DYN_USE, &codegen::dyn_key(tt.def));
-                    m.load(8, CTX, vt, (16 * tt.method + 8) as i64);
-                    m.load(8, BASE, vt, (16 * tt.method) as i64);
-                    self.pass_loc(pos);
-                    self.ssa_ret_addr(v);
-                    m.call_reg(BASE);
-                } else if tt.kind == codegen::T_INTRINSIC {
-                    // An #[asm] function: navi's convention, its arguments
-                    // at sp, its result at RET.
-                    self.ssa_ret_addr(v);
-                    m.call(&asm_sym(tt.def));
-                } else {
-                    let ins = tt.inst.unwrap();
-                    // A direct call sets only what the callee reads (its
-                    // prologue keeps nothing else).
-                    if !direct || ins.track_caller {
-                        self.pass_loc(pos);
-                    }
-                    // A result in registers: no buffer (RET 0, see OP_RETURN).
-                    if v.ty == crate::ssa::T_TUPLE {
-                        m.mov_imm(RET, 0);
-                    } else {
-                        self.ssa_ret_addr(v);
-                    }
-                    // Register arguments enter at .r, stack ones at the stub.
-                    let entry = if direct {
-                        ins.grp().rsym.clone()
-                    } else {
-                        ins.grp().sym.clone()
-                    };
-                    m.call(&entry);
+            abi::K_VIRTUAL => {
+                let mut vt = self.ssa_in(vtable.unwrap(), V2);
+                if vt == CTX {
+                    m.mov(V2, vt);
+                    vt = V2;
                 }
+                m.mark(obj::DYN_USE, &d.dyn_key);
+                m.load(8, CTX, vt, 16 * d.method + 8);
+                m.load(8, BASE, vt, 16 * d.method);
+                self.pass_loc(v.pos);
+                self.ssa_ret_addr(v);
+                m.call_reg(BASE);
+            }
+            abi::K_ASM => {
+                // An #[asm] function: navi's convention, its arguments at
+                // sp, its result at RET.
+                self.ssa_ret_addr(v);
+                m.call(&d.sym);
+            }
+            _ => {
+                // A direct call sets only what the callee reads (its
+                // prologue keeps nothing else).
+                if d.pass_loc {
+                    self.pass_loc(v.pos);
+                }
+                // A result in registers: no buffer (RET 0, see OP_RETURN).
+                if d.ret_words > 0 {
+                    m.mov_imm(RET, 0);
+                } else {
+                    self.ssa_ret_addr(v);
+                }
+                // At the register entry (.r).
+                m.call(&d.sym);
             }
         }
     }
@@ -512,32 +379,6 @@ impl FnGen {
             .errorf(`${self.f.name}: select of ${crate::ssa::op_name(t.op)}`.to_string());
     }
 
-    /// The words a direct call returns a t in (V1, V2; 0: in the caller's
-    /// buffer): a value of one or two registers, or an aggregate of up to
-    /// 16 bytes as its words in memory (the last one of 1, 2, 4 or 8
-    /// bytes), each a pointer or not as its words in memory are.
-    pub fn reg_words(&mut self, t: &Type) -> i64 {
-        if self.g.ti.ret_regs == 0 {
-            return 0;
-        }
-        let size = self.size(t);
-        if size == 0 {
-            return 0;
-        }
-        let w = self.ssa_words(t);
-        if w > 0 {
-            return w;
-        }
-        if size > 16 {
-            return 0;
-        }
-        let tail = size - (size - 1) / 8 * 8;
-        if tail != 1 && tail != 2 && tail != 4 && tail != 8 {
-            return 0;
-        }
-        (size + 7) / 8
-    }
-
     /// Points RET at where the call v's result goes: the destination
     /// local itself when the builder chose so (aux_int: local + 1; the
     /// callee writes it only on returning), else the result buffer.
@@ -546,33 +387,6 @@ impl FnGen {
             self.local_addr(RET, (v.aux_int - 1) as usize);
         } else {
             self.m.addr_of(RET, FP, self.res_off);
-        }
-    }
-
-    /// The words of a type held in registers (0: in memory).
-    pub(crate) fn ssa_words(&mut self, t: &Type) -> i64 {
-        match t.kind {
-            types::K_INT => {
-                if layout::int_size(t.int) == 16 {
-                    2
-                } else {
-                    1
-                }
-            }
-            types::K_BOOL | types::K_CHAR | types::K_FLOAT => 1,
-            types::K_REF | types::K_PTR => {
-                let el = self.reveal(t.el());
-                if layout::is_fat(el) { 2 } else { 1 }
-            }
-            types::K_CLOSURE => 2,
-            types::K_FN => {
-                if t.abi == "C" {
-                    1
-                } else {
-                    2
-                }
-            }
-            _ => 0,
         }
     }
 }
