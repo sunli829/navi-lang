@@ -5,7 +5,9 @@
 //! `#[derive(Serialize, Deserialize)]`) are written with [`to_string`] or
 //! [`to_string_pretty`] (bytes: [`to_vec`], a writer: [`to_writer`]) and
 //! read with [`from_str`] (bytes: [`from_slice`], a reader:
-//! [`from_reader`]). A [`Serializer`] writes values into any
+//! [`from_reader`], which parses as it reads). A [`Deserializer`] reads
+//! values one at a time from any of them (a sequence of values with a
+//! [`StreamDeserializer`]), and a [`Serializer`] writes values into any
 //! [`io::Write`](crate::io::Write) as it goes (with a [`PrettyFormatter`]
 //! for indented text). [`Value`] holds any JSON when its shape is not known
 //! in advance; [`to_value`] and [`from_value`] convert between it and
@@ -47,14 +49,17 @@
 //! assert_eq(q, p);
 //! ```
 
+mod read;
+
+use self::read::MapKey;
+pub use self::read::{Deserializer, IoRead, Read, SliceRead, StrRead, StreamDeserializer};
 use crate::{
     collections::BTreeMap,
     fmt::{self, Debug, Display},
     io,
     serde::{
         de::{
-            self, Deserialize, Deserializer, EnumAccess, MapAccess, SeqAccess, Unexpected,
-            VariantAccess, Visitor,
+            self, Deserialize, EnumAccess, MapAccess, SeqAccess, Unexpected, VariantAccess, Visitor,
         },
         ser::{
             self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
@@ -226,31 +231,6 @@ impl Error {
         x.io = Some(e);
         x
     }
-
-    // The error with its line and column in input b (and, for a syntax
-    // error at the end of the input, of kind Eof).
-    fn located(self, b: &[u8]) -> Error {
-        let mut e = self;
-        if e.pos == usize::MAX || e.pos > b.len() {
-            return e;
-        }
-        if e.category == Category::Syntax && e.pos == b.len() {
-            e.category = Category::Eof;
-        }
-        let mut line = 1;
-        let mut start = 0;
-        let mut i = 0;
-        while i < e.pos {
-            if b[i] == b'\n' {
-                line += 1;
-                start = i + 1;
-            }
-            i += 1;
-        }
-        e.line = line;
-        e.column = e.pos - start + 1;
-        e
-    }
 }
 
 impl From<Error> for io::Error {
@@ -407,34 +387,7 @@ pub fn to_string_pretty<T: Serialize>(x: &T) -> Result<String, Error> {
 /// assert(json::from_str::<i32>("1 2").is_err());
 /// ```
 pub fn from_str<T: Deserialize>(s: &str) -> Result<T, Error> {
-    match read_str(s) {
-        Ok(v) => Ok(v),
-        Err(e) => Err(e.located(s.as_bytes())),
-    }
-}
-
-fn read_str<T: Deserialize>(s: &str) -> Result<T, Error> {
-    let r = &mut Reader {
-        b: s.as_bytes(),
-        i: 0,
-        depth: 0,
-    };
-    let v = match T::deserialize(r) {
-        Ok(v) => v,
-        // (An error of a Visitor's has no offset: where the reading was.)
-        Err(e) => {
-            return Err(if e.pos == usize::MAX {
-                Error { pos: r.i, ..e }
-            } else {
-                e
-            });
-        }
-    };
-    r.ws();
-    if r.i < r.b.len() {
-        return r.fail("trailing characters");
-    }
-    Ok(v)
+    read::from_trait(Deserializer::from_str(s))
 }
 
 /// Deserializes a value of type `T` from bytes of JSON text (as
@@ -450,23 +403,20 @@ fn read_str<T: Deserialize>(s: &str) -> Result<T, Error> {
 /// assert(json::from_slice::<String>(b"\"\xff\"").is_err());
 /// ```
 pub fn from_slice<T: Deserialize>(v: &[u8]) -> Result<T, Error> {
-    match crate::str::from_utf8(v) {
-        Ok(s) => from_str(s),
-        Err(_) => Err(error(
-            "json: invalid UTF-8".to_string(),
-            usize::MAX,
-            Category::Syntax,
-        )),
-    }
+    read::from_trait(Deserializer::from_slice(v))
 }
 
-/// Deserializes a value of type `T` from the JSON text a reader gives (all
-/// of it, as [`from_slice`]; wrap a reader that is slow to read in a
-/// [`BufReader`](crate::io::BufReader)).
+/// Deserializes a value of type `T` from the JSON text a reader gives (as
+/// [`from_slice`]), reading it in parts of 32 KB as the parsing goes (an
+/// [`IoRead`]): the input is not all read into memory first. Like
+/// serde_json's, it reads to the end of the input (only whitespace may
+/// follow the value); to read a value and stop, or a sequence of values, use
+/// a [`Deserializer`].
 ///
 /// # Errors
 ///
-/// As [`from_str`], and an error of the reader's (`is_io()`).
+/// As [`from_str`] (a string that is not UTF-8 is an error at its offset),
+/// and an error of the reader's (`is_io()`).
 ///
 /// # Examples
 ///
@@ -478,12 +428,7 @@ pub fn from_slice<T: Deserialize>(v: &[u8]) -> Result<T, Error> {
 /// assert_eq(v.get("a").unwrap().as_i64(), Some(1));
 /// ```
 pub fn from_reader<R: io::Read, T: Deserialize>(rdr: R) -> Result<T, Error> {
-    let mut r = rdr;
-    let mut buf: Vec<u8> = Vec::new();
-    if let Err(e) = r.read_to_end(&mut buf) {
-        return Err(Error::io(e));
-    }
-    from_slice(buf.as_slice())
+    read::from_trait(Deserializer::from_reader(rdr))
 }
 
 /// Serializes a value as a compact JSON byte vector (as [`to_string`]).
@@ -1393,756 +1338,15 @@ impl<W: io::Write, F: Formatter> ser::Serializer for KeyWriter<W, F> {
     }
 }
 
-// --- Reading -----------------------------------------------------------------
-
-/// The JSON [`Deserializer`](crate::serde::Deserializer) behind
-/// [`from_str`].
-///
-/// `&mut Reader` implements `Deserializer`; it cannot be created outside
-/// this module, so use [`from_str`] to read JSON.
-pub struct Reader {
-    b: &[u8],
-    i: usize,
-    // Arrays and objects open (at most MAX_DEPTH).
-    depth: usize,
-}
-
-// The nesting limit (serde_json's): deeper input is an error, not a stack
-// overflow.
-const MAX_DEPTH: usize = 128;
-
-impl Reader {
-    fn fail<T>(&self, msg: &str) -> Result<T, Error> {
-        Err(self.error(msg))
-    }
-
-    fn enter(&mut self) -> Result<(), Error> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return self.fail("recursion limit exceeded");
-        }
-        Ok(())
-    }
-
-    fn error(&self, msg: &str) -> Error {
-        error(`json: ${msg}`.to_string(), self.i, Category::Syntax)
-    }
-
-    fn ws(&mut self) {
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            if c != b' ' && c != b'\n' && c != b'\r' && c != b'\t' {
-                return;
-            }
-            self.i += 1;
-        }
-    }
-
-    fn peek(&mut self) -> u8 {
-        self.ws();
-        if self.i < self.b.len() {
-            self.b[self.i]
-        } else {
-            0
-        }
-    }
-
-    fn expect(&mut self, c: u8) -> Result<(), Error> {
-        if self.peek() != c {
-            return self.fail(`expected '${c as char}'`.to_string().as_str());
-        }
-        self.i += 1;
-        Ok(())
-    }
-
-    // The , between elements (close: what ends them).
-    fn separator(&mut self, close: u8) -> Result<(), Error> {
-        let c = self.peek();
-        if c == b',' {
-            self.i += 1;
-            return Ok(());
-        }
-        if c == 0 {
-            return self.fail(`expected '${close as char}'`.to_string().as_str());
-        }
-        self.fail(`expected ',' or '${close as char}'`.to_string().as_str())
-    }
-
-    fn word(&mut self, w: &str) -> bool {
-        self.ws();
-        let wb = w.as_bytes();
-        if self.i + wb.len() > self.b.len() {
-            return false;
-        }
-        let mut j = 0;
-        while j < wb.len() {
-            if self.b[self.i + j] != wb[j] {
-                return false;
-            }
-            j += 1;
-        }
-        self.i += wb.len();
-        true
-    }
-
-    // A string's text: a slice of the input when it has no escapes (no
-    // copy), else a new string. (The input is UTF-8: from_slice checked
-    // it.)
-    fn str_ref(&mut self) -> Result<&str, Error> {
-        self.expect(b'"')?;
-        let start = self.i;
-        let n = self.b.len();
-        let mut j = start;
-        while j < n {
-            let c = self.b[j];
-            if c == b'"' {
-                self.i = j + 1;
-                return Ok(unsafe { crate::str::from_utf8_unchecked(&self.b[start..j]) });
-            }
-            if c == b'\\' || c < 0x20 {
-                break;
-            }
-            j += 1;
-        }
-        let s = self.unescape(start)?;
-        let r: &str = s.as_str();
-        Ok(r)
-    }
-
-    fn string(&mut self) -> Result<String, Error> {
-        Ok(self.str_ref()?.to_string())
-    }
-
-    // The string from start (after the quote), with escapes.
-    fn unescape(&mut self, start: usize) -> Result<String, Error> {
-        self.i = start;
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            if self.i >= self.b.len() {
-                return self.fail("unterminated string");
-            }
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c < 0x20 {
-                return self.fail("control character in string");
-            }
-            if c != b'\\' {
-                out.push(c);
-                continue;
-            }
-            if self.i >= self.b.len() {
-                return self.fail("unterminated string");
-            }
-            let e = self.b[self.i];
-            self.i += 1;
-            match e {
-                b'"' => out.push(b'"'),
-                b'\\' => out.push(b'\\'),
-                b'/' => out.push(b'/'),
-                b'b' => out.push(8),
-                b'f' => out.push(12),
-                b'n' => out.push(b'\n'),
-                b'r' => out.push(b'\r'),
-                b't' => out.push(b'\t'),
-                b'u' => {
-                    let mut cp = self.hex()?;
-                    // A surrogate pair: a high one, then a low one.
-                    if cp >= 0xD800 && cp < 0xDC00 {
-                        if self.i + 1 >= self.b.len()
-                            || self.b[self.i] != b'\\'
-                            || self.b[self.i + 1] != b'u'
-                        {
-                            return self.fail("invalid \\u escape");
-                        }
-                        self.i += 2;
-                        let lo = self.hex()?;
-                        if lo < 0xDC00 || lo > 0xDFFF {
-                            return self.fail("invalid \\u escape");
-                        }
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    }
-                    let ch = match char::from_u32(cp) {
-                        Some(x) => x,
-                        None => return self.fail("invalid \\u escape"),
-                    };
-                    let mut s = String::new();
-                    s.push(ch);
-                    out.extend_from_slice(s.as_bytes());
-                }
-                _ => return self.fail("invalid escape"),
-            }
-        }
-        Ok(unsafe { String::from_utf8_unchecked(out) })
-    }
-
-    fn hex(&mut self) -> Result<u32, Error> {
-        if self.i + 4 > self.b.len() {
-            return self.fail("short \\u escape");
-        }
-        let mut v = 0u32;
-        let mut j = 0;
-        while j < 4 {
-            let c = self.b[self.i + j];
-            let d = if c >= b'0' && c <= b'9' {
-                c - b'0'
-            } else if c >= b'a' && c <= b'f' {
-                c - b'a' + 10
-            } else if c >= b'A' && c <= b'F' {
-                c - b'A' + 10
-            } else {
-                return self.fail("invalid \\u escape");
-            };
-            v = v * 16 + d as u32;
-            j += 1;
-        }
-        self.i += 4;
-        Ok(v)
-    }
-
-    // A number's text (RFC 8259:
-    // -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?).
-    fn number(&mut self) -> Result<&str, Error> {
-        self.ws();
-        let start = self.i;
-        let n = self.b.len();
-        if self.i < n && self.b[self.i] == b'-' {
-            self.i += 1;
-        }
-        if self.i < n && self.b[self.i] == b'0' {
-            self.i += 1;
-        } else if self.i < n && self.b[self.i] >= b'1' && self.b[self.i] <= b'9' {
-            self.digits();
-        } else if self.i == start {
-            return self.fail("expected a value");
-        } else {
-            return self.fail("invalid number");
-        }
-        if self.i < n && self.b[self.i] == b'.' {
-            self.i += 1;
-            if self.digits() == 0 {
-                return self.fail("invalid number");
-            }
-        }
-        if self.i < n && (self.b[self.i] == b'e' || self.b[self.i] == b'E') {
-            self.i += 1;
-            if self.i < n && (self.b[self.i] == b'+' || self.b[self.i] == b'-') {
-                self.i += 1;
-            }
-            if self.digits() == 0 {
-                return self.fail("invalid number");
-            }
-        }
-        Ok(crate::rt::str_from_raw(
-            crate::rt::ptr_offset(crate::rt::slice_ptr(self.b), start),
-            self.i - start,
-        ))
-    }
-
-    // Skips decimal digits; how many.
-    fn digits(&mut self) -> usize {
-        let start = self.i;
-        while self.i < self.b.len() && self.b[self.i] >= b'0' && self.b[self.i] <= b'9' {
-            self.i += 1;
-        }
-        self.i - start
-    }
-
-    // A number to the visitor: an integer if it has no fraction or
-    // exponent (u64, else i64, else a float), else a float.
-    fn visit_number<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
-        let start = self.i;
-        let t = self.number()?;
-        if !t.contains('.') && !t.contains('e') && !t.contains('E') {
-            if let Ok(n) = t.parse::<u64>() {
-                return v.visit_u64(n);
-            }
-            if let Ok(n) = t.parse::<i64>() {
-                return v.visit_i64(n);
-            }
-        }
-        match t.parse::<f64>() {
-            Ok(x) => v.visit_f64(x),
-            Err(_) => Err(error(
-                `json: invalid number ${t}`.to_string(),
-                start,
-                Category::Syntax,
-            )),
-        }
-    }
-
-    // Skips a value of any type.
-    fn skip(&mut self) -> Result<(), Error> {
-        let c = self.peek();
-        if c == b'"' {
-            self.str_ref()?;
-        } else if c == b'{' || c == b'[' {
-            let close = if c == b'{' { b'}' } else { b']' };
-            self.i += 1;
-            self.enter()?;
-            if self.peek() == close {
-                self.i += 1;
-                self.depth -= 1;
-                return Ok(());
-            }
-            loop {
-                if c == b'{' {
-                    self.str_ref()?;
-                    self.expect(b':')?;
-                }
-                self.skip()?;
-                if self.peek() == b',' {
-                    self.i += 1;
-                    continue;
-                }
-                self.expect(close)?;
-                self.depth -= 1;
-                return Ok(());
-            }
-        } else if self.word("true") || self.word("false") || self.word("null") {
-        } else {
-            self.number()?;
-        }
-        Ok(())
-    }
-
-    // [ ... ] to the visitor (which must take all of it).
-    fn seq<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
-        self.expect(b'[')?;
-        self.enter()?;
-        let st = &mut SeqState {
-            first: true,
-            done: false,
-        };
-        let out = v.visit_seq(Seq { r: self, st })?;
-        if !st.done {
-            if self.peek() != b']' {
-                return self.fail("expected ']' (more elements than expected)");
-            }
-            self.i += 1;
-        }
-        self.depth -= 1;
-        Ok(out)
-    }
-
-    // { ... } to the visitor.
-    fn map<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
-        self.expect(b'{')?;
-        self.enter()?;
-        let st = &mut SeqState {
-            first: true,
-            done: false,
-        };
-        let out = v.visit_map(ObjectAccess { r: self, st })?;
-        if !st.done {
-            // (The visitor stopped early: the rest is skipped.)
-            loop {
-                let c = self.peek();
-                if c == b'}' {
-                    break;
-                }
-                if !st.first {
-                    self.expect(b',')?;
-                }
-                st.first = false;
-                self.str_ref()?;
-                self.expect(b':')?;
-                self.skip()?;
-            }
-            self.i += 1;
-        }
-        self.depth -= 1;
-        Ok(out)
-    }
-}
-
-impl Deserializer for &mut Reader {
-    // (An integer of any size up to 128 bits, read from its digits.)
-    fn deserialize_i128<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        let t = self.number()?;
-        match t.parse::<i128>() {
-            Ok(n) => v.visit_i128(n),
-            Err(_) => self.fail("invalid i128"),
-        }
-    }
-
-    fn deserialize_u128<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        let t = self.number()?;
-        match t.parse::<u128>() {
-            Ok(n) => v.visit_u128(n),
-            Err(_) => self.fail("invalid u128"),
-        }
-    }
-
-    type Error = Error;
-
-    fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        let c = self.peek();
-        if c == b'n' {
-            if !self.word("null") {
-                return self.fail("expected a value");
-            }
-            return v.visit_unit();
-        }
-        if c == b't' || c == b'f' {
-            if self.word("true") {
-                return v.visit_bool(true);
-            }
-            if self.word("false") {
-                return v.visit_bool(false);
-            }
-            return self.fail("expected a value");
-        }
-        if c == b'"' {
-            let s = self.str_ref()?;
-            return v.visit_str(s);
-        }
-        if c == b'[' {
-            return self.seq(v);
-        }
-        if c == b'{' {
-            return self.map(v);
-        }
-        if c == 0 {
-            return self.fail("unexpected end of input");
-        }
-        self.visit_number(v)
-    }
-
-    fn deserialize_option<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        if self.peek() == b'n' && self.word("null") {
-            return v.visit_none();
-        }
-        v.visit_some(self)
-    }
-
-    fn deserialize_unit<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        if self.peek() == b'n' && self.word("null") {
-            return v.visit_unit();
-        }
-        self.deserialize_any(v)
-    }
-
-    fn deserialize_newtype_struct<V: Visitor>(self, name: &str, v: V) -> Result<V::Value, Error> {
-        v.visit_newtype_struct(self)
-    }
-
-    fn deserialize_enum<V: Visitor>(
-        self,
-        name: &str,
-        variants: &[&str],
-        v: V,
-    ) -> Result<V::Value, Error> {
-        let c = self.peek();
-        if c == b'"' {
-            let s = self.string()?;
-            return v.visit_enum(UnitVariant { name: s });
-        }
-        if c == b'{' {
-            self.i += 1;
-            self.enter()?;
-            let out = v.visit_enum(Variant { r: self })?;
-            self.expect(b'}')?;
-            self.depth -= 1;
-            return Ok(out);
-        }
-        self.fail("expected a string or an object (an enum)")
-    }
-
-    fn deserialize_ignored_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.skip()?;
-        v.visit_unit()
-    }
-}
-
-struct SeqState {
-    first: bool,
-    done: bool,
-}
-
-// The elements of [ ... ].
-struct Seq {
-    r: &mut Reader,
-    st: &mut SeqState,
-}
-
-impl SeqAccess for Seq {
-    type Error = Error;
-    fn next_element<T: Deserialize>(&mut self) -> Result<Option<T>, Error> {
-        if self.st.done {
-            return Ok(None);
-        }
-        if self.r.peek() == b']' {
-            self.r.i += 1;
-            self.st.done = true;
-            return Ok(None);
-        }
-        if !self.st.first {
-            self.r.separator(b']')?;
-        }
-        self.st.first = false;
-        Ok(Some(T::deserialize(&mut *self.r)?))
-    }
-}
-
-// The entries of { ... }.
-struct ObjectAccess {
-    r: &mut Reader,
-    st: &mut SeqState,
-}
-
-impl MapAccess for ObjectAccess {
-    type Error = Error;
-    fn next_key<K: Deserialize>(&mut self) -> Result<Option<K>, Error> {
-        if self.st.done {
-            return Ok(None);
-        }
-        if self.r.peek() == b'}' {
-            self.r.i += 1;
-            self.st.done = true;
-            return Ok(None);
-        }
-        if !self.st.first {
-            self.r.separator(b'}')?;
-        }
-        self.st.first = false;
-        let at = self.r.i;
-        let s = self.r.str_ref()?;
-        let k = K::deserialize(MapKey { s, at })?;
-        self.r.expect(b':')?;
-        Ok(Some(k))
-    }
-
-    fn next_value<V: Deserialize>(&mut self) -> Result<V, Error> {
-        V::deserialize(&mut *self.r)
-    }
-}
-
-// A map's key: the string, or parsed as the number or bool the key's type
-// asks for (at: where it is in the input, usize::MAX for a Value's).
-struct MapKey {
-    s: &str,
-    at: usize,
-}
-
-impl MapKey {
-    fn number<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        let inner = &mut Reader {
-            b: self.s.as_bytes(),
-            i: 0,
-            depth: 0,
-        };
-        let r = match inner.number() {
-            Ok(_) => {
-                if inner.i < inner.b.len() {
-                    inner.fail("invalid number")
-                } else {
-                    inner.i = 0;
-                    inner.visit_number(v)
-                }
-            }
-            Err(e) => Err(e),
-        };
-        match r {
-            Ok(x) => Ok(x),
-            Err(e) => Err(Error { pos: self.at, ..e }),
-        }
-    }
-}
-
-impl Deserializer for MapKey {
-    type Error = Error;
-    fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        v.visit_str(self.s)
-    }
-
-    fn deserialize_i8<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_i16<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_i32<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_i64<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_u8<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_u16<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_u32<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_u64<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_f32<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_f64<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        self.number(v)
-    }
-
-    fn deserialize_i128<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        match self.s.parse::<i128>() {
-            Ok(n) => v.visit_i128(n),
-            Err(_) => Err(error(
-                "json: invalid i128".to_string(),
-                self.at,
-                Category::Syntax,
-            )),
-        }
-    }
-
-    fn deserialize_u128<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        match self.s.parse::<u128>() {
-            Ok(n) => v.visit_u128(n),
-            Err(_) => Err(error(
-                "json: invalid u128".to_string(),
-                self.at,
-                Category::Syntax,
-            )),
-        }
-    }
-
-    fn deserialize_bool<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        if self.s == "true" {
-            return v.visit_bool(true);
-        }
-        if self.s == "false" {
-            return v.visit_bool(false);
-        }
-        v.visit_str(self.s)
-    }
-
-    fn deserialize_option<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        v.visit_some(self)
-    }
-
-    fn deserialize_newtype_struct<V: Visitor>(self, name: &str, v: V) -> Result<V::Value, Error> {
-        v.visit_newtype_struct(self)
-    }
-
-    fn deserialize_enum<V: Visitor>(
-        self,
-        name: &str,
-        variants: &[&str],
-        v: V,
-    ) -> Result<V::Value, Error> {
-        v.visit_enum(UnitVariant {
-            name: self.s.to_string(),
-        })
-    }
-}
-
-// An enum written "Variant": only a unit variant.
-struct UnitVariant {
-    name: String,
-}
-
-impl EnumAccess for UnitVariant {
-    type Error = Error;
-    type Variant = UnitOnly;
-    fn variant<V: Deserialize>(self) -> Result<(V, UnitOnly), Error> {
-        let v = V::deserialize(Name { s: self.name })?;
-        Ok((v, UnitOnly))
-    }
-}
-
-struct UnitOnly;
-
-fn wants(what: &str) -> Error {
-    error(
-        `json: invalid type: unit variant, expected ${what}`.to_string(),
-        usize::MAX,
-        Category::Data,
-    )
-}
-
-impl VariantAccess for UnitOnly {
-    type Error = Error;
-    fn unit_variant(self) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn newtype_variant<T: Deserialize>(self) -> Result<T, Error> {
-        Err(wants("newtype variant"))
-    }
-
-    fn tuple_variant<V: Visitor>(self, len: usize, v: V) -> Result<V::Value, Error> {
-        Err(wants("tuple variant"))
-    }
-
-    fn struct_variant<V: Visitor>(self, fields: &[&str], v: V) -> Result<V::Value, Error> {
-        Err(wants("struct variant"))
-    }
-}
-
-// A variant's name, as an identifier.
+// A variant's name (of the text or a Value), as an identifier.
 struct Name {
     s: String,
 }
 
-impl Deserializer for Name {
+impl de::Deserializer for Name {
     type Error = Error;
     fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
         v.visit_string(self.s)
-    }
-}
-
-// An enum written {"Variant": content}: the reader is after the {.
-struct Variant {
-    r: &mut Reader,
-}
-
-impl EnumAccess for Variant {
-    type Error = Error;
-    type Variant = Variant;
-    fn variant<V: Deserialize>(self) -> Result<(V, Variant), Error> {
-        let s = self.r.string()?;
-        self.r.expect(b':')?;
-        let v = V::deserialize(Name { s })?;
-        Ok((v, self))
-    }
-}
-
-impl VariantAccess for Variant {
-    type Error = Error;
-    fn unit_variant(self) -> Result<(), Error> {
-        if self.r.peek() == b'n' && self.r.word("null") {
-            return Ok(());
-        }
-        self.r.fail("expected null (a unit variant)")
-    }
-
-    fn newtype_variant<T: Deserialize>(self) -> Result<T, Error> {
-        T::deserialize(self.r)
-    }
-
-    fn tuple_variant<V: Visitor>(self, len: usize, v: V) -> Result<V::Value, Error> {
-        self.r.seq(v)
-    }
-
-    fn struct_variant<V: Visitor>(self, fields: &[&str], v: V) -> Result<V::Value, Error> {
-        if self.r.peek() == b'[' {
-            return self.r.seq(v);
-        }
-        self.r.map(v)
     }
 }
 
@@ -2265,25 +1469,23 @@ impl Number {
     }
 
     /// Returns the number as an `f64` (an integer converted, possibly
-    /// losing precision).
-    ///
-    /// Unlike serde_json's `Number::as_f64`, this always returns a value, not
-    /// an `Option`.
+    /// losing precision). As serde_json's, it is always `Some` (a JSON number
+    /// is finite).
     ///
     /// # Examples
     ///
     /// ```
     /// use std::json::Number;
     ///
-    /// assert_eq(Number::PosInt(2).as_f64(), 2.0);
-    /// assert_eq(Number::NegInt(-3).as_f64(), -3.0);
-    /// assert_eq(Number::Float(0.5).as_f64(), 0.5);
+    /// assert_eq(Number::PosInt(2).as_f64(), Some(2.0));
+    /// assert_eq(Number::NegInt(-3).as_f64(), Some(-3.0));
+    /// assert_eq(Number::Float(0.5).as_f64(), Some(0.5));
     /// ```
-    pub fn as_f64(&self) -> f64 {
+    pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Number::PosInt(n) => *n as f64,
-            Number::NegInt(n) => *n as f64,
-            Number::Float(x) => *x,
+            Number::PosInt(n) => Some(*n as f64),
+            Number::NegInt(n) => Some(*n as f64),
+            Number::Float(x) => Some(*x),
         }
     }
 }
@@ -2381,7 +1583,7 @@ impl Value {
     /// ```
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Value::Number(n) => Some(n.as_f64()),
+            Value::Number(n) => n.as_f64(),
             _ => None,
         }
     }
@@ -2552,7 +1754,7 @@ impl Visitor for ValueVisitor {
         Ok(Value::Null)
     }
 
-    fn visit_some<D: Deserializer>(self, d: D) -> Result<Value, D::Error> {
+    fn visit_some<D: de::Deserializer>(self, d: D) -> Result<Value, D::Error> {
         Value::deserialize(d)
     }
 
@@ -2576,7 +1778,7 @@ impl Visitor for ValueVisitor {
 }
 
 impl Deserialize for Value {
-    fn deserialize<D: Deserializer>(d: D) -> Result<Value, D::Error> {
+    fn deserialize<D: de::Deserializer>(d: D) -> Result<Value, D::Error> {
         d.deserialize_any(ValueVisitor)
     }
 }
@@ -2727,7 +1929,7 @@ impl de::Expected for Want {
 /// serde_json's): [`from_value`] reads any `T: Deserialize` from one, taking
 /// its strings without copying them. `&Value` is one too, leaving the value as
 /// it is.
-impl Deserializer for Value {
+impl de::Deserializer for Value {
     type Error = Error;
     fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
         match self {
@@ -2905,7 +2107,7 @@ impl VariantAccess for ValueVariant {
     }
 }
 
-impl Deserializer for &Value {
+impl de::Deserializer for &Value {
     type Error = Error;
     fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
         match self {
