@@ -510,14 +510,42 @@ fn base_only(s: &str) -> Result<u32, String> {
     }
 }
 
+// What an instruction group's function says of an instruction not in it.
+const UNKNOWN: &str = "unknown instruction";
+
+// The instruction, by its group.
 fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
+    let op = s.op.as_str();
+    let args = &s.args;
+    let mut r = branch(a, s, pc);
+    if is_unknown(&r) {
+        r = simd(op, args);
+    }
+    if is_unknown(&r) {
+        r = integer(op, args);
+    }
+    if is_unknown(&r) {
+        r = memory(op, args);
+    }
+    if is_unknown(&r) {
+        r = float(op, args);
+    }
+    r
+}
+
+fn is_unknown(r: &Result<u32, String>) -> bool {
+    match r {
+        Err(m) => m == UNKNOWN,
+        Ok(_) => false,
+    }
+}
+
+// Branches, and the system instructions.
+fn branch(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
     let args = &s.args;
     let op = s.op.as_str();
     if op.starts_with("b.") {
-        let c = cond(&op[2..])?;
-        want(args, 1)?;
-        let off = a.target(s.line, args[0].as_str(), pc);
-        return Ok(e::b_cond(c, off >> 2));
+        return b_cond(a, s, pc);
     }
     match op {
         "nop" => Ok(e::NOP),
@@ -560,6 +588,174 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             let off = a.target(s.line, args[1].as_str(), pc);
             Ok(e::adr(off, r.n))
         }
+        _ => Err(UNKNOWN.to_string()),
+    }
+}
+
+fn b_cond(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
+    let c = cond(&s.op[2..])?;
+    want(&s.args, 1)?;
+    let off = a.target(s.line, s.args[0].as_str(), pc);
+    Ok(e::b_cond(c, off >> 2))
+}
+
+// The SIMD and cryptography instructions.
+fn simd(op: &str, args: &Vec<String>) -> Result<u32, String> {
+    match op {
+        "rbit"
+            if args.len() == 2 && reg(args[0].as_str()).map(|r| r.kind == V).unwrap_or(false) =>
+        {
+            let d = vec(args[0].as_str())?;
+            let n = vec(args[1].as_str())?;
+            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
+            Ok(e::simd2misc(q, 1, 1, 5, n.n, d.n))
+        }
+        "aese" | "aesd" | "aesmc" | "aesimc" => {
+            want(args, 2)?;
+            let d = vec(args[0].as_str())?;
+            let n = vec(args[1].as_str())?;
+            let o: u32 = match op {
+                "aese" => 4,
+                "aesd" => 5,
+                "aesmc" => 6,
+                _ => 7,
+            };
+            Ok(e::crypto_aes(o, n.n, d.n))
+        }
+        "sha256h" | "sha256h2" | "sha256su1" => {
+            // sha256h q0, q1, v2.4s; sha256su1 v0.4s, v1.4s, v2.4s
+            want(args, 3)?;
+            let d = r_of(args[0].as_str())?;
+            let n = r_of(args[1].as_str())?;
+            let m = vec(args[2].as_str())?;
+            let o: u32 = match op {
+                "sha256h" => 4,
+                "sha256h2" => 5,
+                _ => 6,
+            };
+            Ok(e::crypto_sha3(o, m.n, n.n, d.n))
+        }
+        "sha256su0" => {
+            want(args, 2)?;
+            let d = vec(args[0].as_str())?;
+            let n = vec(args[1].as_str())?;
+            Ok(e::crypto_sha2(2, n.n, d.n))
+        }
+        "pmull" | "pmull2" => {
+            want(args, 3)?;
+            let d = vec(args[0].as_str())?;
+            let n = vec(args[1].as_str())?;
+            let m = vec(args[2].as_str())?;
+            if d.arr != "1q" {
+                return Err("pmull makes a 1q".to_string());
+            }
+            let q: u32 = if op == "pmull" { 0 } else { 1 };
+            Ok(e::simd3diff(q, 0, 3, 14, m.n, n.n, d.n))
+        }
+        "ext" => {
+            want(args, 4)?;
+            let d = vec(args[0].as_str())?;
+            let n = vec(args[1].as_str())?;
+            let m = vec(args[2].as_str())?;
+            let k = imm_of(args[3].as_str())? as u32;
+            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
+            Ok(e::simd_ext(q, m.n, k, n.n, d.n))
+        }
+        "zip1" | "zip2" | "uzp1" | "uzp2" | "trn1" | "trn2" => {
+            want(args, 3)?;
+            let d = vec(args[0].as_str())?;
+            let n = vec(args[1].as_str())?;
+            let m = vec(args[2].as_str())?;
+            let (size, q) = arrangement(d.arr.as_str())?;
+            let opc: u32 = match op {
+                "uzp1" => 1,
+                "trn1" => 2,
+                "zip1" => 3,
+                "uzp2" => 5,
+                "trn2" => 6,
+                _ => 7,
+            };
+            Ok(e::simd_permute(q, size, opc, m.n, n.n, d.n))
+        }
+        // tbl d.16b, {n.16b}, m.16b (one table register).
+        "tbl" => {
+            want(args, 3)?;
+            let d = vec(args[0].as_str())?;
+            let t = args[1].trim();
+            if !t.starts_with("{") || !t.ends_with("}") {
+                return Err("tbl takes {table}".to_string());
+            }
+            let n = vec(t[1..t.len() - 1].trim())?;
+            let m = vec(args[2].as_str())?;
+            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
+            Ok(e::simd_tbl(q, 0, m.n, n.n, d.n))
+        }
+        "rev64" | "rev32" | "rev16" => {
+            want(args, 2)?;
+            let d = vec(args[0].as_str())?;
+            let n = vec(args[1].as_str())?;
+            let (size, q) = arrangement(d.arr.as_str())?;
+            let (u, o): (u32, u32) = match op {
+                "rev64" => (0, 0),
+                "rev32" => (1, 0),
+                _ => (0, 1),
+            };
+            Ok(e::simd2misc(q, u, size, o, n.n, d.n))
+        }
+        "ushr" | "sshr" | "shl" | "sri" | "sli" => {
+            want(args, 3)?;
+            let d = vec(args[0].as_str())?;
+            let n = vec(args[1].as_str())?;
+            let sh = imm_of(args[2].as_str())? as u32;
+            let (size, q) = arrangement(d.arr.as_str())?;
+            let esize = 8u32 << size;
+            if sh >= esize && op != "ushr" && op != "sshr" && op != "sri" {
+                return Err("shift too large".to_string());
+            }
+            // immh:immb: esize + sh for left shifts, 2*esize - sh for right.
+            let left = op == "shl" || op == "sli";
+            let ib = if left { esize + sh } else { 2 * esize - sh };
+            let (u, o): (u32, u32) = match op {
+                "ushr" => (1, 0),
+                "sshr" => (0, 0),
+                "shl" => (0, 10),
+                "sri" => (1, 8),
+                _ => (1, 10),
+            };
+            Ok(e::simd_shift_imm(q, u, ib, o, n.n, d.n))
+        }
+        "movi" => {
+            want(args, 2)?;
+            let d = vec(args[0].as_str())?;
+            let v = imm_of(args[1].as_str())? as u32;
+            if d.arr != "16b" && d.arr != "8b" {
+                return Err("movi takes 8b or 16b".to_string());
+            }
+            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
+            Ok(e::simd_mod_imm(q, 0, 14, v, d.n))
+        }
+        "dup" => {
+            want(args, 2)?;
+            let d = vec(args[0].as_str())?;
+            let (size, q) = arrangement(d.arr.as_str())?;
+            let imm5 = 1u32 << size;
+            let src = r_of(args[1].as_str())?;
+            if src.kind == V {
+                if src.idx < 0 {
+                    return Err("dup takes an element".to_string());
+                }
+                let i5 = imm5 | ((src.idx as u32) << (size + 1));
+                return Ok(e::simd_copy(q, 0, i5, 0, src.n, d.n));
+            }
+            Ok(e::simd_copy(q, 0, imm5, 1, src.n, d.n))
+        }
+        _ => Err(UNKNOWN.to_string()),
+    }
+}
+
+// The integer instructions.
+fn integer(op: &str, args: &Vec<String>) -> Result<u32, String> {
+    match op {
         "mov" => mov(args),
         "movz" | "movk" | "movn" => {
             if args.len() < 2 {
@@ -772,14 +968,6 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             };
             Ok(e::cond_select(x64(&d), o, m.n, c, n.n, d.n))
         }
-        "rbit"
-            if args.len() == 2 && reg(args[0].as_str()).map(|r| r.kind == V).unwrap_or(false) =>
-        {
-            let d = vec(args[0].as_str())?;
-            let n = vec(args[1].as_str())?;
-            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
-            Ok(e::simd2misc(q, 1, 1, 5, n.n, d.n))
-        }
         "clz" | "rbit" | "rev" => {
             want(args, 2)?;
             let d = gp(args[0].as_str())?;
@@ -797,6 +985,14 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             };
             Ok(e::data1(x64(&d), o, n.n, d.n))
         }
+        "umov" | "ins" => mov(args),
+        _ => Err(UNKNOWN.to_string()),
+    }
+}
+
+// The loads and stores, and the atomics.
+fn memory(op: &str, args: &Vec<String>) -> Result<u32, String> {
+    match op {
         "ldr" | "str" | "ldrb" | "strb" | "ldrh" | "strh" | "ldur" | "stur" => ldst(op, args),
         "ldp" | "stp" => ldstp(op, args),
         "ld1" | "st1" => ld1(op, args),
@@ -821,146 +1017,13 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
                 _ => e::ldaddal(x64(&t), rs.n, n, t.n),
             })
         }
-        "aese" | "aesd" | "aesmc" | "aesimc" => {
-            want(args, 2)?;
-            let d = vec(args[0].as_str())?;
-            let n = vec(args[1].as_str())?;
-            let o: u32 = match op {
-                "aese" => 4,
-                "aesd" => 5,
-                "aesmc" => 6,
-                _ => 7,
-            };
-            Ok(e::crypto_aes(o, n.n, d.n))
-        }
-        "sha256h" | "sha256h2" | "sha256su1" => {
-            // sha256h q0, q1, v2.4s; sha256su1 v0.4s, v1.4s, v2.4s
-            want(args, 3)?;
-            let d = r_of(args[0].as_str())?;
-            let n = r_of(args[1].as_str())?;
-            let m = vec(args[2].as_str())?;
-            let o: u32 = match op {
-                "sha256h" => 4,
-                "sha256h2" => 5,
-                _ => 6,
-            };
-            Ok(e::crypto_sha3(o, m.n, n.n, d.n))
-        }
-        "sha256su0" => {
-            want(args, 2)?;
-            let d = vec(args[0].as_str())?;
-            let n = vec(args[1].as_str())?;
-            Ok(e::crypto_sha2(2, n.n, d.n))
-        }
-        "pmull" | "pmull2" => {
-            want(args, 3)?;
-            let d = vec(args[0].as_str())?;
-            let n = vec(args[1].as_str())?;
-            let m = vec(args[2].as_str())?;
-            if d.arr != "1q" {
-                return Err("pmull makes a 1q".to_string());
-            }
-            let q: u32 = if op == "pmull" { 0 } else { 1 };
-            Ok(e::simd3diff(q, 0, 3, 14, m.n, n.n, d.n))
-        }
-        "ext" => {
-            want(args, 4)?;
-            let d = vec(args[0].as_str())?;
-            let n = vec(args[1].as_str())?;
-            let m = vec(args[2].as_str())?;
-            let k = imm_of(args[3].as_str())? as u32;
-            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
-            Ok(e::simd_ext(q, m.n, k, n.n, d.n))
-        }
-        "zip1" | "zip2" | "uzp1" | "uzp2" | "trn1" | "trn2" => {
-            want(args, 3)?;
-            let d = vec(args[0].as_str())?;
-            let n = vec(args[1].as_str())?;
-            let m = vec(args[2].as_str())?;
-            let (size, q) = arrangement(d.arr.as_str())?;
-            let opc: u32 = match op {
-                "uzp1" => 1,
-                "trn1" => 2,
-                "zip1" => 3,
-                "uzp2" => 5,
-                "trn2" => 6,
-                _ => 7,
-            };
-            Ok(e::simd_permute(q, size, opc, m.n, n.n, d.n))
-        }
-        // tbl d.16b, {n.16b}, m.16b (one table register).
-        "tbl" => {
-            want(args, 3)?;
-            let d = vec(args[0].as_str())?;
-            let t = args[1].trim();
-            if !t.starts_with("{") || !t.ends_with("}") {
-                return Err("tbl takes {table}".to_string());
-            }
-            let n = vec(t[1..t.len() - 1].trim())?;
-            let m = vec(args[2].as_str())?;
-            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
-            Ok(e::simd_tbl(q, 0, m.n, n.n, d.n))
-        }
-        "rev64" | "rev32" | "rev16" => {
-            want(args, 2)?;
-            let d = vec(args[0].as_str())?;
-            let n = vec(args[1].as_str())?;
-            let (size, q) = arrangement(d.arr.as_str())?;
-            let (u, o): (u32, u32) = match op {
-                "rev64" => (0, 0),
-                "rev32" => (1, 0),
-                _ => (0, 1),
-            };
-            Ok(e::simd2misc(q, u, size, o, n.n, d.n))
-        }
-        "ushr" | "sshr" | "shl" | "sri" | "sli" => {
-            want(args, 3)?;
-            let d = vec(args[0].as_str())?;
-            let n = vec(args[1].as_str())?;
-            let sh = imm_of(args[2].as_str())? as u32;
-            let (size, q) = arrangement(d.arr.as_str())?;
-            let esize = 8u32 << size;
-            if sh >= esize && op != "ushr" && op != "sshr" && op != "sri" {
-                return Err("shift too large".to_string());
-            }
-            // immh:immb: esize + sh for left shifts, 2*esize - sh for right.
-            let left = op == "shl" || op == "sli";
-            let ib = if left { esize + sh } else { 2 * esize - sh };
-            let (u, o): (u32, u32) = match op {
-                "ushr" => (1, 0),
-                "sshr" => (0, 0),
-                "shl" => (0, 10),
-                "sri" => (1, 8),
-                _ => (1, 10),
-            };
-            Ok(e::simd_shift_imm(q, u, ib, o, n.n, d.n))
-        }
-        "movi" => {
-            want(args, 2)?;
-            let d = vec(args[0].as_str())?;
-            let v = imm_of(args[1].as_str())? as u32;
-            if d.arr != "16b" && d.arr != "8b" {
-                return Err("movi takes 8b or 16b".to_string());
-            }
-            let q: u32 = if d.arr == "16b" { 1 } else { 0 };
-            Ok(e::simd_mod_imm(q, 0, 14, v, d.n))
-        }
-        "dup" => {
-            want(args, 2)?;
-            let d = vec(args[0].as_str())?;
-            let (size, q) = arrangement(d.arr.as_str())?;
-            let imm5 = 1u32 << size;
-            let src = r_of(args[1].as_str())?;
-            if src.kind == V {
-                if src.idx < 0 {
-                    return Err("dup takes an element".to_string());
-                }
-                let i5 = imm5 | ((src.idx as u32) << (size + 1));
-                return Ok(e::simd_copy(q, 0, i5, 0, src.n, d.n));
-            }
-            Ok(e::simd_copy(q, 0, imm5, 1, src.n, d.n))
-        }
-        "umov" | "ins" => mov(args),
+        _ => Err(UNKNOWN.to_string()),
+    }
+}
+
+// The floating point instructions.
+fn float(op: &str, args: &Vec<String>) -> Result<u32, String> {
+    match op {
         "fmov" => {
             want(args, 2)?;
             let d = r_of(args[0].as_str())?;
@@ -1043,7 +1106,7 @@ fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {
             let o = if op == "fcvtzs" { e::FCVTZS } else { e::FCVTZU };
             Ok(e::fp_int(x64(&d), n.kind == D, o, n.n, d.n))
         }
-        _ => Err("unknown instruction".to_string()),
+        _ => Err(UNKNOWN.to_string()),
     }
 }
 

@@ -537,7 +537,30 @@ fn sse_shift(a: &mut Asm, op: u8, digit: u32, ops: &Vec<Opnd>) -> Result<Enc, St
     Ok(e)
 }
 
+// What an instruction group's function says of an instruction not in it.
+const UNKNOWN: &str = "unknown instruction";
+
+// The instruction, by its group.
 fn inst(a: &mut Asm, op: &str, ops: &Vec<Opnd>, pc: i64) -> Result<Enc, String> {
+    let mut r = control(a, op, ops, pc);
+    if is_unknown(&r) {
+        r = integer(a, op, ops);
+    }
+    if is_unknown(&r) {
+        r = vector(a, op, ops);
+    }
+    r
+}
+
+fn is_unknown(r: &Result<Enc, String>) -> bool {
+    match r {
+        Err(m) => m == UNKNOWN,
+        Ok(_) => false,
+    }
+}
+
+// Jumps, calls, the stack and the system instructions.
+fn control(a: &mut Asm, op: &str, ops: &Vec<Opnd>, pc: i64) -> Result<Enc, String> {
     let mut e = enc();
     // Jumps: rel32 always.
     // call and jmp through a register or memory: FF /2, FF /4.
@@ -564,29 +587,6 @@ fn inst(a: &mut Asm, op: &str, ops: &Vec<Opnd>, pc: i64) -> Result<Enc, String> 
         e.i = x86::rel32(o, 0);
         let len = e.i.len() as i64;
         e.imm(to - (pc + len), 4);
-        return Ok(e);
-    }
-    if op.starts_with("cmov") {
-        let c = match cc(&op[4..]) {
-            Some(c) => c,
-            None => return Err("bad condition".to_string()),
-        };
-        want(ops, 2)?;
-        int_size(&mut e, osize(&ops[0]))?;
-        e.op(0x0f);
-        e.op(0x40 + c);
-        e.rm(a, rnum(&ops[0])?, &ops[1])?;
-        return Ok(e);
-    }
-    if op.starts_with("set") {
-        let c = match cc(&op[3..]) {
-            Some(c) => c,
-            None => return Err("bad condition".to_string()),
-        };
-        want(ops, 1)?;
-        e.op(0x0f);
-        e.op(0x90 + c);
-        e.rm(a, 0, &ops[0])?;
         return Ok(e);
     }
     match op {
@@ -620,6 +620,51 @@ fn inst(a: &mut Asm, op: &str, ops: &Vec<Opnd>, pc: i64) -> Result<Enc, String> 
             e.opreg(n);
             Ok(e)
         }
+        "cqo" => {
+            e.i.w = true;
+            e.op(0x99);
+            Ok(e)
+        }
+        "ud2" => {
+            e.op(0x0f);
+            e.op(0x0b);
+            Ok(e)
+        }
+        "hlt" => {
+            e.op(0xf4);
+            Ok(e)
+        }
+        _ => Err(UNKNOWN.to_string()),
+    }
+}
+
+// The integer instructions.
+fn integer(a: &mut Asm, op: &str, ops: &Vec<Opnd>) -> Result<Enc, String> {
+    let mut e = enc();
+    if op.starts_with("cmov") {
+        let c = match cc(&op[4..]) {
+            Some(c) => c,
+            None => return Err("bad condition".to_string()),
+        };
+        want(ops, 2)?;
+        int_size(&mut e, osize(&ops[0]))?;
+        e.op(0x0f);
+        e.op(0x40 + c);
+        e.rm(a, rnum(&ops[0])?, &ops[1])?;
+        return Ok(e);
+    }
+    if op.starts_with("set") {
+        let c = match cc(&op[3..]) {
+            Some(c) => c,
+            None => return Err("bad condition".to_string()),
+        };
+        want(ops, 1)?;
+        e.op(0x0f);
+        e.op(0x90 + c);
+        e.rm(a, 0, &ops[0])?;
+        return Ok(e);
+    }
+    match op {
         "add" | "or" | "adc" | "sbb" | "and" | "sub" | "xor" | "cmp" => {
             want(ops, 2)?;
             let k: u32 = match op {
@@ -852,6 +897,81 @@ fn inst(a: &mut Asm, op: &str, ops: &Vec<Opnd>, pc: i64) -> Result<Enc, String> 
             e.opreg(n);
             Ok(e)
         }
+        // r/m, r: xchg 87, cmpxchg 0F B1, xadd 0F C1 (bytes: one less);
+        // lock_ forms with the lock prefix.
+        "xchg" | "cmpxchg" | "xadd" | "lock_cmpxchg" | "lock_xadd" => {
+            want(ops, 2)?;
+            let size = osize(&ops[1]);
+            int_size(&mut e, size)?;
+            if op.starts_with("lock_") {
+                e.i.prefix(0xf0);
+            }
+            let o: u8 = if op == "xchg" {
+                0x87
+            } else {
+                e.op(0x0f);
+                if op.ends_with("cmpxchg") { 0xb1 } else { 0xc1 }
+            };
+            e.op(if size == 1 { o - 1 } else { o });
+            // (xchg of two registers: the first in the reg field, as LLVM.)
+            let (r, m) = match (&ops[0], &ops[1]) {
+                (Opnd::Reg(r), Opnd::Reg(_)) if op == "xchg" => (r.clone(), &ops[1]),
+                (_, Opnd::Reg(r)) => (r.clone(), &ops[0]),
+                _ => return Err("the second operand is a register".to_string()),
+            };
+            e.rm(a, r.n, m)?;
+            if r.rex8 {
+                e.i.rex = true;
+            }
+            Ok(e)
+        }
+        "movsxd" => {
+            want(ops, 2)?;
+            e.i.w = true;
+            e.op(0x63);
+            e.rm(a, rnum(&ops[0])?, &ops[1])?;
+            Ok(e)
+        }
+        "bsf" | "bsr" => {
+            want(ops, 2)?;
+            int_size(&mut e, osize(&ops[0]))?;
+            e.op(0x0f);
+            e.op(if op == "bsf" { 0xbc } else { 0xbd });
+            e.rm(a, rnum(&ops[0])?, &ops[1])?;
+            Ok(e)
+        }
+        // bt/bts/btr/btc r/m, r (0F A3/AB/B3/BB) or imm8 (0F BA /4-/7).
+        "bt" | "bts" | "btr" | "btc" => {
+            want(ops, 2)?;
+            int_size(&mut e, osize(&ops[0]))?;
+            let k: u32 = match op {
+                "bt" => 4,
+                "bts" => 5,
+                "btr" => 6,
+                _ => 7,
+            };
+            e.op(0x0f);
+            match &ops[1] {
+                Opnd::Imm(v) => {
+                    e.op(0xba);
+                    e.rm(a, k, &ops[0])?;
+                    e.imm(*v, 1);
+                }
+                _ => {
+                    e.op((0xa3 + 8 * (k - 4)) as u8);
+                    e.rm(a, rnum(&ops[1])?, &ops[0])?;
+                }
+            }
+            Ok(e)
+        }
+        _ => Err(UNKNOWN.to_string()),
+    }
+}
+
+// The SSE (and AES-NI, SHA, PCLMULQDQ) instructions.
+fn vector(a: &mut Asm, op: &str, ops: &Vec<Opnd>) -> Result<Enc, String> {
+    let mut e = enc();
+    match op {
         // SSE moves.
         "movdqu" | "movdqa" | "movups" | "movaps" => {
             want(ops, 2)?;
@@ -982,87 +1102,6 @@ fn inst(a: &mut Asm, op: &str, ops: &Vec<Opnd>, pc: i64) -> Result<Enc, String> 
             e.imm(immv(&ops[2])?, 1);
             Ok(e)
         }
-        "cqo" => {
-            e.i.w = true;
-            e.op(0x99);
-            Ok(e)
-        }
-        "ud2" => {
-            e.op(0x0f);
-            e.op(0x0b);
-            Ok(e)
-        }
-        "hlt" => {
-            e.op(0xf4);
-            Ok(e)
-        }
-        // r/m, r: xchg 87, cmpxchg 0F B1, xadd 0F C1 (bytes: one less);
-        // lock_ forms with the lock prefix.
-        "xchg" | "cmpxchg" | "xadd" | "lock_cmpxchg" | "lock_xadd" => {
-            want(ops, 2)?;
-            let size = osize(&ops[1]);
-            int_size(&mut e, size)?;
-            if op.starts_with("lock_") {
-                e.i.prefix(0xf0);
-            }
-            let o: u8 = if op == "xchg" {
-                0x87
-            } else {
-                e.op(0x0f);
-                if op.ends_with("cmpxchg") { 0xb1 } else { 0xc1 }
-            };
-            e.op(if size == 1 { o - 1 } else { o });
-            // (xchg of two registers: the first in the reg field, as LLVM.)
-            let (r, m) = match (&ops[0], &ops[1]) {
-                (Opnd::Reg(r), Opnd::Reg(_)) if op == "xchg" => (r.clone(), &ops[1]),
-                (_, Opnd::Reg(r)) => (r.clone(), &ops[0]),
-                _ => return Err("the second operand is a register".to_string()),
-            };
-            e.rm(a, r.n, m)?;
-            if r.rex8 {
-                e.i.rex = true;
-            }
-            Ok(e)
-        }
-        "movsxd" => {
-            want(ops, 2)?;
-            e.i.w = true;
-            e.op(0x63);
-            e.rm(a, rnum(&ops[0])?, &ops[1])?;
-            Ok(e)
-        }
-        "bsf" | "bsr" => {
-            want(ops, 2)?;
-            int_size(&mut e, osize(&ops[0]))?;
-            e.op(0x0f);
-            e.op(if op == "bsf" { 0xbc } else { 0xbd });
-            e.rm(a, rnum(&ops[0])?, &ops[1])?;
-            Ok(e)
-        }
-        // bt/bts/btr/btc r/m, r (0F A3/AB/B3/BB) or imm8 (0F BA /4-/7).
-        "bt" | "bts" | "btr" | "btc" => {
-            want(ops, 2)?;
-            int_size(&mut e, osize(&ops[0]))?;
-            let k: u32 = match op {
-                "bt" => 4,
-                "bts" => 5,
-                "btr" => 6,
-                _ => 7,
-            };
-            e.op(0x0f);
-            match &ops[1] {
-                Opnd::Imm(v) => {
-                    e.op(0xba);
-                    e.rm(a, k, &ops[0])?;
-                    e.imm(*v, 1);
-                }
-                _ => {
-                    e.op((0xa3 + 8 * (k - 4)) as u8);
-                    e.rm(a, rnum(&ops[1])?, &ops[0])?;
-                }
-            }
-            Ok(e)
-        }
         // Scalar floating point: F2 (double) or F3 (single) 0F op.
         "addsd" | "subsd" | "mulsd" | "divsd" | "addss" | "subss" | "mulss" | "divss"
         | "cvtss2sd" | "cvtsd2ss" | "sqrtsd" | "sqrtss" => {
@@ -1118,6 +1157,6 @@ fn inst(a: &mut Asm, op: &str, ops: &Vec<Opnd>, pc: i64) -> Result<Enc, String> 
             e.rm(a, rnum(&ops[0])?, &ops[1])?;
             Ok(e)
         }
-        _ => Err("unknown instruction".to_string()),
+        _ => Err(UNKNOWN.to_string()),
     }
 }
