@@ -95,84 +95,6 @@ impl FnGen {
         self.m.c_callback(cb);
     }
 
-    /// Makes a C call; the result (if any) is in V1. False if the call
-    /// cannot be made.
-    pub(crate) fn c_call_body(
-        &mut self,
-        fn_op: &Operand,
-        args: &Vec<Operand>,
-        dt: &Type,
-        sym: &str,
-        via_fn: bool,
-        sys: bool,
-    ) -> bool {
-        let m = self.m;
-        let mut cargs: Vec<CArg> = Vec::new();
-        let mut i = 0;
-        while i < args.len() {
-            let ty = self.operand_type(&args[i]);
-            let var = self.nfixed >= 0 && i as i64 >= self.nfixed;
-            if ty.kind == types::K_FLOAT {
-                self.load_scalar(&args[i], V1);
-                if var && !ty.f64 {
-                    // C's default promotion: a variadic float is a double.
-                    m.fmov_to(F0, V1, false);
-                    m.float_conv(F0, F0, true);
-                    m.fmov_from(V1, F0, true);
-                }
-                cargs.push(CArg {
-                    float: true,
-                    f64: ty.f64 || var,
-                    variadic: var,
-                    size: if ty.f64 || var { 8 } else { 4 },
-                });
-            } else if self.size(ty) <= 8 {
-                self.load_scalar(&args[i], V1);
-                if is_signed(ty) {
-                    let s = self.scalar_size(ty);
-                    m.sign_ext(V1, V1, s);
-                }
-                let sz = self.size(ty);
-                cargs.push(CArg {
-                    float: false,
-                    f64: false,
-                    variadic: var,
-                    size: if sz > 0 { sz } else { 8 },
-                });
-            } else {
-                self.g
-                    .errorf(`${self.f.name}: unsupported C argument type ${ty}`.to_string());
-                return false;
-            }
-            m.store(8, V1, SP, (8 * i) as i64);
-            i += 1;
-        }
-        let float_ret = dt.kind == types::K_FLOAT;
-        let f64_ = float_ret && dt.f64;
-        let ret = if float_ret { 0 } else { self.size(dt) };
-        if via_fn {
-            self.load_scalar(fn_op, BASE);
-            m.call_c("", BASE, &cargs, float_ret, f64_, sys, ret);
-        } else {
-            m.call_c(sym, 0, &cargs, float_ret, f64_, sys, ret);
-        }
-        // A result narrower than a register: C leaves the rest undefined
-        // (Windows' BOOLEAN is AL alone), extended here to the full word.
-        let rsize = self.size(dt);
-        if !float_ret
-            && rsize > 0
-            && rsize < 8
-            && (dt.kind == types::K_INT || dt.kind == types::K_BOOL || dt.kind == types::K_CHAR)
-        {
-            if dt.kind == types::K_INT && is_signed(dt) {
-                m.sign_ext(V1, V1, rsize);
-            } else {
-                m.zero_ext(V1, V1, rsize);
-            }
-        }
-        true
-    }
-
     /// A C call (OP_CCALL): the argument words to the outgoing area, then
     /// Machine::call_c; the result in V1 (a narrow integer extended: C
     /// leaves the rest of the register undefined, Windows' BOOLEAN is AL
@@ -292,8 +214,7 @@ impl FnGen {
         }
     }
 
-    /// An intrinsic call: its operands bridged to intrinsic_body (an #[asm]
-    /// call's straight to the outgoing area).
+    /// An intrinsic call: its operands bridged to intrinsic_body.
     pub(crate) fn ssa_intrinsic(&mut self, v: &mut crate::ssa::Value) {
         let (t, tg) = match &v.aux {
             crate::ssa::Aux::Call(t, Some(tg)) => (*t, *tg),
@@ -310,26 +231,14 @@ impl FnGen {
             _ => return,
         };
         let dt = self.place_type(dest);
-        if tg.intrinsic == "asm" {
-            // The arguments' words straight to the outgoing area.
-            if self.ssa_asm_args(v, args) {
-                self.asm_ret = v.aux_int - 1;
-                self.intrinsic_body(tg, &Vec::new(), target, pos, dt);
-                self.asm_ret = -1;
-                return;
-            }
-            self.asm_ret = v.aux_int - 1;
-        }
         let mut ai = 0usize;
         let mut off = 0i64;
         let bargs = self.ssa_bridged(v, args, &mut ai, &mut off);
         self.intrinsic_body(tg, &bargs, target, pos, dt);
-        self.asm_ret = -1;
     }
 
     /// An intrinsic's code: true if its result (if any) is then in V1 (and
-    /// V2). Without dest (the SSA backend) C calls leave their result in V1
-    /// and results in memory go to the result buffer.
+    /// V2); results in memory go to the result buffer.
     pub(crate) fn intrinsic_body(
         &mut self,
         t: &Target,
@@ -338,6 +247,7 @@ impl FnGen {
         pos: Pos,
         dt: &Type,
     ) -> bool {
+        let _ = target;
         let m = self.m;
         let size = self.size(dt);
         let name = t.intrinsic.as_str();
@@ -347,93 +257,9 @@ impl FnGen {
             None
         };
         match name {
-            "asm" => {
-                // navi's convention: the arguments at sp, 8 bytes each
-                // (already there when args is empty: the SSA backend's),
-                // the result to the result buffer (RET), or to the local
-                // asm_ret (the function writes it after reading its
-                // arguments).
-                let mut off = 0i64;
-                for a in args.iter() {
-                    let at = self.operand_type(a);
-                    let sz = self.size(at);
-                    self.store_operand(a, SP, off);
-                    off += (sz + 7) / 8 * 8;
-                }
-                if self.asm_ret >= 0 {
-                    self.local_addr(RET, self.asm_ret as usize);
-                } else {
-                    m.addr_of(RET, FP, self.res_off);
-                }
-                m.call(&asm_sym(t.def));
-                if size == 1 || size == 2 || size == 4 || size == 8 {
-                    m.load(size, V1, FP, self.res_off);
-                    if size < 8 && dt.kind == types::K_INT && is_signed(dt) {
-                        m.sign_ext(V1, V1, size);
-                    }
-                } else if size == 16 {
-                    m.load(8, V1, FP, self.res_off);
-                    m.load(8, V2, FP, self.res_off + 8);
-                }
-                return true;
-            }
-            "extern" => {
-                let s = self.g.extern_def_sym(t.def);
-                let fo = mir::copy(mir::local_place(0));
-                let decl = crate::types::collect::fn_decl(t.def);
-                self.nfixed = if decl.variadic {
-                    decl.params.len() as i64
-                } else {
-                    -1
-                };
-                // Calls that may block run on the C stack (the MIR wraps
-                // them in enter_blocked/exit_blocked).
-                let ok = self.c_call_body(&fo, args, dt, s.as_str(), false, !t.def.nonblocking);
-                self.nfixed = -1;
-                if ok && (target < 0 || dt.kind == types::K_NEVER) {
-                    m.trap();
-                }
-                return ok;
-            }
-            "unreachable" => {
-                m.trap();
-                return false;
-            }
-            "abort" => {
-                let s = self.g.extern_sym("abort");
-                m.call_c(s.as_str(), 0, &Vec::new(), false, false, false, 0);
-                m.trap();
-                return false;
-            }
             "has_pointers" => {
                 let ns = self.noscan(targ0.unwrap());
                 m.mov_imm(V1, if ns { 0 } else { 1 });
-            }
-            "alloc_array" => {
-                // n elements of T, the collector told T's pointer words.
-                let t = targ0.unwrap();
-                let es = self.size(t);
-                let n = self.opreg(&args[0], V1);
-                m.mov_imm(V2, if es == 0 { 1 } else { es });
-                m.arith(MUL, V1, n, V2);
-                let (mask, words) = self.ptr_mask(t);
-                if mask == 0 && words != 0 {
-                    m.store(8, V1, SP, 0);
-                    m.mov_imm(V1, 1);
-                    m.store(1, V1, SP, 8);
-                    self.call_runtime("gc_alloc");
-                } else if words == 0 {
-                    if let Some((sym, w)) = self.ptr_bitmap(t) {
-                        self.call_alloc_bitmap("gc_alloc_array", &sym, w);
-                    } else {
-                        m.store(8, V1, SP, 0);
-                        m.store_zero(1, SP, 8);
-                        self.call_runtime("gc_alloc");
-                    }
-                } else {
-                    self.call_alloc_with("gc_alloc_array", mask, words);
-                }
-                m.load(8, V1, FP, self.res_off);
             }
             "is_copy_clone" => {
                 m.mov_imm(V1, if copy_clone(targ0.unwrap()) { 1 } else { 0 });
@@ -451,64 +277,8 @@ impl FnGen {
             "data_end" => {
                 m.adr_sym(V1, &"_navi_data_end".to_string());
             }
-            "run_defers" => {
-                self.load_scalar(&args[0], CTX);
-                m.call(&"_navi_rundefers".to_string());
-            }
-            "swap_context" => {
-                self.load_scalar(&args[0], V1);
-                m.store(8, V1, SP, 0);
-                self.load_scalar(&args[1], V1);
-                m.store(8, V1, SP, 8);
-                let mut ca = Vec::new();
-                ca.push(int_arg());
-                ca.push(int_arg());
-                m.call_c("_navi_swapctx", 0, &ca, false, false, false, 0);
-            }
-            "save_context" => {
-                self.load_scalar(&args[0], V1);
-                m.store(8, V1, SP, 0);
-                let mut ca = Vec::new();
-                ca.push(int_arg());
-                m.call_c("_navi_setjmp", 0, &ca, false, false, false, 8);
-            }
             "func_table" => {
                 m.adr_sym(V1, &"_navi_ftab".to_string());
-            }
-            "scan_heap" | "scan_heap_bits" => {
-                let mut ca = Vec::new();
-                let mut k = 0;
-                while k < 6 {
-                    self.load_scalar(&args[k], V1);
-                    m.store(8, V1, SP, (8 * k) as i64);
-                    ca.push(int_arg());
-                    k += 1;
-                }
-                m.call_c(
-                    if name == "scan_heap" {
-                        "_navi_scanh"
-                    } else {
-                        "_navi_scanhb"
-                    },
-                    0,
-                    &ca,
-                    false,
-                    false,
-                    false,
-                    8,
-                );
-            }
-            "resume_context" => {
-                self.load_scalar(&args[0], V1);
-                m.store(8, V1, SP, 0);
-                self.load_scalar(&args[1], V1);
-                m.store(8, V1, SP, 8);
-                let mut ca = Vec::new();
-                ca.push(int_arg());
-                ca.push(int_arg());
-                m.call_c("_navi_longjmp", 0, &ca, false, false, false, 0);
-                m.trap();
-                return false;
             }
             "gstart_address" => {
                 m.adr_sym(V1, &"_navi_gstart".to_string());

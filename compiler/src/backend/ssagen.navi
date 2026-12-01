@@ -2115,35 +2115,28 @@ impl Builder {
         let dt = self.fg.place_type(dest);
         let dc = self.class(dt);
         let mut intrinsic = false;
-        let mut asm = false;
         let mut site: Option<&mut codegen::Target> = None;
         if !fn_op.is_copy() && fn_op.constant().kind == mir::C_FN {
             let tg = self.fg.g.p.site_target(self.fg.inst, fn_op.constant());
             site = Some(tg);
-            if tg.kind == codegen::T_INTRINSIC {
+            // (An #[asm] function is called as others are.)
+            if tg.kind == codegen::T_INTRINSIC && tg.intrinsic != "asm" {
+                if tg.intrinsic == "extern" {
+                    self.c_call(t, site, fn_op, args, dest, dt, &dc, target, pos);
+                    return;
+                }
+                if self.intrinsic(tg, args, dest, dt, &dc, target, pos) {
+                    return;
+                }
                 if target >= 0 && self.pure_intrinsic(tg, args, dest, dt, &dc) {
                     self.finish_plain(self.blocks[target as usize]);
                     return;
                 }
                 intrinsic = true;
-                asm = tg.intrinsic == "asm";
             }
         }
         if intrinsic {
-            // An #[asm] function's result in memory going to a whole local
-            // in the frame is written there (it writes its result after
-            // reading its arguments): aux_int the local + 1.
-            let rvo = asm
-                && dc.kind == C_MEM
-                && dest.proj.len() == 0
-                && self.var_of[dest.local] < 0
-                && self.agg_of[dest.local] < 0
-                && !self.mf.locals[dest.local].boxed;
-            let v = self.f.new_value(
-                ssa::OP_INTRINSIC,
-                ssa::T_TUPLE,
-                if rvo { dest.local as i64 + 1 } else { 0 },
-            );
+            let v = self.f.new_value(ssa::OP_INTRINSIC, ssa::T_TUPLE, 0);
             v.aux = ssa::Aux::Call(t, site);
             v.pos = pos;
             self.args_into(v, fn_op, args);
@@ -2176,7 +2169,7 @@ impl Builder {
                 self.barrier(dest);
                 self.assign_words(dest, &dc, w0, w1);
                 self.barrier(dest);
-            } else if dc.kind == C_MEM && !rvo {
+            } else if dc.kind == C_MEM {
                 self.result_to(dest, dt, &dc);
             }
             self.finish_plain(self.blocks[target as usize]);
@@ -2318,6 +2311,120 @@ impl Builder {
             self.words_to(dest, dt, v, 1);
         }
         self.finish_plain(self.blocks[target as usize]);
+    }
+
+    /// An intrinsic made inline (false: not one of these), its block ended.
+    fn intrinsic(
+        &mut self,
+        tg: &codegen::Target,
+        args: &Vec<Operand>,
+        dest: &Place,
+        dt: &Type,
+        dc: &Class,
+        target: i64,
+        pos: crate::syntax::source::Pos,
+    ) -> bool {
+        let name = tg.intrinsic.as_str();
+        let targ0: Option<&Type> = if tg.type_args.len() > 0 {
+            Some(tg.type_args[0])
+        } else {
+            None
+        };
+        let pc = Class {
+            kind: C_ONE,
+            t0: ssa::T_PTR,
+            t1: ssa::T_VOID,
+        };
+        let ic = Class {
+            kind: C_ONE,
+            t0: ssa::T_I64,
+            t1: ssa::T_VOID,
+        };
+        // A result of a word.
+        let mut res: Option<&mut Value> = None;
+        match name {
+            // Never return: the block ends with a trap.
+            "unreachable" => {}
+            "abort" => {
+                let s = self.fg.g.extern_sym("abort");
+                self.c_routine(s, &Vec::new(), 0, pos);
+            }
+            "resume_context" => {
+                self.c_routine("_navi_longjmp".to_string(), args, 0, pos);
+            }
+            // The runtime's routines (rtgen) under the C ABI.
+            "swap_context" => {
+                self.c_routine("_navi_swapctx".to_string(), args, 0, pos);
+            }
+            "save_context" | "scan_heap" | "scan_heap_bits" => {
+                let s = match name {
+                    "save_context" => "_navi_setjmp",
+                    "scan_heap" => "_navi_scanh",
+                    _ => "_navi_scanhb",
+                };
+                let c = self.c_routine(s.to_string(), args, 8, pos);
+                res = Some(self.value1(ssa::OP_SELECT, dc.t0, 0, c));
+            }
+            "run_defers" => {
+                let (h, _) = self.operand(&args[0], &pc);
+                self.mem_op1(ssa::OP_RUNDEFERS, 0, h);
+            }
+            "alloc_array" => {
+                // n elements of T (at least a byte each).
+                let t = targ0.unwrap();
+                let es = self.fg.size(t);
+                let (n, _) = self.operand(&args[0], &ic);
+                let k = self.cnst(ssa::T_I64, if es == 0 { 1 } else { es });
+                let size = self.value2(ssa::OP_MUL, ssa::T_I64, 0, n, k);
+                let m = self.mem();
+                let a = self.value2(ssa::OP_ALLOCN, ssa::T_TUPLE, 0, size, m);
+                a.aux = ssa::Aux::Ty(t);
+                let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, a);
+                self.set_var(0, m2);
+                res = Some(self.value1(ssa::OP_SELECT, ssa::T_PTR, 0, a));
+            }
+            _ => return false,
+        }
+        if target < 0 || dt.kind == types::K_NEVER {
+            let m = self.mem();
+            self.finish_exit(ssa::B_EXIT, m);
+            return true;
+        }
+        if let Some(w) = res {
+            if dc.kind != C_ONE {
+                self.failf(`${self.mf.name}: intrinsic ${name} of ${dt}`.to_string());
+                return true;
+            }
+            self.barrier(dest);
+            self.assign_words(dest, dc, w, None);
+            self.barrier(dest);
+        }
+        self.finish_plain(self.blocks[target as usize]);
+        true
+    }
+
+    /// A call of a runtime routine taking words under the C ABI (OP_CCALL;
+    /// ret: its result's size): the call, whose result is its Select 0.
+    fn c_routine(
+        &mut self,
+        sym: String,
+        args: &Vec<Operand>,
+        ret: i64,
+        pos: crate::syntax::source::Pos,
+    ) -> &mut Value {
+        let v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, ret);
+        v.aux = ssa::Aux::Str(sym);
+        v.pos = pos;
+        for a in args.iter() {
+            let w = self.c_arg(a, false);
+            v.add_arg(w);
+        }
+        let m = self.mem();
+        v.add_arg(m);
+        self.cur.unwrap().add(v);
+        let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, v);
+        self.set_var(0, m2);
+        v
     }
 
     /// A C argument as a word: an integer extended to 64 bits (as its
