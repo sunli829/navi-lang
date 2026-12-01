@@ -369,6 +369,23 @@ NAVI_CACHE=off "$navi" build -o "$d/a/m" "$d/m.navi" > /dev/null 2>&1
 NAVI_CACHE="$d/cache" "$navi" build -o "$d/b/m" "$d/m.navi" > /dev/null 2>&1
 NAVI_CACHE="$d/cache" "$navi" build -a -o "$d/c/m" "$d/m.navi" > /dev/null 2>&1
 if cmp -s "$d/a/m" "$d/b/m" && cmp -s "$d/a/m" "$d/c/m"; then echo "ok   the same program with std from source and from the cache"; else echo "FAIL the same program with std from source and from the cache"; fail=1; fi
+# navi clean: --cache empties the build cache but for the git dependencies'
+# checkouts in it, --pkg removes those; nothing named is an error.
+d=$tmp/clean
+mkdir -p "$d/cache/pkg/dep"
+echo x > "$d/cache/pkg/dep/f"
+printf 'fn main() { println("hi"); }\n' > "$d/m.navi"
+NAVI_CACHE="$d/cache" "$navi" build -o "$d/m" "$d/m.navi" > /dev/null 2>&1
+n1=$(ls "$d/cache" | wc -l)
+NAVI_CACHE="$d/cache" NAVI_PKG="$d/cache/pkg" "$navi" clean --cache > /dev/null 2>&1
+left=$(ls "$d/cache")
+NAVI_CACHE="$d/cache" NAVI_PKG="$d/cache/pkg" "$navi" clean --pkg > /dev/null 2>&1
+gone=$([ -e "$d/cache/pkg" ] && echo no || echo yes)
+set +e
+"$navi" clean > /dev/null 2>&1
+code=$?
+set -e
+if [ "$n1" -gt 2 ] && [ "$left" = pkg ] && [ "$gone" = yes ] && [ "$code" = 2 ]; then echo "ok   navi clean"; else echo "FAIL navi clean ($n1 entries; left: $left; pkg gone: $gone; no flag: $code)"; fail=1; fi
 # MIR's invariants after every pass (docs/refactor.md D2): the compiler
 # itself, with std (std built here: the check runs where MIR is made).
 d=$tmp/mircheck

@@ -87,7 +87,7 @@
   - String 模板直接降级（不再生成闭包和堆单元）；`Vec::extend_from_slice` 对按位可复制的类型直接拷贝（新 intrinsic `is_copy_clone`，stage0 一律回答 false）；`DefaultHasher` 按字处理；
   - GC：分配快路径、除法换乘法、`std::gc::set_min_heap`（navic 从 256 MiB 才开始回收，同 Go 编译器的做法）；
   - 链接：镜像只哈希一次（UUID 由各页哈希导出）、SHA-256 轮函数展开；
-  - 构建缓存（`compiler/src/cache.navi`，同 Go 的 action cache）：键 = 编译器 UUID + 选项 + 路径 + 相关环境变量，命中条件是本次读过的每个源文件 SHA-256 不变；`-a` 强制重编，`NAVI_CACHE=off` 关闭。
+  - 构建缓存（`compiler/src/cache.navi`，同 Go 的 action cache）：键 = 编译器 UUID + 选项 + 路径 + 相关环境变量，命中条件是本次读过的每个源文件 SHA-256 不变；`-a` 强制重编，`NAVI_CACHE=off` 关闭。`navi clean --cache` 清掉构建缓存（git 依赖的下载 `pkg` 默认也在缓存目录里，不动），`navi clean --pkg` 清掉 git 依赖的下载（同 Go 的 `go clean -cache`、`-modcache`；参数照 clap 用两个横线）；不给参数报错。5 天没用到的条目照旧自动删；编译器自己开发时每个新编译器都存一整套，一天能攒几十 GB（2026-12-01 本机 25.7 GiB）。
 
   完整的对比见 `docs/bench.md`（`tools/bench.sh`）：1 万行冷编译 2.6s 对 0.38s，10 万行 24s 对 2.7s，无改动重编译 0.03s 对 0.10s。10 万行曾经是 50s：`DefaultHasher` 对只在高位不同的键（`id << 32`）产生低位相同的哈希，HashMap 严重聚集，加了终混合后恢复线性。
 
