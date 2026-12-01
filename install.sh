@@ -39,8 +39,8 @@ pkg=navi-$version-$os-$arch
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 echo "Downloading $pkg"
-curl -fsSL -o "$tmp/$pkg.tar.gz" "$repo/releases/download/$version/$pkg.tar.gz" || fail "no package $pkg in release $version"
-curl -fsSL -o "$tmp/SHA256SUMS" "$repo/releases/download/$version/SHA256SUMS" || fail "no SHA256SUMS in release $version"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$tmp/$pkg.tar.gz" "$repo/releases/download/$version/$pkg.tar.gz" || fail "no package $pkg in release $version"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$tmp/SHA256SUMS" "$repo/releases/download/$version/SHA256SUMS" || fail "no SHA256SUMS in release $version"
 want=$(grep " $pkg.tar.gz\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)
 if command -v sha256sum > /dev/null; then
 	got=$(sha256sum "$tmp/$pkg.tar.gz" | cut -d' ' -f1)

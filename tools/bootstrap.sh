@@ -46,8 +46,9 @@ if [ -z "$boot" ]; then
 	if [ ! -x "$boot" ]; then
 		mkdir -p "$dir"
 		url=https://github.com/sunli829/navi-lang/releases/download/$v
-		curl -fsSL -o "$dir/$pkg.$ext" "$url/$pkg.$ext"
-		curl -fsSL -o "$dir/SHA256SUMS" "$url/SHA256SUMS"
+		# (Retried: GitHub's downloads fail now and then, as "error: 618".)
+		curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$dir/$pkg.$ext" "$url/$pkg.$ext"
+		curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$dir/SHA256SUMS" "$url/SHA256SUMS"
 		if command -v sha256sum > /dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
 		(cd "$dir" && grep " $pkg.$ext\$" SHA256SUMS | $sum -c -)
 		if [ $ext = zip ]; then
