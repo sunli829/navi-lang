@@ -24,6 +24,11 @@ use crate::{
 /// - `#[wasm_export(js_name = "name")]` names it differently in JS.
 /// - `#[wasm_export(start)]` runs it when the module starts (it takes no
 ///   arguments) instead of exporting it.
+/// - `#[wasm_export(promise)]` returns a Promise to JS: the function runs on a
+///   green thread of its own, so it may block (sleep, channels, `http::Client`,
+///   [`Promise::wait`](crate::js::Promise::wait)); its result resolves the
+///   promise, an `Err` rejects it. Without it an exported function must not
+///   block.
 ///
 /// A function is `pub`, not generic and not `unsafe`.
 ///
@@ -80,6 +85,7 @@ pub fn wasm_export(a: &Attr, it: &Item) -> Result<Code, Error> {
 fn export_fn(a: &Attr, f: &FnInfo) -> Result<Code, Error> {
     let mut js_name = f.name().to_string();
     let mut start = false;
+    let mut promise = false;
     for g in a.args.iter() {
         match g.key.as_str() {
             "js_name" => match &g.value {
@@ -87,15 +93,22 @@ fn export_fn(a: &Attr, f: &FnInfo) -> Result<Code, Error> {
                 _ => return Err(Error::at(g, "js_name takes a string: js_name = \"name\"")),
             },
             "start" => start = true,
+            "promise" => promise = true,
             _ => {
                 return Err(Error::at(
                     g,
-                    `unknown argument ${g.key} in #[wasm_export] (js_name = "...", start)`
+                    `unknown argument ${g.key} in #[wasm_export] (js_name = "...", start, promise)`
                         .to_string()
                         .as_str(),
                 ));
             }
         }
+    }
+    if start && promise {
+        return Err(Error::at(
+            a,
+            "#[wasm_export] takes start or promise, not both",
+        ));
     }
     check_fn(f)?;
     if !start && !f.vis().starts_with("pub") {
@@ -110,9 +123,22 @@ fn export_fn(a: &Attr, f: &FnInfo) -> Result<Code, Error> {
     let name = f.name().to_string();
     let wrapper = Ident::with_pos(`__wasm_export_${name}`.to_string().as_str(), a.pos);
     let reg = Ident::with_pos(`__WASM_EXPORT_${name}`.to_string().as_str(), a.pos);
-    let ps = params(f, 0, "");
+    // (promise: JS passes the promise's resolve and reject first; the
+    // function runs on a green thread of its own, which settles it.)
+    let ps = params(f, if promise { 2 } else { 0 }, "");
     let lets = ps.lets;
-    let body = result_code(f, f.path(), ps.args);
+    let mut body = result_code(f, f.path(), ps.args);
+    if promise {
+        body = quote`
+            let __resolve = if args.len() > 0 { args[0].clone() } else { ::std::js::Value::undefined() };
+            let __reject = if args.len() > 1 { args[1].clone() } else { ::std::js::Value::undefined() };
+            ::std::thread::spawn(|| {
+                let __r: ::std::result::Result<::std::js::Value, ::std::js::JsError> = { ${body} };
+                ::std::js::settle(&__resolve, &__reject, __r);
+            });
+            ::std::result::Result::Ok(::std::js::Value::undefined())
+        `;
+    }
     let mut out = quote`
         #[cfg(target_os = "js")]
         fn ${wrapper}(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
@@ -126,8 +152,16 @@ fn export_fn(a: &Attr, f: &FnInfo) -> Result<Code, Error> {
     `;
     if !start {
         let jp = ps.js.join(", ");
-        let js = `export function ${js_name}(${jp}) {\n  return __call(${quote_js(js_name.as_str())}, [${jp}]);\n}\n`.to_string();
-        let ts = `${doc_comment(f.doc(), "")}export function ${js_name}(${ps.ts.join(", ")}): ${ret_ts(f, "")};\n`.to_string();
+        let caller = if promise { "__callAsync" } else { "__call" };
+        let js = `export function ${js_name}(${jp}) {\n  return ${caller}(${quote_js(js_name.as_str())}, [${jp}]);\n}\n`.to_string();
+        let ret = if promise {
+            `Promise<${ret_ts(f, "")}>`.to_string()
+        } else {
+            ret_ts(f, "")
+        };
+        let ts =
+            `${doc_comment(f.doc(), "")}export function ${js_name}(${ps.ts.join(", ")}): ${ret};\n`
+                .to_string();
         out.push(&sections(name.as_str(), a.pos, js, ts));
     }
     Ok(out)

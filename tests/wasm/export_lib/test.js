@@ -80,6 +80,23 @@ try {
   eq(m.imports(), ["2.5", "2", "6", "5 10", "HI!"], "imports");
   const b = m.a_box(4);
   eq(b.twice(), 8, "an imported class's instance");
+  const p = m.slow_add(1, 2);
+  eq(p instanceof Promise, true, "a promise export returns a Promise");
+  eq(await p, 3, "it resolves to the result");
+  eq(await Promise.all([m.slow_add(1, 1), m.slow_add(2, 2), m.after(4)]), [2, 4, 50], "calls at once, one waiting for JS");
+  try {
+    await m.refuse("not today");
+    throw new Error("refuse resolved");
+  } catch (e) {
+    eq(e instanceof Error && e.message, "not today", "an Err rejects");
+  }
+  try {
+    await m.slow_add("x", 1);
+    throw new Error("a bad argument resolved");
+  } catch (e) {
+    eq(e instanceof TypeError, true, "a bad argument rejects with a TypeError");
+  }
+  eq(await m.gather(10), 45, "green threads and channels inside");
   log("ok");
   __exit(0);
 } catch (e) {

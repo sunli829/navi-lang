@@ -36,10 +36,18 @@ export interface Counter {
  */
 export function a_box(v: number): any;
 export function add(a: number, b: number): number;
+/**
+ * Waits for a JS promise (util.js's later) inside a promise.
+ */
+export function after(x: number): Promise<number>;
 export function bump(c: any, by: number): void;
 export function countKeys(m: Record<string, number>): number;
 export function default_or(x: number | undefined): number;
 export function first_char(s: string): string | undefined;
+/**
+ * Many at once: each on its own green thread, meeting on a channel.
+ */
+export function gather(n: number): Promise<number>;
 /**
  * Says hello.
  */
@@ -52,11 +60,16 @@ export function imports(): string[];
 export function line(n: number): any[];
 export function moved(p: any, dx: number): any;
 export function nothing(): void;
+export function refuse(why: string): Promise<number>;
 export function reversed(bytes: Uint8Array): Uint8Array;
 /**
  * The same counter each time.
  */
 export function shared(): any;
+/**
+ * Sleeps, then adds (a promise).
+ */
+export function slow_add(a: number, b: number): Promise<number>;
 export function started(): number;
 export function sum(xs: number[]): number;
 export function total(cs: any[]): number;
