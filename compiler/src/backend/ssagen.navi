@@ -2114,7 +2114,6 @@ impl Builder {
     ) {
         let dt = self.fg.place_type(dest);
         let dc = self.class(dt);
-        let mut intrinsic = false;
         let mut site: Option<&mut codegen::Target> = None;
         if !fn_op.is_copy() && fn_op.constant().kind == mir::C_FN {
             let tg = self.fg.g.p.site_target(self.fg.inst, fn_op.constant());
@@ -2123,57 +2122,14 @@ impl Builder {
             if tg.kind == codegen::T_INTRINSIC && tg.intrinsic != "asm" {
                 if tg.intrinsic == "extern" {
                     self.c_call(t, site, fn_op, args, dest, dt, &dc, target, pos);
-                    return;
+                } else if !self.intrinsic(tg, args, dest, dt, &dc, target, pos) {
+                    self.failf(
+                        `${self.mf.name}: intrinsic ${tg.intrinsic} has no native implementation`
+                            .to_string(),
+                    );
                 }
-                if self.intrinsic(tg, args, dest, dt, &dc, target, pos) {
-                    return;
-                }
-                if target >= 0 && self.pure_intrinsic(tg, args, dest, dt, &dc) {
-                    self.finish_plain(self.blocks[target as usize]);
-                    return;
-                }
-                intrinsic = true;
-            }
-        }
-        if intrinsic {
-            let v = self.f.new_value(ssa::OP_INTRINSIC, ssa::T_TUPLE, 0);
-            v.aux = ssa::Aux::Call(t, site);
-            v.pos = pos;
-            self.args_into(v, fn_op, args);
-            let m = self.mem();
-            v.add_arg(m);
-            self.cur.unwrap().add(v);
-            let mut nw = 0;
-            if dc.kind == C_ONE {
-                nw = 1;
-            } else if dc.kind == C_TWO {
-                nw = 2;
-            }
-            if dc.kind == C_MEM {
-                // Results in memory: the intrinsic writes the result buffer.
-                nw = 0;
-            }
-            let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, nw, v);
-            self.set_var(0, m2);
-            if target < 0 || dt.kind == types::K_NEVER {
-                self.finish_exit(ssa::B_EXIT, m2);
                 return;
             }
-            if nw > 0 {
-                let w0 = self.value1(ssa::OP_SELECT, dc.t0, 0, v);
-                let w1 = if nw == 2 {
-                    Some(self.value1(ssa::OP_SELECT, dc.t1, 1, v))
-                } else {
-                    None
-                };
-                self.barrier(dest);
-                self.assign_words(dest, &dc, w0, w1);
-                self.barrier(dest);
-            } else if dc.kind == C_MEM {
-                self.result_to(dest, dt, &dc);
-            }
-            self.finish_plain(self.blocks[target as usize]);
-            return;
         }
         if self.c_fn_pointer(fn_op) {
             self.c_call(t, site, fn_op, args, dest, dt, &dc, target, pos);
@@ -2313,7 +2269,8 @@ impl Builder {
         self.finish_plain(self.blocks[target as usize]);
     }
 
-    /// An intrinsic made inline (false: not one of these), its block ended.
+    /// An intrinsic made inline (false: not one of these, or not of this
+    /// type), its block ended.
     fn intrinsic(
         &mut self,
         tg: &codegen::Target,
@@ -2340,8 +2297,14 @@ impl Builder {
             t0: ssa::T_I64,
             t1: ssa::T_VOID,
         };
-        // A result of a word.
+        let fat = Class {
+            kind: C_TWO,
+            t0: ssa::T_PTR,
+            t1: ssa::T_I64,
+        };
+        // The result's words (none: the arm assigned it, or there is none).
         let mut res: Option<&mut Value> = None;
+        let mut res1: Option<&mut Value> = None;
         match name {
             // Never return: the block ends with a trap.
             "unreachable" => {}
@@ -2383,6 +2346,192 @@ impl Builder {
                 self.set_var(0, m2);
                 res = Some(self.value1(ssa::OP_SELECT, ssa::T_PTR, 0, a));
             }
+            // Registers and the runtime's symbols.
+            "frame_address" => res = Some(self.value0(ssa::OP_FRAMEADDR, dc.t0, 0)),
+            "stack_pointer" => res = Some(self.value0(ssa::OP_STACKPTR, dc.t0, 0)),
+            "current_g" => {
+                let m = self.mem();
+                res = Some(self.value1(ssa::OP_GETG, dc.t0, 0, m));
+            }
+            "set_current_g" => {
+                let (g, _) = self.operand(&args[0], &ic);
+                self.mem_op1(ssa::OP_SETG, 0, g);
+            }
+            "spill_registers" => {
+                let (p, _) = self.operand(&args[0], &pc);
+                self.mem_op1(ssa::OP_SPILLREGS, 0, p);
+            }
+            "stack_top" => {
+                let a = self.sym_addr(ssa::T_PTR, "_navi_stack_top".to_string());
+                res = Some(self.load(dc.t0, a));
+            }
+            "data_start" | "data_end" | "func_table" | "gstart_address" | "mstart_address"
+            | "gc_marking_flag" | "tls_key_slot" => {
+                let s = match name {
+                    "data_start" => "_navi_data_start",
+                    "data_end" => "_navi_data_end",
+                    "func_table" => "_navi_ftab",
+                    "gstart_address" => "_navi_gstart",
+                    "mstart_address" => "_navi_mstart",
+                    "gc_marking_flag" => "_navi_gc_marking",
+                    _ => "_navi_tls_key",
+                };
+                res = Some(self.sym_addr(dc.t0, s.to_string()));
+            }
+            "type_desc" | "type_info" => {
+                let t = targ0.unwrap();
+                let d = if name == "type_desc" {
+                    self.fg.g.p.descs[&t.id]
+                } else {
+                    self.fg.g.p.descs[&codegen::info_key(t)]
+                };
+                res = Some(self.sym_addr(dc.t0, d.sym.clone()));
+            }
+            "caller_location" => {
+                let (lf, lp) = self.mf.file_pos(pos);
+                let p = self.loc_ptr(lf, lp);
+                self.copy_to(dest, dt, dc, p);
+            }
+            // js-wasm32's bulk memory.
+            "mem_copy" | "mem_fill" => {
+                let (d, _) = self.operand(&args[0], &pc);
+                let x = if name == "mem_copy" {
+                    let (s, _) = self.operand(&args[1], &pc);
+                    s
+                } else {
+                    let bc = Class {
+                        kind: C_ONE,
+                        t0: ssa::T_I8,
+                        t1: ssa::T_VOID,
+                    };
+                    let (c, _) = self.operand(&args[1], &bc);
+                    c
+                };
+                let (n, _) = self.operand(&args[2], &ic);
+                let op = if name == "mem_copy" {
+                    ssa::OP_MEMCOPY
+                } else {
+                    ssa::OP_MEMFILL
+                };
+                let v = self.value2(op, ssa::T_MEM, 0, d, x);
+                v.add_arg(n);
+                let m = self.mem();
+                v.add_arg(m);
+                self.set_var(0, v);
+            }
+            // Atomic operations on words.
+            "atomic_load" | "atomic_add" | "atomic_cas" => {
+                let (p, _) = self.operand(&args[0], &pc);
+                let (op, ty) = match name {
+                    "atomic_load" => (ssa::OP_ATOMICLOAD, ssa::T_I64),
+                    "atomic_add" => (ssa::OP_ATOMICADD, ssa::T_I64),
+                    _ => (ssa::OP_ATOMICCAS, ssa::T_BOOL),
+                };
+                let v = self.value1(op, ssa::T_TUPLE, 0, p);
+                let mut k = 1;
+                while k < args.len() {
+                    let (x, _) = self.operand(&args[k], &ic);
+                    v.add_arg(x);
+                    k += 1;
+                }
+                let m = self.mem();
+                v.add_arg(m);
+                let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, v);
+                self.set_var(0, m2);
+                res = Some(self.value1(ssa::OP_SELECT, ty, 0, v));
+            }
+            "atomic_store" => {
+                let (p, _) = self.operand(&args[0], &pc);
+                let (x, _) = self.operand(&args[1], &ic);
+                self.mem_op2(ssa::OP_ATOMICSTORE, 0, p, x);
+            }
+            // Values.
+            "add_carry" | "sub_borrow" => {
+                // (u64, bool): the sum (difference) and the carry (borrow).
+                let bc = Class {
+                    kind: C_ONE,
+                    t0: ssa::T_BOOL,
+                    t1: ssa::T_VOID,
+                };
+                let (a, _) = self.operand(&args[0], &ic);
+                let (b, _) = self.operand(&args[1], &ic);
+                let (c, _) = self.operand(&args[2], &bc);
+                let op = if name == "add_carry" {
+                    ssa::OP_ADDC
+                } else {
+                    ssa::OP_SUBB
+                };
+                let t = self.value2(op, ssa::T_TUPLE, 0, a, b);
+                t.add_arg(c);
+                let w = self.value1(ssa::OP_SELECT, ssa::T_I64, 0, t);
+                let k = self.value1(ssa::OP_SELECT, ssa::T_BOOL, 1, t);
+                let p0 = field_place(dest, 0);
+                let p1 = field_place(dest, 1);
+                self.barrier(dest);
+                self.assign_words(&p0, &ic, w, None);
+                self.assign_words(&p1, &bc, k, None);
+                self.barrier(dest);
+            }
+            "mul_hi" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+                if dc.kind != C_ONE {
+                    return false;
+                }
+                let (a, _) = self.operand(&args[0], dc);
+                let (b, _) = self.operand(&args[1], dc);
+                let op = match name {
+                    "mul_hi" => ssa::OP_MULHI,
+                    "wrapping_add" => ssa::OP_ADD,
+                    "wrapping_sub" => ssa::OP_SUB,
+                    _ => ssa::OP_MUL,
+                };
+                res = Some(self.value2(op, dc.t0, 0, a, b));
+            }
+            "size_of" | "align_of" | "has_pointers" | "is_copy_clone" => {
+                let t = targ0.unwrap();
+                let x = match name {
+                    "size_of" => self.fg.size(t),
+                    "align_of" => self.fg.g.lay_of(t).align,
+                    "has_pointers" => {
+                        if self.fg.noscan(t) {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    _ => {
+                        if copy_clone(t) {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                res = Some(self.cnst(dc.t0, x));
+            }
+            "ptr_offset" => {
+                let (a, _) = self.operand(&args[0], &pc);
+                let (b, _) = self.operand(&args[1], &ic);
+                let es = self.fg.size(targ0.unwrap());
+                let r = self.value2(ssa::OP_INDEXPTR, ssa::T_PTR, es, a, b);
+                res = Some(self.retype(r, dc.t0));
+            }
+            "slice_from_raw" | "slice_from_raw_mut" | "str_from_raw" => {
+                let (a, _) = self.operand(&args[0], &pc);
+                let (b, _) = self.operand(&args[1], &ic);
+                res = Some(a);
+                res1 = Some(b);
+            }
+            "slice_len" | "slice_ptr" | "str_as_bytes" => {
+                let (a, b) = self.operand(&args[0], &fat);
+                if name == "str_as_bytes" {
+                    res = Some(a);
+                    res1 = b;
+                } else if name == "slice_len" {
+                    res = b;
+                } else {
+                    res = Some(self.retype(a, dc.t0));
+                }
+            }
             _ => return false,
         }
         if target < 0 || dt.kind == types::K_NEVER {
@@ -2391,16 +2540,31 @@ impl Builder {
             return true;
         }
         if let Some(w) = res {
-            if dc.kind != C_ONE {
-                self.failf(`${self.mf.name}: intrinsic ${name} of ${dt}`.to_string());
-                return true;
+            let want = if res1.is_some() { C_TWO } else { C_ONE };
+            if dc.kind != want {
+                return false;
             }
             self.barrier(dest);
-            self.assign_words(dest, dc, w, None);
+            self.assign_words(dest, dc, w, res1);
             self.barrier(dest);
         }
         self.finish_plain(self.blocks[target as usize]);
         true
+    }
+
+    /// The address of a symbol as a value of type ty.
+    fn sym_addr(&mut self, ty: Ty, sym: String) -> &mut Value {
+        let v = self.value0(ssa::OP_SYMADDR, ty, 0);
+        v.aux = ssa::Aux::Str(sym);
+        v
+    }
+
+    /// x as type t (a pointer as an integer, or the same).
+    fn retype(&mut self, x: &mut Value, t: Ty) -> &mut Value {
+        if x.ty == t {
+            return x;
+        }
+        self.value1(ssa::OP_RETYPE, t, 0, x)
     }
 
     /// A call of a runtime routine taking words under the C ABI (OP_CCALL;
@@ -2469,158 +2633,6 @@ impl Builder {
         self.cnst(ssa::T_I64, 0)
     }
 
-    /// Intrinsics that only compute a value, as operations (false: not one
-    /// of them).
-    fn pure_intrinsic(
-        &mut self,
-        tg: &codegen::Target,
-        args: &Vec<Operand>,
-        dest: &Place,
-        dt: &Type,
-        dc: &Class,
-    ) -> bool {
-        let name = tg.intrinsic.as_str();
-        let targ0: Option<&Type> = if tg.type_args.len() > 0 {
-            Some(tg.type_args[0])
-        } else {
-            None
-        };
-        let ic = Class {
-            kind: C_ONE,
-            t0: ssa::T_I64,
-            t1: ssa::T_VOID,
-        };
-        let pc = Class {
-            kind: C_ONE,
-            t0: ssa::T_PTR,
-            t1: ssa::T_VOID,
-        };
-        let fat = Class {
-            kind: C_TWO,
-            t0: ssa::T_PTR,
-            t1: ssa::T_I64,
-        };
-        // (Before the store each arm makes; harmless if none does.)
-        self.barrier(dest);
-        match name {
-            "add_carry" | "sub_borrow" => {
-                // (u64, bool): the sum (difference) and the carry (borrow).
-                let bc = Class {
-                    kind: C_ONE,
-                    t0: ssa::T_BOOL,
-                    t1: ssa::T_VOID,
-                };
-                let (a, _) = self.operand(&args[0], &ic);
-                let (b, _) = self.operand(&args[1], &ic);
-                let (c, _) = self.operand(&args[2], &bc);
-                let op = if name == "add_carry" {
-                    ssa::OP_ADDC
-                } else {
-                    ssa::OP_SUBB
-                };
-                let t = self.value2(op, ssa::T_TUPLE, 0, a, b);
-                t.add_arg(c);
-                let w = self.value1(ssa::OP_SELECT, ssa::T_I64, 0, t);
-                let k = self.value1(ssa::OP_SELECT, ssa::T_BOOL, 1, t);
-                let p0 = field_place(dest, 0);
-                let p1 = field_place(dest, 1);
-                self.assign_words(&p0, &ic, w, None);
-                self.assign_words(&p1, &bc, k, None);
-            }
-            "mul_hi" => {
-                if dc.kind != C_ONE {
-                    return false;
-                }
-                let (a, _) = self.operand(&args[0], dc);
-                let (b, _) = self.operand(&args[1], dc);
-                let r = self.value2(ssa::OP_MULHI, dc.t0, 0, a, b);
-                self.assign_words(dest, dc, r, None);
-            }
-            "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
-                if dc.kind != C_ONE {
-                    return false;
-                }
-                let (a, _) = self.operand(&args[0], dc);
-                let (b, _) = self.operand(&args[1], dc);
-                let op = match name {
-                    "wrapping_add" => ssa::OP_ADD,
-                    "wrapping_sub" => ssa::OP_SUB,
-                    _ => ssa::OP_MUL,
-                };
-                let r = self.value2(op, dc.t0, 0, a, b);
-                self.assign_words(dest, dc, r, None);
-            }
-            "size_of" | "align_of" | "has_pointers" => {
-                if dc.kind != C_ONE {
-                    return false;
-                }
-                let t = targ0.unwrap();
-                let x = if name == "size_of" {
-                    self.fg.size(t)
-                } else if name == "align_of" {
-                    self.fg.g.lay_of(t).align
-                } else if self.fg.noscan(t) {
-                    0
-                } else {
-                    1
-                };
-                let r = self.cnst(dc.t0, x);
-                self.assign_words(dest, dc, r, None);
-            }
-            "ptr_offset" => {
-                if dc.kind != C_ONE {
-                    return false;
-                }
-                let (a, _) = self.operand(&args[0], &pc);
-                let (b, _) = self.operand(&args[1], &ic);
-                let es = self.fg.size(targ0.unwrap());
-                let r = self.value2(ssa::OP_INDEXPTR, ssa::T_PTR, es, a, b);
-                let r2 = if dc.t0 == ssa::T_PTR {
-                    r
-                } else {
-                    self.value1(ssa::OP_RETYPE, dc.t0, 0, r)
-                };
-                self.assign_words(dest, dc, r2, None);
-            }
-            "slice_from_raw" | "slice_from_raw_mut" | "str_from_raw" => {
-                if dc.kind != C_TWO {
-                    return false;
-                }
-                let (a, _) = self.operand(&args[0], &pc);
-                let (b, _) = self.operand(&args[1], &ic);
-                self.assign_words(dest, dc, a, Some(b));
-            }
-            "slice_len" | "slice_ptr" | "str_as_bytes" => {
-                let (a, b) = self.operand(&args[0], &fat);
-                if name == "str_as_bytes" {
-                    if dc.kind != C_TWO {
-                        return false;
-                    }
-                    self.assign_words(dest, dc, a, b);
-                } else if name == "slice_len" {
-                    if dc.kind != C_ONE {
-                        return false;
-                    }
-                    self.assign_words(dest, dc, b.unwrap(), None);
-                } else {
-                    if dc.kind != C_ONE {
-                        return false;
-                    }
-                    let r = if dc.t0 == ssa::T_PTR {
-                        a
-                    } else {
-                        self.value1(ssa::OP_RETYPE, dc.t0, 0, a)
-                    };
-                    self.assign_words(dest, dc, r, None);
-                }
-            }
-            _ => return false,
-        }
-        let _ = dt;
-        self.barrier(dest);
-        true
-    }
-
     /// Stores the nw words an aggregate result came in (the tuple call) at
     /// dest, or splits them into its variables through the result buffer.
     fn words_to(&mut self, dest: &Place, dt: &Type, call: &mut Value, nw: i64) {
@@ -2661,8 +2673,13 @@ impl Builder {
 
     /// Copies the call result buffer to dest.
     fn result_to(&mut self, dest: &Place, dt: &Type, dc: &Class) {
-        self.barrier(dest);
         let r = self.value0(ssa::OP_RESADDR, ssa::T_PTR, 0);
+        self.copy_to(dest, dt, dc, r);
+    }
+
+    /// Copies the dt at r to dest.
+    fn copy_to(&mut self, dest: &Place, dt: &Type, dc: &Class, r: &mut Value) {
+        self.barrier(dest);
         if dest.proj.len() == 0 && self.agg_of[dest.local] >= 0 {
             self.load_agg(dest.local, r);
             return;
@@ -2827,4 +2844,30 @@ fn canon(t: Ty, x: i64) -> i64 {
 
 fn is_signed(t: &Type) -> bool {
     t.kind == types::K_INT && types::int_signed(t.int)
+}
+
+/// Whether cloning a t is a bitwise copy.
+fn copy_clone(t: &Type) -> bool {
+    let k = t.kind;
+    match k {
+        types::K_INT
+        | types::K_FLOAT
+        | types::K_BOOL
+        | types::K_CHAR
+        | types::K_PTR
+        | types::K_FN
+        | types::K_CLOSURE
+        | types::K_REF => return true,
+        types::K_ARRAY => return copy_clone(t.el()),
+        types::K_TUPLE => {
+            for e in t.elems.iter() {
+                if !copy_clone(*e) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        _ => {}
+    }
+    false
 }
