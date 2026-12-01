@@ -41,6 +41,12 @@ export function add(a: number, b: number): number;
  */
 export function after(x: number): Promise<number>;
 export function bump(c: any, by: number): void;
+/**
+ * Calls f (a JS function) at once: if it calls an export that blocks,
+ * nothing can wake that (JS waits for it, navi for JS) and the program
+ * ends with a fatal error.
+ */
+export function call_back(f: any): void;
 export function countKeys(m: Record<string, number>): number;
 export function default_or(x: number | undefined): number;
 /**

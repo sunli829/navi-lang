@@ -129,6 +129,28 @@ try {
   await new Promise((r) => setTimeout(r, 80));
   eq(m.napped(), 2, "the calls that blocked went on");
   eq(m.waited(), 7, "one waiting for a JS promise too");
+  // Last, as the module ends: an export that blocks, called by JS inside
+  // a call from navi to JS (docs/effects.md), is a fatal error.
+  const errs = [];
+  const ce = console.error;
+  console.error = (line) => errs.push(String(line));
+  try {
+    m.call_back(() => m.dozes(30));
+  } catch (e) {
+    errs.push(`threw ${e}`);
+  }
+  console.error = ce;
+  const fatal = errs.join("\n");
+  eq(
+    fatal.includes(
+      "fatal error: dozes blocked (sleeping) in a call from JS made inside a call from navi to JS:\nstd::thread::sleep()",
+    ) &&
+      fatal.includes("\nexport_lib::dozes()\n") &&
+      fatal.includes("threw Error: navi: the program has exited (in a call of call_back)"),
+    true,
+    `blocking inside a call from navi to JS: ${fatal}`,
+  );
+  throws(() => m.greet("x"), Error, "the program has exited", "the module ended");
   log("ok");
   __exit(0);
 } catch (e) {
