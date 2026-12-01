@@ -34,7 +34,12 @@ done
 # wasm-page), and the declarations are as expected.
 lib=tests/wasm/export_lib
 out=$(mktemp -d)
-if (cd $lib && "$navi" build --target js-wasm32 -o "$out/export_lib.wasm") >"$out/build.log" 2>&1 &&
+# (navi from the library's directory: a relative path made absolute.)
+case "$navi" in
+*/*) navi_abs=$(cd "$(dirname "$navi")" && pwd)/$(basename "$navi") ;;
+*) navi_abs=$navi ;;
+esac
+if (cd $lib && "$navi_abs" build --target js-wasm32 -o "$out/export_lib.wasm") >"$out/build.log" 2>&1 &&
 	cp $lib/test.js "$out/" && "$navi" wasm-page "$out" test.js >"$out/run.log" 2>&1 &&
 	cmp -s "$out/export_lib.d.ts" $lib/expected.d.ts; then
 	echo "ok   $lib"
