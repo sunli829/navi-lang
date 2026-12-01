@@ -347,11 +347,12 @@ impl<T> crate::fmt::Display for SendTimeoutError<T> {
 
 // Channels are shared and mutated through &self; the handles hold a raw
 // pointer to the runtime's channel (the GC traces raw pointers).
-/// The sending half of a channel, made by [`channel`] or [`sync_channel`].
+/// The sending half of an unbounded channel, made by [`channel`] (a bounded
+/// one's is a [`SyncSender`], as Rust's `mpsc`).
 ///
-/// Values are sent with [`Sender::send`] and its variants. A `Sender` is a
-/// handle: its copies and clones refer to the same channel, and threads can
-/// share it (or a `&Sender<T>`).
+/// Values are sent with [`Sender::send`], which never blocks. A `Sender` is
+/// a handle: its copies and clones refer to the same channel, and threads
+/// can share it (or a `&Sender<T>`).
 ///
 /// Unlike Rust's, the channel does not close when the senders go away (navi has
 /// no Drop): call [`Sender::close`] once every value is sent, so that receivers
@@ -375,6 +376,34 @@ impl<T> crate::fmt::Display for SendTimeoutError<T> {
 /// assert_eq(got, Vec::from([1, 2]));
 /// ```
 pub struct Sender<T> {
+    chan: *mut u8,
+    marker: PhantomData<T>,
+}
+
+/// The sending half of a bounded channel, made by [`sync_channel`] (as
+/// Rust's `mpsc::SyncSender`).
+///
+/// [`SyncSender::send`] waits while the channel is full, so it is a
+/// blocking call (docs/effects.md); [`SyncSender::try_send`] does not
+/// wait. It is a handle, as [`Sender`] is; call [`SyncSender::close`] once
+/// every value is sent.
+///
+/// # Examples
+///
+/// ```
+/// use std::{sync::mpmc::sync_channel, thread};
+///
+/// let (tx, rx) = sync_channel(1);
+/// let t = thread::spawn(|| {
+///     tx.send(1).unwrap();
+///     tx.send(2).unwrap();
+///     tx.close();
+/// });
+/// let got: Vec<i32> = rx.iter().collect();
+/// assert_eq(got, Vec::from([1, 2]));
+/// t.join().unwrap();
+/// ```
+pub struct SyncSender<T> {
     chan: *mut u8,
     marker: PhantomData<T>,
 }
@@ -477,10 +506,11 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
 /// Creates a new bounded (synchronous) channel, returning the sender/receiver
 /// halves.
 ///
-/// All data sent on the [`Sender`] will become available on the [`Receiver`] in
-/// the same order as it was sent. The channel holds up to `bound` values:
-/// [`Sender::send`] blocks while it is full. A `bound` of 0 makes the channel a
-/// "rendezvous" channel: every send waits until a receiver takes the value.
+/// All data sent on the [`SyncSender`] will become available on the
+/// [`Receiver`] in the same order as it was sent. The channel holds up to
+/// `bound` values: [`SyncSender::send`] blocks while it is full. A `bound` of 0
+/// makes the channel a "rendezvous" channel: every send waits until a receiver
+/// takes the value.
 ///
 /// # Examples
 ///
@@ -502,10 +532,10 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
 /// assert_eq(receiver.recv().unwrap(), 2);
 /// assert(receiver.recv().is_err());
 /// ```
-pub fn sync_channel<T>(bound: usize) -> (Sender<T>, Receiver<T>) {
+pub fn sync_channel<T>(bound: usize) -> (SyncSender<T>, Receiver<T>) {
     let c = crate::rt::chan_new::<T>(bound);
     (
-        Sender {
+        SyncSender {
             chan: c,
             marker: PhantomData,
         },
@@ -520,9 +550,7 @@ pub fn sync_channel<T>(bound: usize) -> (Sender<T>, Receiver<T>) {
 impl<T> Sender<T> {
     /// Sends a value on this channel.
     ///
-    /// On an unbounded channel this never blocks. On a bounded one it waits
-    /// while the channel is full, and on an unbuffered one (a bound of 0) until
-    /// a receiver takes the value.
+    /// The channel is unbounded: this never blocks.
     ///
     /// # Errors
     ///
@@ -538,6 +566,162 @@ impl<T> Sender<T> {
     /// use std::sync::mpmc::{SendError, channel};
     ///
     /// let (tx, rx) = channel();
+    /// assert_eq(tx.send(1), Ok(()));
+    /// assert_eq(rx.recv(), Ok(1));
+    ///
+    /// rx.close();
+    /// assert_eq(tx.send(2), Err(SendError(2)));
+    /// ```
+    pub fn send(&self, value: T) -> Result<(), SendError<T>> {
+        if crate::rt::native::chan_send_now::<T>(self.chan, value) {
+            Ok(())
+        } else {
+            Err(SendError(value))
+        }
+    }
+
+    /// Attempts to send a value on this channel without blocking.
+    ///
+    /// The channel is unbounded: as [`send`](Sender::send), but with
+    /// [`TrySendError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrySendError::Disconnected`] if the channel is closed,
+    /// giving back the value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::mpmc::{TrySendError, channel};
+    ///
+    /// let (tx, rx) = channel();
+    /// assert_eq(tx.try_send(1), Ok(()));
+    /// assert_eq(rx.recv(), Ok(1));
+    /// tx.close();
+    /// assert_eq(tx.try_send(4), Err(TrySendError::Disconnected(4)));
+    /// ```
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        match self.send(value) {
+            Ok(()) => Ok(()),
+            Err(SendError(v)) => Err(TrySendError::Disconnected(v)),
+        }
+    }
+
+    /// Closes the channel: no more values can be sent.
+    ///
+    /// This is navi's replacement for dropping every `Sender` (there is no
+    /// Drop). It closes the channel for all of its senders, not only this one:
+    /// when several threads send, close it once they are all done. Receivers
+    /// still get the values already in the channel; after that
+    /// [`Receiver::recv`] returns `Err` and [`Receiver::iter`] ends, and
+    /// waiting receivers are woken. Sending on a closed channel returns an
+    /// error. Closing it again does nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::mpmc::channel;
+    ///
+    /// let (tx, rx) = channel();
+    /// tx.send(1).unwrap();
+    /// tx.send(2).unwrap();
+    /// tx.close();
+    /// assert(tx.send(3).is_err());
+    /// let got: Vec<i32> = rx.iter().collect();
+    /// assert_eq(got, Vec::from([1, 2]));
+    /// ```
+    pub fn close(&self) {
+        crate::rt::chan_close(self.chan);
+    }
+
+    /// Returns the number of values in the channel (sent and not yet received).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::mpmc::channel;
+    ///
+    /// let (tx, rx) = channel();
+    /// tx.send(1).unwrap();
+    /// tx.send(2).unwrap();
+    /// assert_eq(tx.len(), 2);
+    /// rx.recv().unwrap();
+    /// assert_eq(tx.len(), 1);
+    /// ```
+    pub fn len(&self) -> usize {
+        chan_len(self.chan)
+    }
+
+    /// Returns `true` if the channel holds no value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::mpmc::channel;
+    ///
+    /// let (tx, _rx) = channel();
+    /// assert(tx.is_empty());
+    /// tx.send(0).unwrap();
+    /// assert(!tx.is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the channel's bound: `None`, the channel is unbounded (a
+    /// bounded one's [`SyncSender::capacity`] is `Some`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::mpmc::channel;
+    ///
+    /// let (tx, _rx) = channel::<i32>();
+    /// assert_eq(tx.capacity(), None);
+    /// ```
+    pub fn capacity(&self) -> Option<usize> {
+        chan_capacity(self.chan)
+    }
+
+    /// Returns `true` if `other` is a sender of the same channel.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::mpmc::channel;
+    ///
+    /// let (tx1, _) = channel::<i32>();
+    /// let (tx2, _) = channel::<i32>();
+    /// assert(tx1.same_channel(&tx1.clone()));
+    /// assert(!tx1.same_channel(&tx2));
+    /// ```
+    pub fn same_channel(&self, other: &Sender<T>) -> bool {
+        self.chan as usize == other.chan as usize
+    }
+}
+
+impl<T> SyncSender<T> {
+    /// Sends a value on this channel.
+    ///
+    /// It waits while the channel is full, and on an unbuffered channel (a
+    /// bound of 0) until a receiver takes the value: a blocking call
+    /// (docs/effects.md).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(SendError(value))`, giving the value back, if the channel
+    /// is closed: by [`SyncSender::close`] (Go panics there), by
+    /// [`Receiver::close`], or because no `Receiver` was left. A successful
+    /// send does not mean the value will be received: the channel may be closed
+    /// from the receiving side before that.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::mpmc::{SendError, sync_channel};
+    ///
+    /// let (tx, rx) = sync_channel(1);
     /// assert_eq(tx.send(1), Ok(()));
     /// assert_eq(rx.recv(), Ok(1));
     ///
@@ -696,9 +880,9 @@ impl<T> Sender<T> {
     /// # Examples
     ///
     /// ```
-    /// use std::sync::mpmc::channel;
+    /// use std::sync::mpmc::sync_channel;
     ///
-    /// let (tx, rx) = channel();
+    /// let (tx, rx) = sync_channel(2);
     /// tx.send(1).unwrap();
     /// tx.send(2).unwrap();
     /// tx.close();
@@ -715,9 +899,9 @@ impl<T> Sender<T> {
     /// # Examples
     ///
     /// ```
-    /// use std::sync::mpmc::channel;
+    /// use std::sync::mpmc::sync_channel;
     ///
-    /// let (tx, rx) = channel();
+    /// let (tx, rx) = sync_channel(4);
     /// tx.send(1).unwrap();
     /// tx.send(2).unwrap();
     /// assert_eq(tx.len(), 2);
@@ -733,9 +917,9 @@ impl<T> Sender<T> {
     /// # Examples
     ///
     /// ```
-    /// use std::sync::mpmc::channel;
+    /// use std::sync::mpmc::sync_channel;
     ///
-    /// let (tx, _rx) = channel();
+    /// let (tx, _rx) = sync_channel(1);
     /// assert(tx.is_empty());
     /// tx.send(0).unwrap();
     /// assert(!tx.is_empty());
@@ -753,33 +937,27 @@ impl<T> Sender<T> {
     /// # Examples
     ///
     /// ```
-    /// use std::sync::mpmc::{channel, sync_channel};
+    /// use std::sync::mpmc::sync_channel;
     ///
     /// let (tx, _rx) = sync_channel(1);
     /// assert(!tx.is_full());
     /// tx.send(0).unwrap();
     /// assert(tx.is_full());
-    ///
-    /// let (tx, _rx) = channel();
-    /// tx.send(0).unwrap();
-    /// assert(!tx.is_full());
     /// ```
     pub fn is_full(&self) -> bool {
         chan_full(self.chan)
     }
 
-    /// Returns the channel's bound: `Some(bound)` for a channel made by
-    /// [`sync_channel`], `None` for an unbounded one.
+    /// Returns the channel's bound, `Some(bound)` (as an unbounded
+    /// channel's [`Sender::capacity`] is `None`).
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::sync::mpmc::{channel, sync_channel};
+    /// use std::sync::mpmc::sync_channel;
     ///
     /// let (tx, _rx) = sync_channel::<i32>(8);
     /// assert_eq(tx.capacity(), Some(8));
-    /// let (tx, _rx) = channel::<i32>();
-    /// assert_eq(tx.capacity(), None);
     /// ```
     pub fn capacity(&self) -> Option<usize> {
         chan_capacity(self.chan)
@@ -790,14 +968,14 @@ impl<T> Sender<T> {
     /// # Examples
     ///
     /// ```
-    /// use std::sync::mpmc::channel;
+    /// use std::sync::mpmc::sync_channel;
     ///
-    /// let (tx1, _) = channel::<i32>();
-    /// let (tx2, _) = channel::<i32>();
+    /// let (tx1, _) = sync_channel::<i32>(1);
+    /// let (tx2, _) = sync_channel::<i32>(1);
     /// assert(tx1.same_channel(&tx1.clone()));
     /// assert(!tx1.same_channel(&tx2));
     /// ```
-    pub fn same_channel(&self, other: &Sender<T>) -> bool {
+    pub fn same_channel(&self, other: &SyncSender<T>) -> bool {
         self.chan as usize == other.chan as usize
     }
 }
@@ -825,6 +1003,15 @@ fn chan_full(c: *mut u8) -> bool {
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Sender<T> {
         Sender {
+            chan: self.chan,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Clone for SyncSender<T> {
+    fn clone(&self) -> SyncSender<T> {
+        SyncSender {
             chan: self.chan,
             marker: PhantomData,
         }
@@ -1254,6 +1441,18 @@ pub(crate) fn select_case_send(c: &SelectCase) -> bool {
 //
 // It is called by the code the compiler generates for `select`; write a
 // `select` statement instead.
+/// A select without default (the compiler calls it): waits for a case
+/// (docs/effects.md: a blocking call).
+#[effect(block)]
+pub(crate) fn select_wait(cases: &[SelectCase]) -> usize {
+    crate::rt::select_cases(cases, false)
+}
+
+/// A select with default (the compiler calls it): does not wait.
+pub(crate) fn select_now(cases: &[SelectCase]) -> usize {
+    crate::rt::select_cases(cases, true)
+}
+
 pub(crate) fn select_cases(cases: &[SelectCase], has_default: bool) -> usize {
     crate::rt::select_cases(cases, has_default)
 }

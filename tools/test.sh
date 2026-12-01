@@ -90,6 +90,8 @@ code=$?
 bad=$?
 (cd tests/derive/badjs && "$navi" build --target js-wasm32 -o "$tmp/derive-badjs.wasm" > "$tmp/derive-badjs.build" 2>&1)
 badjs=$?
+(cd tests/derive/blockjs && "$navi" build --target js-wasm32 -o "$tmp/derive-blockjs.wasm" > "$tmp/derive-blockjs.build" 2>&1)
+blockjs=$?
 set -e
 if [ "$code" = 0 ] && cmp -s "$tmp/derive-app.out" tests/derive/app/expected.out; then
 	echo "ok   derive macros (tests/derive/app)"
@@ -109,6 +111,13 @@ if [ "$badjs" != 0 ] && match_diags; then
 	echo "ok   extern \"js\" checks (tests/derive/badjs)"
 else
 	echo "FAIL extern \"js\" checks (tests/derive/badjs)"; head -20 "$tmp/diag.diff"; fail=1
+fi
+annotations tests/derive/blockjs/src/lib.navi > "$tmp/diag.want"
+diags < "$tmp/derive-blockjs.build" > "$tmp/diag.got"
+if [ "$blockjs" != 0 ] && match_diags; then
+	echo "ok   blocking exports (tests/derive/blockjs)"
+else
+	echo "FAIL blocking exports (tests/derive/blockjs)"; head -20 "$tmp/diag.diff"; fail=1
 fi
 # The assembler (compiler/src/asm) against clang's, where there is one
 # that targets both (macOS).

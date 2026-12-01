@@ -105,8 +105,8 @@ Go 在这种情况下以 `fatal error: all goroutines are asleep - deadlock!` �
 ## 分步计划
 
 1. **通用机制**：效果表、`#[effect]`/`#[forbid]`、MIR 上的分析和见证、报错；`noheap.navi` 改写成 `heap` 效果；std 里的 `#[noheap]`（16 处，都在运行时里）全部改成 `#[forbid(heap)]`，`#[noheap]` 从编译器认识的属性里去掉（写它报未知属性）；检查的内容不变，报错信息加上调用链。测试：`tests/ui/noheap.navi` 改成 `#[forbid(heap)]`。（自举用的 v0.0.10 不认识 `#[forbid]`，按未知的函数属性忽略，所以 stage1 编 std 时不做这项检查，stage2 起照常检查。）
-2. **`block` 效果**：拆开 `recv`、`run_select` 的阻塞和非阻塞两条路；标上表里的源头和公开的 `Mutex`/`RwLock`；std 内部只做计算的锁换成内部的不标记的锁；`#[wasm_export]` 给非 `promise` 包装函数生成 `#[forbid(block)]`。测试：`tests/derive/badjs` 加会阻塞的导出函数（直接、经过第三方 crate、经过 trait 方法）；`try_recv`、带 `default` 的 `select` 不报。
-3. **库的摘要**：效果集合存进单独编译的库的摘要；测试：阻塞发生在单独编译的依赖里，开关构建缓存各一次。
+2. **`block` 效果**：拆开 `recv`、`run_select` 的阻塞和非阻塞两条路；标上表里的源头和公开的 `Mutex`/`RwLock`；std 内部只做计算的锁换成内部的不标记的锁；`#[wasm_export]` 给非 `promise` 包装函数生成 `#[forbid(block)]`。测试：`tests/derive/badjs` 加会阻塞的导出函数（直接、经过第三方 crate、经过 trait 方法）；`try_recv`、带 `default` 的 `select` 不报。（2026-12-01 完成，和第 3 步一起：运行时 `sleep_ns`、`join`、`send`、`send_until`、`recv_wait`（`recv` 的等待那条路）、`recv_until`、`netpoll::wait`/`op_wait`，以及 `Mutex::lock`、`RwLock` 的 `lock`/`read_lock`、`Condvar` 的 `wait`/`wait_timeout`、`Barrier::wait`、没有 `default` 的 `select`（编译器改为调用 `select_wait`，有 `default` 的调用 `select_now`）标 `#[effect(block)]`；`Once`/`OnceLock`/`LazyLock` 不标（只在别的线程正在初始化时等）；std 内部只做计算的锁（env、标准输出的格式化、日志输出、rand、regex 的池、unique）改用不标记的 `lock_inner`/`read_lock_inner`；无界 channel 的 `send` 不阻塞，所以 `sync_channel` 改为返回 `SyncSender`（同 Rust 的 `mpsc`），`Sender` 的 `send` 走不标记的 `send_now`；`try_recv` 和 `recv` 分成两个运行时函数。`#[wasm_export]` 给非 promise 的函数和类的方法生成 `#[forbid(block, note = ...)]`，报错时去掉包装函数自己的名字。测试：`tests/derive/blockjs`（直接、经过第三方 crate、经过 trait 方法、`Mutex`、有界 `send`、类的方法；无界 `send`、`try_recv`、带 `default` 的 `select`、`println`、经过函数值的调用不报），开关构建缓存的结果相同。）
+3. **库的摘要**：效果集合存进单独编译的库的摘要；测试：阻塞发生在单独编译的依赖里，开关构建缓存各一次。（2026-12-01 完成：单独编译的 crate 在构建时为每个可能阻塞的函数存一条调用链（`Program::effects`，`libcache` 里放在逃逸摘要之后），构建程序时对这些函数的调用直接查它。）
 4. **运行时报错**：等待原因、报告函数、放弃的调用、新的事件处理 G；测试：`tests/wasm/export_lib` 里经过函数指针阻塞的导出函数，报错信息和之后的调用。
 
 每一步跑全部测试、wasm 测试、自举定点，量编译器自举的时间（不应有可见的变化）。
