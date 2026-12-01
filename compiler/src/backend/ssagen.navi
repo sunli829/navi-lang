@@ -2182,6 +2182,10 @@ impl Builder {
             self.finish_plain(self.blocks[target as usize]);
             return;
         }
+        if self.c_fn_pointer(fn_op) {
+            self.c_call(t, site, fn_op, args, dest, dt, &dc, target, pos);
+            return;
+        }
         // A direct call returns a result of up to two words in registers
         // (as Go's register ABI, lower's reg_words): a tuple of the words
         // and the memory.
@@ -2199,8 +2203,7 @@ impl Builder {
             && dest.proj.len() == 0
             && self.var_of[dest.local] < 0
             && self.agg_of[dest.local] < 0
-            && !self.mf.locals[dest.local].boxed
-            && !self.c_fn_pointer(fn_op);
+            && !self.mf.locals[dest.local].boxed;
         let v = self.f.new_value(
             ssa::OP_CALL,
             if nw > 0 { ssa::T_TUPLE } else { ssa::T_MEM },
@@ -2246,14 +2249,117 @@ impl Builder {
         self.finish_plain(self.blocks[target as usize]);
     }
 
-    /// Whether fn_op is a C function pointer (called through the old C call,
-    /// whose result goes to the buffer).
+    /// Whether fn_op is a C function pointer.
     fn c_fn_pointer(&mut self, fn_op: &Operand) -> bool {
         if !fn_op.is_copy() {
             return false;
         }
         let ft = self.fg.operand_type(fn_op);
         ft.kind == types::K_FN && ft.abi == "C"
+    }
+
+    /// A C call (OP_CCALL): through a C function pointer (fn_op), or to an
+    /// extern fn (site). Each argument is a word; the result, of at most a
+    /// word, comes back as one.
+    fn c_call(
+        &mut self,
+        t: &Term,
+        site: Option<&mut codegen::Target>,
+        fn_op: &Operand,
+        args: &Vec<Operand>,
+        dest: &Place,
+        dt: &Type,
+        dc: &Class,
+        target: i64,
+        pos: crate::syntax::source::Pos,
+    ) {
+        // A variadic function's arguments after the named ones.
+        let mut nfixed = -1i64;
+        if let Some(tg) = site {
+            let decl = crate::types::collect::fn_decl(tg.def);
+            if decl.variadic {
+                nfixed = decl.params.len() as i64;
+            }
+        }
+        if self.fg.size(dt) > 8 {
+            self.failf(`${self.mf.name}: a C function's result of ${dt}`.to_string());
+            return;
+        }
+        let v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, 0);
+        v.aux = ssa::Aux::Call(t, site);
+        v.pos = pos;
+        if fn_op.is_copy() {
+            let ft = self.op_type(fn_op);
+            let fc = self.class(ft);
+            let (w, _) = self.operand(fn_op, &fc);
+            v.add_arg(w);
+        }
+        let mut i = 0;
+        while i < args.len() {
+            let w = self.c_arg(&args[i], nfixed >= 0 && i as i64 >= nfixed);
+            v.add_arg(w);
+            i += 1;
+        }
+        let m = self.mem();
+        v.add_arg(m);
+        self.cur.unwrap().add(v);
+        let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, v);
+        self.set_var(0, m2);
+        if target < 0 || dt.kind == types::K_NEVER {
+            self.finish_exit(ssa::B_EXIT, m2);
+            return;
+        }
+        if dc.kind == C_ONE {
+            let w = self.value1(ssa::OP_SELECT, dc.t0, 0, v);
+            self.barrier(dest);
+            self.assign_words(dest, dc, w, None);
+            self.barrier(dest);
+        } else if dc.kind == C_MEM {
+            self.words_to(dest, dt, v, 1);
+        }
+        self.finish_plain(self.blocks[target as usize]);
+    }
+
+    /// A C argument as a word: an integer extended to 64 bits (as its
+    /// signedness), a float as is (a variadic one a double, C's default
+    /// promotion), something else of 1, 2, 4 or 8 bytes as an integer.
+    fn c_arg(&mut self, a: &Operand, variadic: bool) -> &mut Value {
+        let at = self.op_type(a);
+        let c = self.class(at);
+        if c.kind == C_ONE {
+            let (w, _) = self.operand(a, &c);
+            if ssa::is_float(c.t0) {
+                if variadic && c.t0 == ssa::T_F32 {
+                    return self.value1(ssa::OP_FCONV, ssa::T_F64, 0, w);
+                }
+                return w;
+            }
+            let s = ty_bytes(c.t0);
+            if s < 8 {
+                return self.int_conv(w, is_signed(at), s, ssa::T_I64);
+            }
+            return w;
+        }
+        let size = self.fg.size(at);
+        if c.kind == C_NONE {
+            return self.cnst(ssa::T_I64, 0);
+        }
+        if c.kind == C_MEM && (size == 1 || size == 2 || size == 4 || size == 8) {
+            if a.is_copy() {
+                let (p, _, _) = self.addr(a.place());
+                let w = self.load(int_ty(size), p);
+                if size < 8 {
+                    return self.int_conv(w, false, size, ssa::T_I64);
+                }
+                return w;
+            }
+            let k = a.constant().kind;
+            if k == mir::C_ZERO || k == mir::C_UNIT {
+                return self.cnst(ssa::T_I64, 0);
+            }
+        }
+        self.failf(`${self.mf.name}: unsupported C argument type ${at}`.to_string());
+        self.cnst(ssa::T_I64, 0)
     }
 
     /// Intrinsics that only compute a value, as operations (false: not one
