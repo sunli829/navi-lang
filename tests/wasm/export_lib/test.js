@@ -55,6 +55,28 @@ try {
   eq(m.moved({ x: 1, y: 2, tags: [] }, 1), { label: null, tags: [], x: 2, y: 2 }, "a missing Option");
   eq(m.line(2), [{ label: null, tags: [], x: 0, y: 0 }, { label: null, tags: [], x: 1, y: 0 }], "a Vec of serde data");
   throws(() => m.moved({ x: "no" }, 1), TypeError, "p:", "serde's error names the parameter");
+  const c = new m.Counter(5);
+  eq(c instanceof m.Counter, true, "an instance");
+  eq(c.incr(), 6, "a method");
+  c.step = 10;
+  eq(c.incr(), 16, "a setter");
+  eq(c.value, 16, "a getter");
+  const s = c.snapshot();
+  eq(s instanceof m.Counter && s !== c, true, "self by value: a copy");
+  c.incr();
+  eq([c.value, s.value], [26, 16], "the copy is apart");
+  eq(m.Counter.from_pair(2, 3).value, 5, "a static function");
+  eq(m.total([c, s]), 42, "instances in a Vec");
+  m.bump(c, 4);
+  eq(c.value, 30, "&mut of an instance is the object itself");
+  const a = m.shared();
+  a.incr();
+  eq(m.shared().value, 101, "&mut returned: the same object");
+  eq(c.hidden, undefined, "private functions are not methods");
+  c.free();
+  c.free();
+  throws(() => c.incr(), Error, "the Counter was freed", "using a freed instance");
+  throws(() => m.bump({}, 1), TypeError, "c: expected a Counter", "not an instance");
   log("ok");
   __exit(0);
 } catch (e) {

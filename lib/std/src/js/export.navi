@@ -1,26 +1,40 @@
 //! `#[wasm_export]` (docs/wasm-bindgen.md): an attribute macro (std's own,
-//! built for the host like serde's derives) that makes a function of a
-//! library built for js-wasm32 callable from JS.
+//! built for the host like serde's derives) that makes a function, a struct
+//! or an impl block of a library built for js-wasm32 callable from JS; and
+//! `#[derive(ToJs, FromJs)]`, conversions through serde.
 
 use crate::{
     macros::{
-        Attr, AttrValue, Code, Error, Ident, Item, Receiver, TypeInfo, TypeKind, TypeRef, quote,
+        Attr, AttrValue, Code, Error, FnInfo, Ident, ImplInfo, Item, Receiver, TypeInfo, TypeKind,
+        TypeRef, quote,
     },
     string::{String, ToString},
     vec::Vec,
 };
 
-/// Exports a function to JS (on js-wasm32; elsewhere it adds nothing):
-/// the module's generated JS (`navi build --target js-wasm32` writes
-/// `<name>.js` and `<name>.d.ts` next to `<name>.wasm`) exports a function
-/// of the same name that converts its arguments ([`FromJs`]) and its result
-/// ([`ToJs`]); a result `Err` throws an `Error` with its message.
+/// Exports to JS (on js-wasm32; elsewhere it adds nothing) a function, a
+/// struct (a JS class) or the `pub` functions of an `impl` block (the
+/// class's methods). The module's generated JS (`navi build --target
+/// js-wasm32` writes `<name>.js` and `<name>.d.ts` next to `<name>.wasm`)
+/// exports them converting arguments ([`FromJs`]) and results ([`ToJs`]); a
+/// result `Err` throws an `Error` with its message.
+///
+/// On a function:
 ///
 /// - `#[wasm_export(js_name = "name")]` names it differently in JS.
 /// - `#[wasm_export(start)]` runs it when the module starts (it takes no
 ///   arguments) instead of exporting it.
 ///
-/// The function is `pub`, not generic, not `unsafe` and not a method.
+/// A function is `pub`, not generic and not `unsafe`.
+///
+/// On a struct, JS gets a class of its name whose instances are its
+/// objects, kept for JS until the instance's `free()` or until JS collects
+/// it. On the struct's `impl` block each `pub` function is a method
+/// (taking `self`, `&self` or `&mut self`) or a static function of the
+/// class; `#[js(constructor)]` makes one the class's constructor,
+/// `#[js(getter)]` and `#[js(setter)]` (on `set_x`) a property, and
+/// `#[js(js_name = "name")]` renames one. Returning `&mut T` (or `&T`) of a
+/// class gives JS the object itself; returning `T` a copy.
 ///
 /// ```navi
 /// use std::js::wasm_export;
@@ -29,16 +43,41 @@ use crate::{
 /// pub fn greet(name: &str) -> String {
 ///     `hello, ${name}`.to_string()
 /// }
+///
+/// #[wasm_export]
+/// pub struct Counter {
+///     n: i64,
+/// }
+///
+/// #[wasm_export]
+/// impl Counter {
+///     #[js(constructor)]
+///     pub fn new(start: i64) -> Counter {
+///         Counter { n: start }
+///     }
+///     pub fn incr(&mut self) -> i64 {
+///         self.n += 1;
+///         self.n
+///     }
+/// }
 /// ```
 ///
 /// [`FromJs`]: crate::js::FromJs
 /// [`ToJs`]: crate::js::ToJs
-#[attr_macro(wasm_export)]
+#[attr_macro(wasm_export, attrs = [js])]
 pub fn wasm_export(a: &Attr, it: &Item) -> Result<Code, Error> {
-    let f = match it {
-        Item::Fn(f) => f,
-        _ => return Err(Error::at(a, "#[wasm_export] goes on a function")),
-    };
+    match it {
+        Item::Fn(f) => export_fn(a, f),
+        Item::Type(t) => export_class(a, t),
+        Item::Impl(im) => export_impl(a, im),
+        _ => Err(Error::at(
+            a,
+            "#[wasm_export] goes on a function, a struct or an impl block",
+        )),
+    }
+}
+
+fn export_fn(a: &Attr, f: &FnInfo) -> Result<Code, Error> {
     let mut js_name = f.name().to_string();
     let mut start = false;
     for g in a.args.iter() {
@@ -58,15 +97,7 @@ pub fn wasm_export(a: &Attr, it: &Item) -> Result<Code, Error> {
             }
         }
     }
-    if f.generics().params.len() > 0 {
-        return Err(Error::at(f, "a #[wasm_export] function is not generic"));
-    }
-    if f.is_unsafe() {
-        return Err(Error::at(f, "a #[wasm_export] function is not unsafe"));
-    }
-    if f.receiver() != Receiver::None {
-        return Err(Error::at(f, "#[wasm_export] goes on a free function"));
-    }
+    check_fn(f)?;
     if !start && !f.vis().starts_with("pub") {
         return Err(Error::at(f, "a #[wasm_export] function is pub"));
     }
@@ -79,41 +110,9 @@ pub fn wasm_export(a: &Attr, it: &Item) -> Result<Code, Error> {
     let name = f.name().to_string();
     let wrapper = Ident::with_pos(`__wasm_export_${name}`.to_string().as_str(), a.pos);
     let reg = Ident::with_pos(`__WASM_EXPORT_${name}`.to_string().as_str(), a.pos);
-    let mut lets: Vec<Code> = Vec::new();
-    let mut args: Vec<Code> = Vec::new();
-    let mut js_params: Vec<String> = Vec::new();
-    let mut ts_params: Vec<String> = Vec::new();
-    for p in f.params().iter() {
-        let id = p.ident();
-        let pname = match p.name() {
-            Some(n) => n.to_string(),
-            None => `arg${p.index()}`.to_string(),
-        };
-        let (owned, how) = owned_type(p.ty());
-        let i = p.index();
-        lets.push(quote`let mut ${id}: ${owned} = ::std::js::arg(&args, ${i}, ${pname})?;`);
-        let r = Code::from_text(how);
-        args.push(quote`${r}${id},`);
-        js_params.push(pname.clone());
-        ts_params.push(`${pname}: ${ts_type(p.ty())}`.to_string());
-    }
-    let path = f.path();
-    let is_result = match f.ret() {
-        Some(t) => t.last_name() == Some("Result"),
-        None => false,
-    };
-    let body = if is_result {
-        quote`match ${path}(${args}) {
-            ::std::result::Result::Ok(v) => ::std::result::Result::Ok(::std::js::ToJs::to_js(&v)),
-            ::std::result::Result::Err(e) => ::std::result::Result::Err(::std::js::JsError::new(::std::string::ToString::to_string(&e).as_str())),
-        }`
-    } else {
-        quote`let r = ${path}(${args}); ::std::result::Result::Ok(::std::js::ToJs::to_js(&r))`
-    };
-    let ret_ts = match f.ret() {
-        Some(t) => ts_type(t),
-        None => "void".to_string(),
-    };
+    let ps = params(f, 0, "");
+    let lets = ps.lets;
+    let body = result_code(f, f.path(), ps.args);
     let mut out = quote`
         #[cfg(target_os = "js")]
         fn ${wrapper}(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
@@ -126,30 +125,398 @@ pub fn wasm_export(a: &Attr, it: &Item) -> Result<Code, Error> {
         static ${reg}: ::std::js::Export = ::std::js::Export { name: ${js_name}, start: ${start}, call: ${wrapper} };
     `;
     if !start {
-        let ps = js_params.join(", ");
-        let js = `export function ${js_name}(${ps}) {\n  return __call(${quote_js(js_name.as_str())}, [${ps}]);\n}\n`.to_string();
-        let mut doc = String::new();
-        if let Some(d) = f.doc() {
-            doc.push_str("/**\n");
-            for l in d.lines() {
-                doc.push_str(` * ${l.trim()}\n`.to_string().as_str());
-            }
-            doc.push_str(" */\n");
-        }
-        let ts =
-            `${doc}export function ${js_name}(${ts_params.join(", ")}): ${ret_ts};\n`.to_string();
-        let js_static = Ident::with_pos(`__WASM_JS_${name}`.to_string().as_str(), a.pos);
-        let ts_static = Ident::with_pos(`__WASM_DTS_${name}`.to_string().as_str(), a.pos);
-        out.push(&quote`
-            #[cfg(target_os = "js")]
-            #[link_section = "navi.js"]
-            static ${js_static}: &str = ${js};
-            #[cfg(target_os = "js")]
-            #[link_section = "navi.d.ts"]
-            static ${ts_static}: &str = ${ts};
-        `);
+        let jp = ps.js.join(", ");
+        let js = `export function ${js_name}(${jp}) {\n  return __call(${quote_js(js_name.as_str())}, [${jp}]);\n}\n`.to_string();
+        let ts = `${doc_comment(f.doc(), "")}export function ${js_name}(${ps.ts.join(", ")}): ${ret_ts(f, "")};\n`.to_string();
+        out.push(&sections(name.as_str(), a.pos, js, ts));
     }
     Ok(out)
+}
+
+// A struct: a JS class whose instances hold its objects by handle
+// (std::js::Class).
+fn export_class(a: &Attr, t: &TypeInfo) -> Result<Code, Error> {
+    if t.is_enum() {
+        return Err(Error::at(
+            t,
+            "#[wasm_export] goes on a struct (enums are not classes)",
+        ));
+    }
+    if t.generics().params.len() > 0 {
+        return Err(Error::at(t, "a #[wasm_export] struct is not generic"));
+    }
+    if !t.vis().starts_with("pub") {
+        return Err(Error::at(t, "a #[wasm_export] struct is pub"));
+    }
+    if a.args.len() > 0 {
+        return Err(Error::at(
+            &a.args[0],
+            "#[wasm_export] on a struct takes no arguments",
+        ));
+    }
+    let name = t.name();
+    let cname = name.to_string();
+    let table = Ident::with_pos(`__WASM_CLASS_${cname}`.to_string().as_str(), a.pos);
+    let free = Ident::with_pos(`__wasm_free_${cname}`.to_string().as_str(), a.pos);
+    let reg = Ident::with_pos(`__WASM_EXPORT_${cname}__free`.to_string().as_str(), a.pos);
+    let free_name = `${cname}.__free`.to_string();
+    let mut out = quote`
+        #[cfg(target_os = "js")]
+        static ${table}: ::std::js::Handles<${name}> = ::std::js::Handles::new();
+        #[cfg(target_os = "js")]
+        impl ::std::js::Class for ${name} {
+            fn class_name() -> &str { ${cname} }
+            fn handles() -> &::std::js::Handles<${name}> { &${table} }
+        }
+        #[cfg(target_os = "js")]
+        impl ::std::js::ToJs for ${name} {
+            fn to_js(&self) -> ::std::js::Value {
+                let mut copy = *self;
+                ::std::js::class_to_js(&mut copy)
+            }
+            fn ref_to_js(x: &${name}) -> ::std::js::Value {
+                ::std::js::class_to_js(unsafe { &mut *(x as *const ${name} as *mut ${name}) })
+            }
+        }
+        #[cfg(target_os = "js")]
+        impl ::std::js::FromJs for ${name} {
+            fn from_js(v: ::std::js::Value) -> ::std::result::Result<${name}, ::std::js::JsError> {
+                let x = ::std::js::class_from_js::<${name}>(&v)?;
+                ::std::result::Result::Ok(*x)
+            }
+            fn ref_from_js(v: ::std::js::Value) -> ::std::result::Result<&mut ${name}, ::std::js::JsError> {
+                ::std::js::class_from_js::<${name}>(&v)
+            }
+        }
+        #[cfg(target_os = "js")]
+        fn ${free}(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
+            ::std::js::free_class::<${name}>(args)
+        }
+        #[cfg(target_os = "js")]
+        #[register(::std::js::EXPORTS)]
+        static ${reg}: ::std::js::Export = ::std::js::Export { name: ${free_name}, start: false, call: ${free} };
+    `;
+    let q = quote_js(cname.as_str());
+    let js = `export class ${cname} {\n  constructor(...args) {\n    return __construct(${q}, args);\n  }\n  free() {\n    __free(this, ${q});\n  }\n}\n__class(${q}, ${cname});\n`.to_string();
+    let ts = `${doc_comment(t.doc(), "")}export class ${cname} {\n  constructor(...args: any[]);\n  /** Frees the object now (else when JS collects the instance); using it after throws. */\n  free(): void;\n}\n`.to_string();
+    out.push(&sections(cname.as_str(), a.pos, js, ts));
+    Ok(out)
+}
+
+// What #[js(...)] says of a function of an impl block.
+struct JsFn {
+    constructor: bool,
+    getter: bool,
+    setter: bool,
+    js_name: Option<String>,
+}
+
+fn js_attrs(f: &FnInfo) -> Result<JsFn, Error> {
+    let mut j = JsFn {
+        constructor: false,
+        getter: false,
+        setter: false,
+        js_name: None,
+    };
+    for at in f.attrs().iter() {
+        if at.name != "js" {
+            continue;
+        }
+        for g in at.args.iter() {
+            match g.key.as_str() {
+                "constructor" => j.constructor = true,
+                "getter" => j.getter = true,
+                "setter" => j.setter = true,
+                "js_name" => match &g.value {
+                    Some(AttrValue::Str(s, _)) => j.js_name = Some(s.clone()),
+                    _ => return Err(Error::at(g, "js_name takes a string: js_name = \"name\"")),
+                },
+                _ => {
+                    return Err(Error::at(
+                        g,
+                        `unknown argument ${g.key} in #[js] (constructor, getter, setter, js_name = "...")`
+                            .to_string()
+                            .as_str(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(j)
+}
+
+// An impl block of an exported struct: its pub functions as the class's
+// methods, properties, static functions and constructor.
+fn export_impl(a: &Attr, im: &ImplInfo) -> Result<Code, Error> {
+    if im.trait_path().is_some() {
+        return Err(Error::at(
+            im,
+            "#[wasm_export] goes on an inherent impl block (not a trait's)",
+        ));
+    }
+    if im.generics().params.len() > 0 {
+        return Err(Error::at(im, "a #[wasm_export] impl block is not generic"));
+    }
+    let ty = im.self_ty();
+    let class = match ty.kind() {
+        TypeKind::Path(segs) => {
+            if segs.len() == 0 || segs[segs.len() - 1].args.len() > 0 {
+                return Err(Error::at(
+                    ty,
+                    "#[wasm_export] goes on the impl block of a struct",
+                ));
+            }
+            segs[segs.len() - 1].name.clone()
+        }
+        _ => {
+            return Err(Error::at(
+                ty,
+                "#[wasm_export] goes on the impl block of a struct",
+            ));
+        }
+    };
+    let q = quote_js(class.as_str());
+    let mut out = Code::new();
+    for f in im.items().iter() {
+        if !f.vis().starts_with("pub") {
+            continue;
+        }
+        check_fn(f)?;
+        let j = js_attrs(f)?;
+        let fname = f.name().to_string();
+        let mut js_name = match &j.js_name {
+            Some(n) => n.clone(),
+            None => fname.clone(),
+        };
+        if j.setter && j.js_name.is_none() && fname.starts_with("set_") {
+            js_name = fname[4..].to_string();
+        }
+        let has_self = f.receiver() != Receiver::None;
+        if j.constructor && has_self {
+            return Err(Error::at(f, "a #[js(constructor)] function takes no self"));
+        }
+        if (j.getter || j.setter) && !has_self {
+            return Err(Error::at(
+                f,
+                "a #[js(getter)] or #[js(setter)] function takes self",
+            ));
+        }
+        let export = if j.constructor {
+            `${class}.constructor`.to_string()
+        } else if j.setter {
+            `${class}.set:${js_name}`.to_string()
+        } else {
+            `${class}.${js_name}`.to_string()
+        };
+        let key = `${class}__${fname}`.to_string();
+        let wrapper = Ident::with_pos(`__wasm_method_${key}`.to_string().as_str(), a.pos);
+        let reg = Ident::with_pos(`__WASM_EXPORT_${key}`.to_string().as_str(), a.pos);
+        let first = if has_self { 1 } else { 0 };
+        let ps = params(f, first, class.as_str());
+        let mut lets = ps.lets;
+        let mut args = ps.args;
+        if has_self {
+            let t = ty;
+            lets.insert(
+                0,
+                quote`let this: &mut ${t} = ::std::js::this_arg::<${t}>(&args)?;`,
+            );
+            let recv = if f.receiver() == Receiver::Value {
+                quote`*this,`
+            } else {
+                quote`this,`
+            };
+            args.insert(0, recv);
+        }
+        let body = result_code(f, f.path(), args);
+        out.push(&quote`
+            #[cfg(target_os = "js")]
+            fn ${wrapper}(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
+                let _ = &args;
+                ${lets}
+                ${body}
+            }
+            #[cfg(target_os = "js")]
+            #[register(::std::js::EXPORTS)]
+            static ${reg}: ::std::js::Export = ::std::js::Export { name: ${export}, start: false, call: ${wrapper} };
+        `);
+        let jp = ps.js.join(", ");
+        let call_args = if has_self {
+            if jp.len() > 0 {
+                `this, ${jp}`.to_string()
+            } else {
+                "this".to_string()
+            }
+        } else {
+            jp.clone()
+        };
+        let qe = quote_js(export.as_str());
+        let qn = quote_js(js_name.as_str());
+        let ret = ret_ts(f, class.as_str());
+        let doc = doc_comment(f.doc(), "  ");
+        let (js, ts) = if j.constructor {
+            // (The class's constructor calls it: __construct.)
+            (String::new(), String::new())
+        } else if j.getter {
+            (
+                `__getter(${q}, ${qn}, function () {\n  return __call(${qe}, [this]);\n});\n`
+                    .to_string(),
+                `export interface ${class} {\n${doc}  ${js_name}: ${ret};\n}\n`.to_string(),
+            )
+        } else if j.setter {
+            (
+                `__setter(${q}, ${qn}, function (${jp}) {\n  __call(${qe}, [${call_args}]);\n});\n`
+                    .to_string(),
+                `export interface ${class} {\n${doc}  ${js_name}: ${ps.ts_types.join("")};\n}\n`
+                    .to_string(),
+            )
+        } else if has_self {
+            (
+                `__method(${q}, ${qn}, function (${jp}) {\n  return __call(${qe}, [${call_args}]);\n});\n`.to_string(),
+                `export interface ${class} {\n${doc}  ${js_name}(${ps.ts.join(", ")}): ${ret};\n}\n`.to_string(),
+            )
+        } else {
+            (
+                `__static(${q}, ${qn}, function (${jp}) {\n  return __call(${qe}, [${call_args}]);\n});\n`.to_string(),
+                `export namespace ${class} {\n${doc}  function ${js_name}(${ps.ts.join(", ")}): ${ret};\n}\n`.to_string(),
+            )
+        };
+        if js.len() > 0 {
+            out.push(&sections(key.as_str(), a.pos, js, ts));
+        }
+    }
+    Ok(out)
+}
+
+fn check_fn(f: &FnInfo) -> Result<(), Error> {
+    if f.generics().params.len() > 0 {
+        return Err(Error::at(f, "a #[wasm_export] function is not generic"));
+    }
+    if f.is_unsafe() {
+        return Err(Error::at(f, "a #[wasm_export] function is not unsafe"));
+    }
+    Ok(())
+}
+
+// A function's parameters (JS's arguments from first on): their
+// conversions, the arguments passed, their JS names and TypeScript.
+struct Params {
+    lets: Vec<Code>,
+    args: Vec<Code>,
+    js: Vec<String>,
+    ts: Vec<String>,
+    ts_types: Vec<String>,
+}
+
+fn params(f: &FnInfo, first: usize, class: &str) -> Params {
+    let mut ps = Params {
+        lets: Vec::new(),
+        args: Vec::new(),
+        js: Vec::new(),
+        ts: Vec::new(),
+        ts_types: Vec::new(),
+    };
+    for p in f.params().iter() {
+        let id = p.ident();
+        let pname = match p.name() {
+            Some(n) => n.to_string(),
+            None => `arg${p.index()}`.to_string(),
+        };
+        let i = p.index() + first;
+        let t = p.ty();
+        // &str and &[T]: a String or a Vec passed by reference; another &T
+        // or &mut T: FromJs::ref_from_js (an exported class's object
+        // itself).
+        match t.kind() {
+            TypeKind::Ref(m, inner) => {
+                let how = Code::from_text(if *m { "&mut " } else { "&" });
+                match inner.kind() {
+                    TypeKind::Slice(e) => {
+                        let e = *e;
+                        ps.lets.push(quote`let mut ${id}: ::std::vec::Vec<${e}> = ::std::js::arg(&args, ${i}, ${pname})?;`);
+                        ps.args.push(quote`${how}${id},`);
+                    }
+                    _ => {
+                        let x = *inner;
+                        if inner.is("str") {
+                            ps.lets.push(quote`let mut ${id}: ::std::string::String = ::std::js::arg(&args, ${i}, ${pname})?;`);
+                            ps.args.push(quote`${how}${id},`);
+                        } else {
+                            ps.lets.push(quote`let ${id}: &mut ${x} = ::std::js::arg_ref::<${x}>(&args, ${i}, ${pname})?;`);
+                            ps.args.push(quote`${id},`);
+                        }
+                    }
+                }
+            }
+            _ => {
+                ps.lets
+                    .push(quote`let ${id}: ${t} = ::std::js::arg(&args, ${i}, ${pname})?;`);
+                ps.args.push(quote`${id},`);
+            }
+        }
+        let tt = ts_type(t, class);
+        ps.js.push(pname.clone());
+        ps.ts.push(`${pname}: ${tt}`.to_string());
+        ps.ts_types.push(tt);
+    }
+    ps
+}
+
+// The wrapper's result: the call converted (a Result's Err an error, a
+// reference through ToJs::ref_to_js).
+fn result_code(f: &FnInfo, path: Code, args: Vec<Code>) -> Code {
+    let ret = f.ret();
+    let is_result = match ret {
+        Some(t) => t.last_name() == Some("Result"),
+        None => false,
+    };
+    if is_result {
+        return quote`match ${path}(${args}) {
+            ::std::result::Result::Ok(v) => ::std::result::Result::Ok(::std::js::ToJs::to_js(&v)),
+            ::std::result::Result::Err(e) => ::std::result::Result::Err(::std::js::JsError::new(::std::string::ToString::to_string(&e).as_str())),
+        }`;
+    }
+    if let Some(t) = ret {
+        if let TypeKind::Ref(_, inner) = t.kind() {
+            let x = *inner;
+            return quote`let r = ${path}(${args}); ::std::result::Result::Ok(<${x} as ::std::js::ToJs>::ref_to_js(r))`;
+        }
+    }
+    quote`let r = ${path}(${args}); ::std::result::Result::Ok(::std::js::ToJs::to_js(&r))`
+}
+
+// The JS and TypeScript of an export: statics in the module's custom
+// sections navi.js and navi.d.ts.
+fn sections(key: &str, pos: i32, js: String, ts: String) -> Code {
+    let js_static = Ident::with_pos(`__WASM_JS_${key}`.to_string().as_str(), pos);
+    let ts_static = Ident::with_pos(`__WASM_DTS_${key}`.to_string().as_str(), pos);
+    quote`
+        #[cfg(target_os = "js")]
+        #[link_section = "navi.js"]
+        static ${js_static}: &str = ${js};
+        #[cfg(target_os = "js")]
+        #[link_section = "navi.d.ts"]
+        static ${ts_static}: &str = ${ts};
+    `
+}
+
+fn doc_comment(d: Option<String>, indent: &str) -> String {
+    let mut out = String::new();
+    if let Some(d) = d {
+        out.push_str(`${indent}/**\n`.to_string().as_str());
+        for l in d.lines() {
+            out.push_str(`${indent} * ${l.trim()}\n`.to_string().as_str());
+        }
+        out.push_str(`${indent} */\n`.to_string().as_str());
+    }
+    out
+}
+
+fn ret_ts(f: &FnInfo, class: &str) -> String {
+    match f.ret() {
+        Some(t) => ts_type(t, class),
+        None => "void".to_string(),
+    }
 }
 
 /// `#[derive(ToJs)]`: the type converts to JS through serde
@@ -180,41 +547,16 @@ pub fn from_js_derive(t: &TypeInfo) -> Result<Code, Error> {
     Ok(c)
 }
 
-// The type a parameter's value is converted to, and what is passed: &str
-// is a String passed by reference, &[T] a Vec<T>, &T a T.
-fn owned_type(t: &TypeRef) -> (Code, &str) {
+// A type's TypeScript type, from its syntax (class: the name of the class
+// whose impl block it is in, for Self; any if unknown).
+fn ts_type(t: &TypeRef, class: &str) -> String {
     match t.kind() {
-        TypeKind::Ref(m, inner) => {
-            let how = if *m { "&mut " } else { "&" };
-            let owned = match inner.kind() {
-                TypeKind::Slice(e) => {
-                    let e = *e;
-                    quote`::std::vec::Vec<${e}>`
-                }
-                _ => {
-                    if inner.is("str") {
-                        quote`::std::string::String`
-                    } else {
-                        let i = *inner;
-                        quote`${i}`
-                    }
-                }
-            };
-            (owned, how)
-        }
-        _ => (quote`${t}`, ""),
-    }
-}
-
-// A type's TypeScript type, from its syntax (any if unknown).
-fn ts_type(t: &TypeRef) -> String {
-    match t.kind() {
-        TypeKind::Ref(_, inner) => ts_type(*inner),
+        TypeKind::Ref(_, inner) => ts_type(*inner, class),
         TypeKind::Slice(e) => {
             if e.is("u8") {
                 "Uint8Array".to_string()
             } else {
-                `${ts_type(*e)}[]`.to_string()
+                `${ts_type(*e, class)}[]`.to_string()
             }
         }
         TypeKind::Tuple(ts) => {
@@ -237,13 +579,30 @@ fn ts_type(t: &TypeRef) -> String {
                     if args[0].is("u8") {
                         "Uint8Array".to_string()
                     } else {
-                        `${ts_type(&args[0])}[]`.to_string()
+                        `${ts_type(&args[0], class)}[]`.to_string()
                     }
                 }
-                "Option" if args.len() == 1 => `${ts_type(&args[0])} | undefined`.to_string(),
-                "Result" if args.len() >= 1 => ts_type(&args[0]),
-                "HashMap" if args.len() == 2 => `Record<string, ${ts_type(&args[1])}>`.to_string(),
-                _ => "any".to_string(),
+                "Option" if args.len() == 1 => {
+                    `${ts_type(&args[0], class)} | undefined`.to_string()
+                }
+                "Result" if args.len() >= 1 => ts_type(&args[0], class),
+                "HashMap" if args.len() == 2 => {
+                    `Record<string, ${ts_type(&args[1], class)}>`.to_string()
+                }
+                "Self" => {
+                    if class.len() > 0 {
+                        class.to_string()
+                    } else {
+                        "any".to_string()
+                    }
+                }
+                _ => {
+                    if class.len() > 0 && n == class {
+                        class.to_string()
+                    } else {
+                        "any".to_string()
+                    }
+                }
             }
         }
         _ => "any".to_string(),

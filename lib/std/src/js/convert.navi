@@ -58,6 +58,13 @@ impl fmt::Display for JsError {
 pub trait ToJs {
     fn to_js(&self) -> Value;
 
+    /// What a reference to one is in JS (an exported function returns
+    /// `&T`): the value's (a copy), but an exported class's instance is the
+    /// object itself.
+    fn ref_to_js(x: &Self) -> Value {
+        x.to_js()
+    }
+
     /// A slice of them: an Array (bytes: a Uint8Array).
     fn slice_to_js(xs: &[Self]) -> Value {
         let a = global().get("Array").new(&[]);
@@ -71,6 +78,13 @@ pub trait ToJs {
 /// A JS value as a navi value, or an error if it is not one.
 pub trait FromJs {
     fn from_js(v: Value) -> Result<Self, JsError>;
+
+    /// A reference to one (an exported function takes `&T` or `&mut T`): to
+    /// a new value, but to an exported class's object itself.
+    fn ref_from_js(v: Value) -> Result<&mut Self, JsError> {
+        let mut x = Self::from_js(v)?;
+        Ok(&mut x)
+    }
 
     /// An Array (or a typed array) of them (bytes: also a Uint8Array).
     fn vec_from_js(v: Value) -> Result<Vec<Self>, JsError> {
@@ -542,6 +556,137 @@ fn to_json(v: &Value) -> Result<json::Value, JsError> {
         _ => Err(JsError::type_error(
             `expected data, got ${describe(v)}`.to_string().as_str(),
         )),
+    }
+}
+
+/// The objects of an exported class that JS holds (#[wasm_export] on a
+/// struct), by handle.
+#[doc(hidden)]
+pub struct Handles<T> {
+    items: Vec<Option<&mut T>>,
+    free: Vec<u32>,
+}
+
+impl<T> Handles<T> {
+    pub fn new() -> Handles<T> {
+        Handles {
+            items: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    /// Keeps x for JS: its handle.
+    pub fn add(&self, x: &mut T) -> u32 {
+        let mut items = self.items;
+        let mut free = self.free;
+        match free.pop() {
+            Some(h) => {
+                items[h as usize] = Some(x);
+                h
+            }
+            None => {
+                items.push(Some(x));
+                (items.len() - 1) as u32
+            }
+        }
+    }
+
+    /// The object of handle h, if JS has not freed it.
+    pub fn get(&self, h: u32) -> Option<&mut T> {
+        if (h as usize) < self.items.len() {
+            self.items[h as usize]
+        } else {
+            None
+        }
+    }
+
+    /// Forgets the object of handle h (JS freed it or collected it).
+    pub fn remove(&self, h: u32) {
+        let mut items = self.items;
+        let mut free = self.free;
+        if (h as usize) < items.len() && items[h as usize].is_some() {
+            items[h as usize] = None;
+            free.push(h);
+        }
+    }
+}
+
+/// A struct exported as a JS class (#[wasm_export] makes the impl).
+#[doc(hidden)]
+pub trait Class {
+    /// Its name in JS.
+    fn class_name() -> &str;
+    /// Its objects JS holds.
+    fn handles() -> &Handles<Self>;
+}
+
+/// The JS instance for x (kept for JS until freed).
+#[doc(hidden)]
+pub fn class_to_js<T: Class>(x: &mut T) -> Value {
+    let h = T::handles().add(x);
+    super::web::instance(T::class_name(), h)
+}
+
+/// The object a JS instance of class T stands for.
+#[doc(hidden)]
+pub fn class_from_js<T: Class>(v: &Value) -> Result<&mut T, JsError> {
+    let name = T::class_name();
+    if v.type_of() != Type::Object
+        || v.get("__navi_class").type_of() != Type::String
+        || v.get("__navi_class").string() != name
+    {
+        return Err(JsError::type_error(
+            `expected a ${name}, got ${describe(v)}`
+                .to_string()
+                .as_str(),
+        ));
+    }
+    let h = v.get("__navi_handle");
+    if h.type_of() != Type::Number {
+        return Err(JsError::new(`the ${name} was freed`.to_string().as_str()));
+    }
+    match T::handles().get(h.float() as u32) {
+        Some(x) => Ok(x),
+        None => Err(JsError::new(`the ${name} was freed`.to_string().as_str())),
+    }
+}
+
+/// `this` of a method call (the first argument the glue passes).
+#[doc(hidden)]
+pub fn this_arg<T: Class>(args: &Vec<Value>) -> Result<&mut T, JsError> {
+    let v = if args.len() > 0 {
+        args[0].clone()
+    } else {
+        Value::undefined()
+    };
+    class_from_js::<T>(&v)
+}
+
+/// Frees the handle the instance (args[0]) holds: the export a class's
+/// free() and its FinalizationRegistry call.
+#[doc(hidden)]
+pub fn free_class<T: Class>(args: Vec<Value>) -> Result<Value, JsError> {
+    if args.len() > 0 && args[0].type_of() == Type::Number {
+        T::handles().remove(args[0].float() as u32);
+    }
+    Ok(Value::undefined())
+}
+
+/// The `i`th argument JS gave as a reference (a parameter `&T`, `&mut T`):
+/// see [`FromJs::ref_from_js`].
+#[doc(hidden)]
+pub fn arg_ref<T: FromJs>(args: &Vec<Value>, i: usize, name: &str) -> Result<&mut T, JsError> {
+    let v = if i < args.len() {
+        args[i].clone()
+    } else {
+        Value::undefined()
+    };
+    match T::ref_from_js(v) {
+        Ok(x) => Ok(x),
+        Err(e) => Err(JsError {
+            msg: `${name}: ${e.msg}`.to_string(),
+            type_error: e.type_error,
+        }),
     }
 }
 

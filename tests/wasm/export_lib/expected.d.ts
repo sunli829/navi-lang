@@ -5,7 +5,34 @@ export default function init(
   input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module,
 ): Promise<void>;
 
+/**
+ * A counter (a JS class).
+ */
+export class Counter {
+  constructor(...args: any[]);
+  /** Frees the object now (else when JS collects the instance); using it after throws. */
+  free(): void;
+}
+export namespace Counter {
+  function from_pair(a: number, b: number): Counter;
+}
+export interface Counter {
+  /**
+   * Counts one step.
+   */
+  incr(): number;
+}
+export interface Counter {
+  step: number;
+}
+export interface Counter {
+  snapshot(): Counter;
+}
+export interface Counter {
+  value: number;
+}
 export function add(a: number, b: number): number;
+export function bump(c: any, by: number): void;
 export function countKeys(m: Record<string, number>): number;
 export function default_or(x: number | undefined): number;
 export function first_char(s: string): string | undefined;
@@ -18,7 +45,12 @@ export function line(n: number): any[];
 export function moved(p: any, dx: number): any;
 export function nothing(): void;
 export function reversed(bytes: Uint8Array): Uint8Array;
+/**
+ * The same counter each time.
+ */
+export function shared(): any;
 export function started(): number;
 export function sum(xs: number[]): number;
+export function total(cs: any[]): number;
 export function type_name(v: any): string;
 export function words(s: string): string[];
