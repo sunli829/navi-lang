@@ -243,7 +243,7 @@ Go 在 js/wasm 上只换了 `Transport.RoundTrip`（发一次请求、拿一次�
 
 测试直接在无头浏览器里跑，不依赖 Node：
 
-- **`navi test --target js-wasm32`**（`navi run` 同理）：
+- **`navi test --target js-wasm32`**（`navi run` 不支持 js-wasm32：模块由页面加载，用 `navi build` 生成）：
   1. 编出 wasm；
   2. 用 std 的 HTTP 服务端在本机的随机端口上提供 wasm、胶水 JS 和一个测试页；
   3. 启动无头 Chrome（`--headless=new`，找不到时报错并提示用 `NAVI_BROWSER` 指定）打开测试页；
