@@ -49,8 +49,13 @@ std 里让绿色线程停下、等别的事情的地方，最终都落在 `std::
 | `sched::wait` / `wait_ns` | `Condvar`、`Barrier` 等 |
 | `sched::join` | `JoinHandle::join` |
 | `netpoll::wait` / `op_wait` | TCP、TLS、`http::Client` |
+| `sync::Mutex::lock`、`RwLock::lock` / `read_lock` | 用户和第三方库拿的锁（见下） |
 
-不标的：`mutex_lock`（只在争用时才停，标上会让几乎所有用锁的代码，包括 `println`，都算作会阻塞）；运行时内部的锁和事件循环自己的等待。
+锁：
+
+- **公开的锁要标**：`std::sync::Mutex::lock`、`RwLock` 的 `lock` / `read_lock` 标 `#[effect(block)]`。用户和第三方库的代码可能拿着它们去阻塞（拿着锁 `sleep`、等请求），这时另一个要这把锁的导出调用只能等 JS 那边的事情，所以导出函数拿了这些锁就要求 `promise`。
+- **std 内部只做计算的锁不标**：stdout、env、rand、regex 的缓存、日志等，锁里只有同步的计算和同步的导入调用（`console.log`），从不拿着锁停下等外面的事情。js-wasm32 上只有一个线程、没有时间片抢占，持锁的线程在释放前不会让出；即使被 GC 暂停让出，它仍然可以运行，调度器在同一次 JS 调用里就让它释放了锁，导出调用不会因此回到 JS 还没完成。这些地方（约 20 个文件）改用一个 std 内部的、不标记的锁（`sync::Mutex` 的内部版本，只在 std 里用），`println` 这类不受影响。
+- 运行时内部的锁（`obj_lock` 等）和事件循环自己的等待不标。
 
 要先整理的两处（否则会误报）：
 
@@ -100,7 +105,7 @@ Go 在这种情况下以 `fatal error: all goroutines are asleep - deadlock!` �
 ## 分步计划
 
 1. **通用机制**：效果表、`#[effect]`/`#[forbid]`、MIR 上的分析和见证、报错；`noheap.navi` 改写成 `heap` 效果；std 里的 `#[noheap]`（约 28 处）全部改成 `#[forbid(heap)]`，`#[noheap]` 从编译器认识的属性里去掉（写它报未知属性）；检查的内容不变，报错信息加上调用链。测试：`tests/ui/noheap.navi` 改成 `#[forbid(heap)]`。（自举用的 v0.0.10 不认识 `#[forbid]`，按未知的函数属性忽略，所以 stage1 编 std 时不做这项检查，stage2 起照常检查。）
-2. **`block` 效果**：拆开 `recv`、`run_select` 的阻塞和非阻塞两条路；标上表里的源头；`#[wasm_export]` 给非 `promise` 包装函数生成 `#[forbid(block)]`。测试：`tests/derive/badjs` 加会阻塞的导出函数（直接、经过第三方 crate、经过 trait 方法）；`try_recv`、带 `default` 的 `select` 不报。
+2. **`block` 效果**：拆开 `recv`、`run_select` 的阻塞和非阻塞两条路；标上表里的源头和公开的 `Mutex`/`RwLock`；std 内部只做计算的锁换成内部的不标记的锁；`#[wasm_export]` 给非 `promise` 包装函数生成 `#[forbid(block)]`。测试：`tests/derive/badjs` 加会阻塞的导出函数（直接、经过第三方 crate、经过 trait 方法）；`try_recv`、带 `default` 的 `select` 不报。
 3. **库的摘要**：效果集合存进单独编译的库的摘要；测试：阻塞发生在单独编译的依赖里，开关构建缓存各一次。
 4. **运行时报错**：等待原因、报告函数、放弃的调用、新的事件处理 G；测试：`tests/wasm/export_lib` 里经过函数指针阻塞的导出函数，报错信息和之后的调用。
 
