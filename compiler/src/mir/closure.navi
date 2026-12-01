@@ -142,8 +142,6 @@ impl Builder {
         );
     }
 
-    /// Lowers a template string: each hole becomes a closure that formats
-    /// the (already evaluated) value; the pieces form fmt::Arguments.
     /// A temporary holding the fmt::Spec of a template hole's format.
     fn spec_value(&mut self, sp: &Spec) -> Place {
         let spec_ty = self.p.std_type(&["fmt", "Spec"]);
@@ -167,6 +165,11 @@ impl Builder {
         v
     }
 
+    /// Lowers a template string: each hole's value is evaluated into a
+    /// local and becomes a closure that formats it through its address; the
+    /// pieces, in a local array, form fmt::Arguments. Escape analysis
+    /// decides whether the values and the array need heap cells (they do
+    /// when the Arguments outlive the frame).
     pub fn template(&mut self, x: &Expr, parts: &Vec<&TemplatePart>, pos: Pos, dest: Place) {
         let _ = x;
         let args_def = self.info.lang_def("Arguments").unwrap();
@@ -201,13 +204,16 @@ impl Builder {
             };
             let vt = self.type_of(px);
             let rvt = self.ctx().reference(true, vt);
-            let cell = self.new_local(rvt, "");
-            self.fn_.locals[cell].boxed = true;
-            self.emit(Stmt::Box {
-                local: cell,
-                ty: vt,
-            });
-            self.expr_into(px, local_place(cell).deref());
+            let v = self.temp(vt);
+            self.expr_into(px, v.clone());
+            let vr = self.temp(rvt);
+            self.assign(
+                vr.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: v,
+                },
+            );
             let sp = parse_spec(part.spec.as_str());
             let rf = self.ctx().reference(true, fmtr_ty);
             let mut fps = Vec::new();
@@ -216,7 +222,7 @@ impl Builder {
             let f = self.fmt_closure(vt, sp.trait_name.as_str(), res_ty, fmtr_ty);
             let cv = self.temp(fn_ty);
             let mut cops = Vec::new();
-            cops.push((copy(local_place(cell)), rvt));
+            cops.push((copy(vr), rvt));
             self.make_closure(f, fn_ty, cops, cv.clone());
             let sv = self.spec_value(&sp);
             let pv = self.temp(piece_ty);
@@ -228,16 +234,16 @@ impl Builder {
         }
         let n = pieces.len() as i64;
         let arr_ty = self.ctx().array(piece_ty, n);
-        let rat = self.ctx().reference(true, arr_ty);
-        let arr = self.new_local(rat, "");
-        self.fn_.locals[arr].boxed = true;
-        self.emit(Stmt::Box {
-            local: arr,
-            ty: arr_ty,
-        });
+        let arr = self.temp(arr_ty);
+        self.assign(arr.clone(), aggregate(AGG_ARRAY, arr_ty, 0, pieces));
+        let rat = self.ctx().reference(false, arr_ty);
+        let ar = self.temp(rat);
         self.assign(
-            local_place(arr).deref(),
-            aggregate(AGG_ARRAY, arr_ty, 0, pieces),
+            ar.clone(),
+            Rvalue::Ref {
+                is_mut: false,
+                place: arr,
+            },
         );
         let st = self.ctx().slice(piece_ty);
         let slice_ty = self.ctx().reference(false, st);
@@ -245,7 +251,7 @@ impl Builder {
         self.assign(
             sl.clone(),
             Rvalue::Unsize {
-                x: copy(local_place(arr)),
+                x: copy(ar),
                 len: n,
                 to: slice_ty,
             },
@@ -700,12 +706,7 @@ impl Builder {
             let res_ty = self.type_of(mc);
             let args = self.method_args(mc);
             let rrt = self.ctx().reference(true, res_ty);
-            let slot = self.new_local(rrt, "");
-            self.fn_.locals[slot].boxed = true;
-            self.emit(Stmt::Box {
-                local: slot,
-                ty: res_ty,
-            });
+            let slot = self.temp(res_ty);
             let mut chan_ptr = self.temp(ptr_u8);
             self.assign(
                 chan_ptr.clone(),
@@ -763,12 +764,20 @@ impl Builder {
             }
             let mut c: Place = local_place(0);
             if mname == "recv" {
+                let slot_ref = self.temp(rrt);
+                self.assign(
+                    slot_ref.clone(),
+                    Rvalue::Ref {
+                        is_mut: true,
+                        place: slot.clone(),
+                    },
+                );
                 let slot_ptr = self.temp(mptr_u8);
                 self.assign(
                     slot_ptr.clone(),
                     Rvalue::Cast {
                         kind: CAST_PTR,
-                        x: copy(local_place(slot)),
+                        x: copy(slot_ref),
                         from: rrt,
                         to: mptr_u8,
                     },
@@ -783,19 +792,26 @@ impl Builder {
             } else {
                 let val_ty = self.type_of(margs[0]);
                 let rvt = self.ctx().reference(true, val_ty);
-                let val = self.new_local(rvt, "");
-                self.fn_.locals[val].boxed = true;
-                self.emit(Stmt::Box {
-                    local: val,
-                    ty: val_ty,
-                });
-                self.assign(local_place(val).deref(), Rvalue::Use(args[1].clone()));
+                if arm.pat.is_some() {
+                    // (Nothing writes a send's result: it is Ok(()).)
+                    self.assign(slot.clone(), Rvalue::Use(zero_const(res_ty)));
+                }
+                let val = self.temp(val_ty);
+                self.assign(val.clone(), Rvalue::Use(args[1].clone()));
+                let val_ref = self.temp(rvt);
+                self.assign(
+                    val_ref.clone(),
+                    Rvalue::Ref {
+                        is_mut: true,
+                        place: val,
+                    },
+                );
                 let val_ptr = self.temp(mptr_u8);
                 self.assign(
                     val_ptr.clone(),
                     Rvalue::Cast {
                         kind: CAST_PTR,
-                        x: copy(local_place(val)),
+                        x: copy(val_ref),
                         from: rvt,
                         to: mptr_u8,
                     },
@@ -809,11 +825,7 @@ impl Builder {
                 self.assign(c.clone(), aggregate(AGG_ADT, case_ty, 0, ops));
             }
             cases.push(copy(c));
-            slots.push(if arm.pat.is_some() {
-                Some(local_place(slot).deref())
-            } else {
-                None
-            });
+            slots.push(if arm.pat.is_some() { Some(slot) } else { None });
         }
         let n = cases.len() as i64;
         let arr_ty = self.ctx().array(case_ty, n);
