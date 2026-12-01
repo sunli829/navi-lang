@@ -77,6 +77,9 @@ try {
   c.free();
   throws(() => c.incr(), Error, "the Counter was freed", "using a freed instance");
   throws(() => m.bump({}, 1), TypeError, "c: expected a Counter", "not an instance");
+  eq(m.imports(), ["2.5", "2", "6", "5 10", "HI!"], "imports");
+  const b = m.a_box(4);
+  eq(b.twice(), 8, "an imported class's instance");
   log("ok");
   __exit(0);
 } catch (e) {

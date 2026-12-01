@@ -40,7 +40,7 @@ case "$navi" in
 *) navi_abs=$navi ;;
 esac
 if (cd $lib && "$navi_abs" build --target js-wasm32 -o "$out/export_lib.wasm") >"$out/build.log" 2>&1 &&
-	cp $lib/test.js "$out/" && "$navi" wasm-page "$out" test.js >"$out/run.log" 2>&1 &&
+	cp $lib/*.js "$out/" && "$navi" wasm-page "$out" test.js >"$out/run.log" 2>&1 &&
 	cmp -s "$out/export_lib.d.ts" $lib/expected.d.ts; then
 	echo "ok   $lib"
 else

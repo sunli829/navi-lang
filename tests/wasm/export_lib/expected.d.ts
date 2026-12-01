@@ -31,6 +31,10 @@ export interface Counter {
 export interface Counter {
   value: number;
 }
+/**
+ * The Box (a JS object back to JS).
+ */
+export function a_box(v: number): any;
 export function add(a: number, b: number): number;
 export function bump(c: any, by: number): void;
 export function countKeys(m: Record<string, number>): number;
@@ -41,6 +45,10 @@ export function first_char(s: string): string | undefined;
  */
 export function greet(name: string): string;
 export function half(n: number): number;
+/**
+ * What the imports give.
+ */
+export function imports(): string[];
 export function line(n: number): any[];
 export function moved(p: any, dx: number): any;
 export function nothing(): void;

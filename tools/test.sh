@@ -88,6 +88,8 @@ set +e
 code=$?
 (cd tests/derive/bad && "$navi" build -o "$tmp/derive-bad" > "$tmp/derive-bad.build" 2>&1)
 bad=$?
+(cd tests/derive/badjs && "$navi" build --target js-wasm32 -o "$tmp/derive-badjs.wasm" > "$tmp/derive-badjs.build" 2>&1)
+badjs=$?
 set -e
 if [ "$code" = 0 ] && cmp -s "$tmp/derive-app.out" tests/derive/app/expected.out; then
 	echo "ok   derive macros (tests/derive/app)"
@@ -100,6 +102,13 @@ if [ "$bad" != 0 ] && match_diags; then
 	echo "ok   derive macro errors (tests/derive/bad)"
 else
 	echo "FAIL derive macro errors (tests/derive/bad)"; head -20 "$tmp/diag.diff"; fail=1
+fi
+annotations tests/derive/badjs/src/lib.navi > "$tmp/diag.want"
+diags < "$tmp/derive-badjs.build" > "$tmp/diag.got"
+if [ "$badjs" != 0 ] && match_diags; then
+	echo "ok   extern \"js\" checks (tests/derive/badjs)"
+else
+	echo "FAIL extern \"js\" checks (tests/derive/badjs)"; head -20 "$tmp/diag.diff"; fail=1
 fi
 # The assembler (compiler/src/asm) against clang's, where there is one
 # that targets both (macOS).
