@@ -145,7 +145,7 @@ for r in ROUTES.items() { ... }   // &[Route]
 1. **`Item` 和展开流程**：`FnInfo`、`ImplInfo`、`ExternInfo` 及编码；`#[attr_macro]`；`resolve/expand.navi` 查找属性宏、按宏 crate 分组请求、解析生成的文件；`std::macros::serve` 分派属性宏；函数和 `impl` 上未知属性报错（先清理 std 和测试）。测试：`tests/derive` 加属性宏的 crate 和用例（生成包装函数、生成 impl、报错位置），`navi expand`。（已完成，2026-12-01：派生宏和属性宏的请求发给同一个宏程序，它的 main 调用新的 `std::macros::serve_all`，`serve` 保留给旧版编译器生成的 main；展开按轮进行，生成的代码里再用到的派生和属性宏在下一轮展开，最多 8 轮；`impl` 块里各个方法上的属性、参数上的属性还不检查也不传给宏（解析器还不支持参数属性），`FnInfo` 的参数属性暂时总是空的。测试：`tests/derive/macros` 的 `also_named`、`methods`、`tagged`，`tests/derive/app`、`tests/derive/bad`）
 2. **注册表**：`std::registry::Registry`、`#[register]`、导出数据里记下注册项、生成程序时汇总；测试：多个 crate 注册到同一张表，顺序确定，被 `cfg` 去掉的不算。（已完成，2026-12-01：做法改成上面"注册表"一节写的运行时插入，不需要导出数据另记；测试：`tests/run/registry.navi`（本 crate、子模块、空表）、`tests/derive`（属性宏生成的注册、单独编译的库自己的注册，开关构建缓存各一次）、`tests/ui/register.navi`（报错）。顺带修了生成代码里名字解析错误的位置：解析条目时用条目自己的文件。）
 3. **`#[link_section]`**：静态字节数组按段名拼接；wasm 的自定义段、原生的只读数据段；测试：读回段的内容。（已完成，2026-12-01：只做了 wasm；内容取自 `static` 的字面量（字符串、字节串、`*b"..."`），driver 从所有 crate 收集，链接后追加到模块末尾；原生目标上报错。测试：`tests/run/link_section.navi`。）
-4. **给 `extern` 声明补函数体**：`extern "js"` 块的属性宏生成实现，签名检查，未补的报错。
+4. **给 `extern` 声明补函数体**：`extern "js"` 块的属性宏生成实现，签名检查，未补的报错。（已完成，2026-12-01：解析器只在块上接受 `extern "js"`，块里只能声明函数；这些声明自己不定义任何东西，展开结束后检查块所在的模块里有同名、参数和返回类型写法相同的函数（`resolve/expand.navi` 的 `check_js_decls`）。测试：`tests/derive` 的 `doubled`（实现）和 `lopsided`（签名不符），以及没有宏的块、`extern "js" fn` 的报错。）
 5. **缓存、`.navih`、LSP**：照派生宏的做法接上，`tests/derive/session.jsonl` 加属性宏的用例。
 
 每一步跑全部测试、自举定点、wasm 测试，量 std 和编译器自举的编译时间：没有用属性宏的代码，编译时间不应该有可见的变化。
