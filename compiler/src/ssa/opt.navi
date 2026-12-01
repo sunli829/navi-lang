@@ -238,8 +238,10 @@ pub fn prune(f: &mut Func) {
 /// arithmetic and shifts only when they do not overflow (else they panic
 /// as written), and a branch on a constant becomes a jump. Constant indexes
 /// into fixed-size arrays lose their bounds checks this way.
-pub fn fold(f: &mut Func) {
-    let mut changed = false;
+/// (magic: integer division by a constant may become a multiplication;
+/// not where the high word of a product is slow, wasm.)
+pub fn fold(f: &mut Func, magic: bool) {
+    let mut changed = divisible(f);
     let mut again = true;
     while again {
         again = false;
@@ -285,6 +287,24 @@ pub fn fold(f: &mut Func) {
                         v.set_arg(1, kv);
                         v.op = if v.op == OP_DIV { OP_SHR } else { OP_AND };
                         v.aux_int = 0;
+                        again = true;
+                        changed = true;
+                        continue;
+                    }
+                }
+                // Other constant divisors: a multiplication by the
+                // divisor's magic number (as Go's rules).
+                if magic
+                    && v.uses > 0
+                    && (v.op == OP_DIV || v.op == OP_REM)
+                    && v.args.len() == 2
+                    && v.args[1].op == OP_CONST
+                    && v.args[0].op != OP_CONST
+                    && int_size(v.ty) > 0
+                {
+                    let n = div_by_const(f, b, vi - 1, v);
+                    if n > 0 {
+                        vi += n;
                         again = true;
                         changed = true;
                         continue;
@@ -401,6 +421,331 @@ pub fn fuse(f: &mut Func) {
         prune(f);
         copyelim(f);
     }
+}
+
+// The quotient of the 128-bit hi:lo by d, as (high, low) words.
+fn udiv128(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    let mut qh = 0u64;
+    let mut ql = 0u64;
+    let mut r = 0u64;
+    let mut i = 128;
+    while i > 0 {
+        i -= 1;
+        let bit = if i >= 64 {
+            (hi >> (i - 64) as u64) & 1
+        } else {
+            (lo >> i as u64) & 1
+        };
+        // (r's bit 63, shifted out, makes it at least d.)
+        let carry = r >> 63;
+        r = (r << 1) | bit;
+        if carry != 0 || r >= d {
+            r = r.wrapping_sub(d);
+            if i >= 64 {
+                qh |= 1u64 << (i - 64) as u64;
+            } else {
+                ql |= 1u64 << i as u64;
+            }
+        }
+    }
+    (qh, ql)
+}
+
+// The inverse of odd d modulo 2^64 (Newton's iteration doubles the bits
+// right, from the 3 of d itself).
+fn inverse(d: u64) -> u64 {
+    let mut m = d;
+    let mut i = 0;
+    while i < 5 {
+        m = m.wrapping_mul(2u64.wrapping_sub(m.wrapping_mul(d)));
+        i += 1;
+    }
+    m
+}
+
+// x % c == 0 and x % c != 0 with c a constant (the remainder used for
+// nothing else) without dividing, as Go's rules (Hacker's Delight 10-17):
+// x & (c - 1) for a power of two, else x times c's inverse (plus a bias if
+// signed), rotated by c's trailing zeros, against a bound. Whether it
+// changed f.
+fn divisible(f: &mut Func) -> bool {
+    let mut changed = false;
+    let mut bi = 0;
+    while bi < f.blocks.len() {
+        let b = f.blocks[bi];
+        bi += 1;
+        let mut vi = 0;
+        while vi < b.values.len() {
+            let v = b.values[vi];
+            vi += 1;
+            if (v.op != OP_EQ && v.op != OP_NE) || v.args.len() != 2 {
+                continue;
+            }
+            let ri = if v.args[0].op == OP_REM { 0 } else { 1 };
+            let r = v.args[ri];
+            let z = v.args[1 - ri];
+            if r.op != OP_REM
+                || r.uses != 1
+                || z.op != OP_CONST
+                || r.args.len() != 2
+                || r.args[1].op != OP_CONST
+                || r.args[0].op == OP_CONST
+            {
+                continue;
+            }
+            let size = int_size(r.ty);
+            if size == 0 || zx(z.aux_int, size) != 0 {
+                continue;
+            }
+            let signed = r.aux_int & 2 != 0;
+            let c = if signed {
+                sx(r.args[1].aux_int, size)
+            } else {
+                zx(r.args[1].aux_int, size)
+            };
+            // (|c|: the same multiples.)
+            let d = if signed && c < 0 {
+                if c == i64::MIN {
+                    continue;
+                }
+                (-c) as u64
+            } else {
+                c as u64
+            };
+            if d < 2 || (!signed && c < 0) {
+                continue;
+            }
+            let x = r.args[0];
+            let at = vi - 1;
+            if d & (d - 1) == 0 {
+                let mask = ty_k(f, r.ty, (d - 1) as i64);
+                let a = ins(f, b, at, OP_AND, r.ty, 0, x, Some(mask));
+                v.set_arg(ri, a);
+                vi += 1;
+                changed = true;
+                continue;
+            }
+            let mut n = 0;
+            let x64 = if size == 8 {
+                x
+            } else {
+                n += 1;
+                ins(
+                    f,
+                    b,
+                    at,
+                    if signed { OP_SEXT } else { OP_ZEXT },
+                    T_I64,
+                    size,
+                    x,
+                    None,
+                )
+            };
+            let k = d.trailing_zeros() as i64;
+            let m = inverse(d >> k as u64);
+            let mut t = ins(
+                f,
+                b,
+                at + n,
+                OP_MUL,
+                T_I64,
+                0,
+                x64,
+                Some(int_k(f, m as i64)),
+            );
+            n += 1;
+            let max = if signed {
+                // (a: the bias that brings the multiples into 0 ..= 2a.)
+                let a = ((u64::MAX >> 1) / (d >> k as u64)) & !((1u64 << k as u64) - 1);
+                t = ins(f, b, at + n, OP_ADD, T_I64, 0, t, Some(int_k(f, a as i64)));
+                n += 1;
+                (2 * a) >> k as u64
+            } else {
+                u64::MAX / d
+            };
+            if k > 0 {
+                let lo = ins(f, b, at + n, OP_SHR, T_I64, 0, t, Some(int_k(f, k)));
+                let hi = ins(
+                    f,
+                    b,
+                    at + n + 1,
+                    OP_SHL,
+                    T_I64,
+                    0,
+                    t,
+                    Some(int_k(f, 64 - k)),
+                );
+                t = ins(f, b, at + n + 2, OP_OR, T_I64, 0, lo, Some(hi));
+                n += 3;
+            }
+            let mk = int_k(f, max as i64);
+            // (Unsigned: t <= max, or max < t.)
+            if v.op == OP_EQ {
+                v.set_arg(0, t);
+                v.set_arg(1, mk);
+                v.op = OP_LE;
+            } else {
+                v.set_arg(0, mk);
+                v.set_arg(1, t);
+                v.op = OP_LT;
+            }
+            v.aux_int = 0;
+            vi += n;
+            changed = true;
+        }
+    }
+    changed
+}
+
+// A new value op(x, y) of type ty, inserted in b at at.
+fn ins(
+    f: &mut Func,
+    b: &mut Block,
+    at: usize,
+    op: Op,
+    ty: Ty,
+    aux_int: i64,
+    x: &mut Value,
+    y: Option<&mut Value>,
+) -> &mut Value {
+    let v = f.new_value(op, ty, aux_int);
+    v.args.clear();
+    v.aux = Aux::None;
+    v.add_arg(x);
+    if let Some(y) = y {
+        v.add_arg(y);
+    }
+    v.block = Some(b);
+    b.values.insert(at, v);
+    v
+}
+
+// A new constant in f's entry block.
+fn int_k(f: &mut Func, c: i64) -> &mut Value {
+    ty_k(f, T_I64, c)
+}
+
+fn ty_k(f: &mut Func, ty: Ty, c: i64) -> &mut Value {
+    let k = f.new_value(OP_CONST, ty, c);
+    k.args.clear();
+    k.aux = Aux::None;
+    f.entry.unwrap().add(k);
+    k
+}
+
+// v (at index at in b), a division or remainder by a constant that is not
+// a power of two (unsigned) or of one at least 3 (signed): the quotient by
+// a multiplication with the divisor's magic number and shifts, on 64 bits
+// (Go's umagic and smagic, Hacker's Delight 10); v becomes a copy of the
+// result. The number of values put before v, 0 if it stays.
+fn div_by_const(f: &mut Func, b: &mut Block, at: usize, v: &mut Value) -> usize {
+    let size = int_size(v.ty);
+    let signed = v.aux_int & 2 != 0;
+    let c = if signed {
+        sx(v.args[1].aux_int, size)
+    } else {
+        zx(v.args[1].aux_int, size)
+    };
+    // (Not 2^63 and above, nor negative: rare, and x / c is 0 or 1 there.)
+    if c < 3 {
+        return 0;
+    }
+    let cu = c as u64;
+    let pow2 = cu & (cu - 1) == 0;
+    if pow2 && !signed {
+        return 0;
+    }
+    let at0 = at;
+    let mut at = at;
+    let x0 = v.args[0];
+    // x on 64 bits.
+    let x = if size == 8 {
+        x0
+    } else {
+        let e = ins(
+            f,
+            b,
+            at,
+            if signed { OP_SEXT } else { OP_ZEXT },
+            T_I64,
+            size,
+            x0,
+            None,
+        );
+        at += 1;
+        e
+    };
+    let q = if pow2 {
+        // Rounded towards zero: x + (2^k - 1 if x < 0) >> k.
+        let k = cu.trailing_zeros() as i64;
+        let sgn = ins(f, b, at, OP_SHR, T_I64, 2, x, Some(int_k(f, 63)));
+        let bias = ins(f, b, at + 1, OP_SHR, T_I64, 0, sgn, Some(int_k(f, 64 - k)));
+        let t = ins(f, b, at + 2, OP_ADD, T_I64, 0, x, Some(bias));
+        at += 3;
+        let q = ins(f, b, at, OP_SHR, T_I64, 2, t, Some(int_k(f, k)));
+        at += 1;
+        q
+    } else if signed {
+        // m = ⌈2^(64+s)/c⌉ (s = bits of c - 1), below 2^64. The signed
+        // high word of m*x from the unsigned one: less m if x < 0.
+        let s = 63 - cu.leading_zeros() as i64;
+        let (_, m) = udiv128(1u64 << s as u64, cu - 1, cu);
+        let (k, sh) = if m & 1 == 0 {
+            ((m / 2) as i64, s - 1)
+        } else {
+            (m as i64, s)
+        };
+        let kv = int_k(f, k);
+        let sgn = ins(f, b, at, OP_SHR, T_I64, 2, x, Some(int_k(f, 63)));
+        let hi = ins(f, b, at + 1, OP_MULHI, T_I64, 0, kv, Some(x));
+        let fix = ins(f, b, at + 2, OP_AND, T_I64, 0, sgn, Some(kv));
+        let h = ins(f, b, at + 3, OP_SUB, T_I64, 0, hi, Some(fix));
+        let t = ins(f, b, at + 4, OP_SHR, T_I64, 2, h, Some(int_k(f, sh)));
+        at += 5;
+        let q = ins(f, b, at, OP_SUB, T_I64, 0, t, Some(sgn));
+        at += 1;
+        q
+    } else {
+        // m = ⌈2^(64+s)/c⌉ - 2^64 (s = bits of c).
+        let s = 64 - cu.leading_zeros() as i64;
+        let (_, m) = udiv128(1u64 << s as u64, cu - 1, cu);
+        if m & 1 == 0 {
+            let kv = int_k(f, ((1u64 << 63) + m / 2) as i64);
+            let hi = ins(f, b, at, OP_MULHI, T_I64, 0, kv, Some(x));
+            let q = ins(f, b, at + 1, OP_SHR, T_I64, 0, hi, Some(int_k(f, s - 1)));
+            at += 2;
+            q
+        } else if cu & 1 == 0 {
+            let kv = int_k(f, ((1u64 << 63) + (m + 1) / 2) as i64);
+            let half = ins(f, b, at, OP_SHR, T_I64, 0, x, Some(int_k(f, 1)));
+            let hi = ins(f, b, at + 1, OP_MULHI, T_I64, 0, kv, Some(half));
+            let q = ins(f, b, at + 2, OP_SHR, T_I64, 0, hi, Some(int_k(f, s - 2)));
+            at += 3;
+            q
+        } else {
+            // (x + hi) / 2 without the carry: hi + (x - hi) / 2 (hi <= x).
+            let kv = int_k(f, m as i64);
+            let hi = ins(f, b, at, OP_MULHI, T_I64, 0, kv, Some(x));
+            let d = ins(f, b, at + 1, OP_SUB, T_I64, 0, x, Some(hi));
+            let d2 = ins(f, b, at + 2, OP_SHR, T_I64, 0, d, Some(int_k(f, 1)));
+            let avg = ins(f, b, at + 3, OP_ADD, T_I64, 0, hi, Some(d2));
+            at += 4;
+            let q = ins(f, b, at, OP_SHR, T_I64, 0, avg, Some(int_k(f, s - 1)));
+            at += 1;
+            q
+        }
+    };
+    let mut r = q;
+    if v.op == OP_REM {
+        let p = ins(f, b, at, OP_MUL, T_I64, 0, q, Some(int_k(f, c)));
+        r = ins(f, b, at + 1, OP_SUB, T_I64, 0, x, Some(p));
+        at += 2;
+    }
+    if size < 8 {
+        r = ins(f, b, at, OP_TRUNC, v.ty, 8, r, None);
+    }
+    v.become_copy(r);
+    at - at0
 }
 
 fn int_size(t: Ty) -> i64 {
