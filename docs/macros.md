@@ -140,7 +140,7 @@ for r in ROUTES.items() { ... }   // &[Route]
 
 ## 分步计划
 
-1. **`Item` 和展开流程**：`FnInfo`、`ImplInfo`、`ExternInfo` 及编码；`#[attr_macro]`；`resolve/expand.navi` 查找属性宏、按宏 crate 分组请求、解析生成的文件；`std::derive::serve` 分派属性宏；函数和 `impl` 上未知属性报错（先清理 std 和测试）。测试：`tests/derive` 加属性宏的 crate 和用例（生成包装函数、生成 impl、报错位置），`navi expand`。
+1. **`Item` 和展开流程**：`FnInfo`、`ImplInfo`、`ExternInfo` 及编码；`#[attr_macro]`；`resolve/expand.navi` 查找属性宏、按宏 crate 分组请求、解析生成的文件；`std::derive::serve` 分派属性宏；函数和 `impl` 上未知属性报错（先清理 std 和测试）。测试：`tests/derive` 加属性宏的 crate 和用例（生成包装函数、生成 impl、报错位置），`navi expand`。（已完成，2026-12-01：派生宏和属性宏的请求发给同一个宏程序，它的 main 调用新的 `std::derive::serve_all`，`serve` 保留给旧版编译器生成的 main；展开按轮进行，生成的代码里再用到的派生和属性宏在下一轮展开，最多 8 轮；`impl` 块里各个方法上的属性、参数上的属性还不检查也不传给宏（解析器还不支持参数属性），`FnInfo` 的参数属性暂时总是空的。测试：`tests/derive/macros` 的 `also_named`、`methods`、`tagged`，`tests/derive/app`、`tests/derive/bad`）
 2. **注册表**：`std::registry::Registry`、`#[register]`、导出数据里记下注册项、生成程序时汇总；测试：多个 crate 注册到同一张表，顺序确定，被 `cfg` 去掉的不算。
 3. **`#[link_section]`**：静态字节数组按段名拼接；wasm 的自定义段、原生的只读数据段；测试：读回段的内容。
 4. **给 `extern` 声明补函数体**：`extern "js"` 块的属性宏生成实现，签名检查，未补的报错。

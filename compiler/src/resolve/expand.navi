@@ -14,6 +14,13 @@
 //! The attributes of a struct or enum, its variants and its fields that
 //! the compiler does not read must be taken by one of its derives
 //! (#[derive_macro(X, attrs = [ns])], serde for Serialize/Deserialize).
+//!
+//! Attribute macros (docs/macros.md: #[attr_macro(name)] functions, in
+//! MACRO_NS) are found among the attributes the compiler does not read on
+//! functions, structs, enums, impl and extern blocks; their requests go to
+//! the same programs. What one generates is added next to the item, which
+//! stays as it is; a struct's or enum's attribute that no derive takes
+//! must be one.
 
 use std::collections::HashMap;
 
@@ -44,6 +51,20 @@ pub struct DeriveUse {
     pub code: String,
 }
 
+/// An item with attributes the compiler does not read, which must be
+/// attribute macros (strict: a struct's or enum's, which may instead be
+/// taken by a derive in claims; else a function's, impl's or extern
+/// block's).
+pub struct AttrItem {
+    pub m: &mut Module,
+    pub file: &File,
+    pub it: Item,
+    pub attrs: Vec<&Attr>,
+    pub krate: String,
+    pub strict: bool,
+    pub claims: Vec<String>,
+}
+
 /// A struct's or enum's derives.
 pub struct Pending {
     pub m: &mut Module,
@@ -70,6 +91,38 @@ const TYPE_ATTRS: [&str; 10] = [
     "non_exhaustive",
 ];
 const FIELD_ATTRS: [&str; 6] = ["cfg", "doc", "allow", "warn", "deny", "deprecated"];
+// Attributes the compiler reads on functions, impl and extern blocks.
+const FN_ATTRS: [&str; 29] = [
+    "cfg",
+    "doc",
+    "allow",
+    "warn",
+    "deny",
+    "deprecated",
+    "must_use",
+    "test",
+    "bench",
+    "should_panic",
+    "ignore",
+    "inline",
+    "cold",
+    "track_caller",
+    "link_name",
+    "link",
+    "intrinsic",
+    "nonblocking",
+    "asm",
+    "noheap",
+    "derive_macro",
+    "attr_macro",
+    "export_name",
+    "no_mangle",
+    "repr",
+    "used",
+    "link_section",
+    "register",
+    "wasm_import_module",
+];
 
 fn attr_name(a: &Attr) -> String {
     print::path(a.path)
@@ -132,19 +185,106 @@ fn type_name(it: &Item) -> String {
     }
 }
 
-// A request to a macro program.
+// The name of the item an attribute macro is on (for messages and the
+// generated file's name).
+fn item_name(it: &Item) -> String {
+    match it {
+        Item::Fn(f) => f.name.value.clone(),
+        Item::Struct(_) | Item::Enum(_) => type_name(it),
+        Item::Impl(im) => `impl ${print::ty(im.ty)}`.to_string(),
+        Item::Extern(eb) => `extern "${eb.abi}"`.to_string(),
+        _ => String::new(),
+    }
+}
+
+// The attributes of a struct or enum itself that the compiler does not
+// read.
+fn odd_type_attrs(it: &Item) -> Vec<&Attr> {
+    let mut out: Vec<&Attr> = Vec::new();
+    let attrs = match it {
+        Item::Struct(s) => s.base.attrs.clone(),
+        Item::Enum(e) => e.base.attrs.clone(),
+        _ => return out,
+    };
+    for a in attrs.iter() {
+        if !known(&TYPE_ATTRS, attr_name(*a).as_str()) {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+// An attribute's path as a DeriveRef (macros are looked up alike).
+fn attr_ref(a: &Attr) -> DeriveRef {
+    let mut segs: Vec<&Name> = Vec::new();
+    for sg in a.path.segments.iter() {
+        segs.push(sg.name);
+    }
+    DeriveRef { segs }
+}
+
+// A request to a macro program: a derive's, or an attribute macro's
+// (attr: the attribute).
 struct Req {
     p: &mut Pending,
     name: String,
     at: Pos,
     def: Option<&mut Def>,
+    attr: Option<&Attr>,
 }
 
-// A macro crate's macros (name, function path) and requests.
+// A macro crate's macros (name, function path, whether an attribute
+// macro) and requests.
 struct Group {
     krate: String,
-    macros: Vec<(String, String)>,
+    macros: Vec<(String, String, bool)>,
     reqs: Vec<&mut Req>,
+}
+
+impl Group {
+    fn add(&mut self, name: &str, path: String, attr: bool) {
+        for (mn, _, ma) in self.macros.iter() {
+            if *mn == name && *ma == attr {
+                return;
+            }
+        }
+        self.macros.push((name.to_string(), path, attr));
+    }
+}
+
+// The group of macro crate krate in groups (a new one if none).
+fn group_for(groups: &mut Vec<&mut Group>, krate: &str) -> &mut Group {
+    for g in groups.iter() {
+        if g.krate == krate {
+            return *g;
+        }
+    }
+    let g = &mut Group {
+        krate: krate.to_string(),
+        macros: Vec::new(),
+        reqs: Vec::new(),
+    };
+    groups.push(g);
+    g
+}
+
+impl Req {
+    // What the request expands: derive X for T, attr x on f.
+    fn what(&self) -> String {
+        if self.attr.is_some() {
+            `attr ${self.name} on ${item_name(&self.p.it)}`.to_string()
+        } else {
+            `derive ${self.name} for ${type_name(&self.p.it)}`.to_string()
+        }
+    }
+
+    fn kind(&self) -> &str {
+        if self.attr.is_some() {
+            "attribute macro"
+        } else {
+            "derive macro"
+        }
+    }
 }
 
 impl Resolver {
@@ -219,20 +359,75 @@ impl Resolver {
         false
     }
 
-    // Reports the attributes of p's item that none of its derives take.
-    fn check_attrs(&mut self, p: &Pending, claims: &Vec<String>) {
-        let tn = type_name(&p.it);
-        for a in odd_list(&p.it).iter() {
+    // Reports the attributes of p's item that none of its derives take; if
+    // the type itself has some, they may be attribute macros: all is
+    // checked once those are found (expand_attr_items).
+    fn check_attrs(&mut self, p: &mut Pending, claims: &Vec<String>) {
+        let mut own: Vec<&Attr> = Vec::new();
+        for a in odd_type_attrs(&p.it).iter() {
+            if !claims.contains(&attr_name(*a)) {
+                own.push(*a);
+            }
+        }
+        if own.len() > 0 {
+            self.attr_items.push(&mut AttrItem {
+                m: p.m,
+                file: p.file,
+                it: p.it.clone(),
+                attrs: own,
+                krate: p.krate.clone(),
+                strict: true,
+                claims: claims.clone(),
+            });
+            return;
+        }
+        self.report_attrs(p.file, &p.it, claims);
+    }
+
+    fn report_attrs(&mut self, file: &File, it: &Item, claims: &Vec<String>) {
+        let tn = type_name(it);
+        let own = odd_type_attrs(it);
+        for a in odd_list(it).iter() {
             let n = attr_name(*a);
             if claims.contains(&n) {
                 continue;
             }
-            self.errorf(
-                Some(p.file),
-                a.path.pos(),
-                `unknown attribute ${n}: no derive of ${tn} takes it`.to_string(),
-            );
+            let mut on_type = false;
+            for x in own.iter() {
+                if x.path.pos() == a.path.pos() {
+                    on_type = true;
+                }
+            }
+            let msg = if on_type {
+                `unknown attribute ${n}: no derive of ${tn} takes it, and no attribute macro ${n} is in scope`.to_string()
+            } else {
+                `unknown attribute ${n}: no derive of ${tn} takes it`.to_string()
+            };
+            self.errorf(Some(file), a.path.pos(), msg);
         }
+    }
+
+    /// Notes the attributes of a function, impl or extern block that the
+    /// compiler does not read: they may be attribute macros.
+    pub fn attr_macros_of(&mut self, m: &mut Module, file: &File, it: &Item) {
+        let mut odd: Vec<&Attr> = Vec::new();
+        for a in it.base().attrs.iter() {
+            if !known(&FN_ATTRS, attr_name(*a).as_str()) {
+                odd.push(*a);
+            }
+        }
+        if odd.len() == 0 {
+            return;
+        }
+        self.attr_items.push(&mut AttrItem {
+            m,
+            file,
+            it: it.clone(),
+            attrs: odd,
+            krate: m.krate.name.clone(),
+            strict: false,
+            claims: Vec::new(),
+        });
     }
 
     /// Finds the derive macro r names, as seen from m.
@@ -262,11 +457,42 @@ impl Resolver {
     /// Expands the derives left for after imports: derive macros, and the
     /// built-in ones whose name a module imports but that no macro has.
     pub fn expand_macros(&mut self) {
+        // Code a macro generates may derive or have attribute macros in
+        // turn: rounds until none is left.
+        let mut round = 0;
+        while self.pending.len() > 0 || self.attr_items.len() > 0 {
+            if round == 8 {
+                for p in self.pending.iter() {
+                    self.errorf(
+                        Some(p.file),
+                        p.it.pos(),
+                        "macros expanded 8 times over: code they generate keeps using macros"
+                            .to_string(),
+                    );
+                }
+                for a in self.attr_items.iter() {
+                    self.errorf(
+                        Some(a.file),
+                        a.it.pos(),
+                        "macros expanded 8 times over: code they generate keeps using macros"
+                            .to_string(),
+                    );
+                }
+                self.pending = Vec::new();
+                self.attr_items = Vec::new();
+                return;
+            }
+            self.expand_round();
+            self.decide_derives();
+            round += 1;
+        }
+    }
+
+    // One round of expand_macros: the derives and attribute macros found so
+    // far.
+    fn expand_round(&mut self) {
         let mut list = self.pending.clone();
         self.pending = Vec::new();
-        if list.len() == 0 {
-            return;
-        }
         let mut groups: Vec<&mut Group> = Vec::new();
         for p in list.iter_mut() {
             let mut claims = self.builtin_claims(*p);
@@ -331,44 +557,121 @@ impl Resolver {
                         continue;
                     }
                 };
-                let mut g: Option<&mut Group> = None;
-                for x in groups.iter() {
-                    if x.krate == d.krate.name {
-                        g = Some(*x);
-                    }
-                }
-                let grp = match g {
-                    Some(x) => x,
-                    None => {
-                        let x = &mut Group {
-                            krate: d.krate.name.clone(),
-                            macros: Vec::new(),
-                            reqs: Vec::new(),
-                        };
-                        groups.push(x);
-                        x
-                    }
-                };
-                let mut have = false;
-                for (mn, _) in grp.macros.iter() {
-                    if *mn == md.name.value {
-                        have = true;
-                    }
-                }
-                if !have {
-                    grp.macros.push((md.name.value.clone(), path));
-                }
+                let grp = group_for(&mut groups, d.krate.name.as_str());
+                grp.add(md.name.value.as_str(), path, false);
                 grp.reqs.push(&mut Req {
                     p: *p,
                     name: md.name.value.clone(),
                     at,
                     def: Some(d),
+                    attr: None,
                 });
             }
             self.check_attrs(*p, &claims);
         }
+        self.expand_attr_items(&mut groups);
         for g in groups.iter() {
             self.run_group(*g);
+        }
+    }
+
+    // Looks up the attributes of the items in attr_items: those that are
+    // attribute macros become requests in groups; a struct's or enum's that
+    // are not, nor taken by a derive, are reported.
+    fn expand_attr_items(&mut self, groups: &mut Vec<&mut Group>) {
+        let mut items = self.attr_items.clone();
+        self.attr_items = Vec::new();
+        for ai in items.iter_mut() {
+            let mut claims = ai.claims.clone();
+            self.cfg.test = self.test_crate == ai.krate;
+            let p = &mut Pending {
+                m: ai.m,
+                file: ai.file,
+                it: ai.it.clone(),
+                refs: Vec::new(),
+                done: Vec::new(),
+                krate: ai.krate.clone(),
+            };
+            for a in ai.attrs.iter() {
+                let r = attr_ref(*a);
+                let n = r.text();
+                let at = a.path.pos();
+                // (A struct's or enum's are reported with the others below,
+                // unless a derive takes them.)
+                let d = match self.find_macro(ai.m, &r) {
+                    Some(d) => d,
+                    None => {
+                        if !ai.strict {
+                            self.errorf(
+                                Some(ai.file),
+                                at,
+                                `unknown attribute ${n}: no attribute macro ${n} is in scope`
+                                    .to_string(),
+                            );
+                        }
+                        continue;
+                    }
+                };
+                let md = match &d.node {
+                    Node::Item(Item::Fn(f)) => crate::derive::attr_macro_decl(&f.base.attrs),
+                    _ => None,
+                };
+                let md = match md {
+                    Some(x) => x,
+                    None => {
+                        if !ai.strict {
+                            self.errorf(
+                                Some(ai.file),
+                                at,
+                                `${n} is a derive macro, not an attribute macro`.to_string(),
+                            );
+                        }
+                        continue;
+                    }
+                };
+                claims.push(n.clone());
+                for c in md.attrs.iter() {
+                    claims.push(c.clone());
+                }
+                let what = `attr ${md.name.value} on ${item_name(&ai.it)}`.to_string();
+                // A crate read from its export data has the code there.
+                if ai.m.krate.preloaded {
+                    let stored = `${ai.file.name}[${what}@${ai.it.pos()}]`.to_string();
+                    if self.collect_stored(ai.m, stored.as_str()) {
+                        self.info.derive_uses.push(DeriveUse {
+                            file: ai.file.name.clone(),
+                            pos: at,
+                            def: Some(d),
+                            what,
+                            code: String::new(),
+                        });
+                        continue;
+                    }
+                }
+                if d.krate.name == ai.krate {
+                    self.errorf(Some(ai.file), at, `attribute macro ${n} is defined in this crate: an attribute macro is used from other crates`.to_string());
+                    continue;
+                }
+                let path = match self.macro_path(d) {
+                    Some(x) => x,
+                    None => {
+                        self.errorf(Some(ai.file), at, `attribute macro ${n} is not public: its function and the modules to it must be pub`.to_string());
+                        continue;
+                    }
+                };
+                let grp = group_for(groups, d.krate.name.as_str());
+                grp.add(md.name.value.as_str(), path, true);
+                grp.reqs.push(&mut Req {
+                    p,
+                    name: md.name.value.clone(),
+                    at,
+                    def: Some(d),
+                    attr: Some(*a),
+                });
+            }
+            if ai.strict {
+                self.report_attrs(ai.file, &ai.it, &claims);
+            }
         }
     }
 
@@ -407,13 +710,24 @@ impl Resolver {
         for r in g.reqs.iter_mut() {
             let e = info::Enc::new();
             e.open();
-            e.str(r.name.as_str());
             let mp = r.p.m.path();
             let module = match mp.find("::") {
                 Some(i) => mp[i + 2..].to_string(),
                 None => String::new(),
             };
-            info::encode(e, &r.p.it, module.as_str(), r.p.file.src.as_str());
+            match r.attr {
+                Some(a) => {
+                    e.str("a");
+                    e.str(r.name.as_str());
+                    info::encode_attr(e, a);
+                    info::encode_item(e, &r.p.it, module.as_str(), r.p.file.src.as_str());
+                }
+                None => {
+                    e.str("d");
+                    e.str(r.name.as_str());
+                    info::encode(e, &r.p.it, module.as_str(), r.p.file.src.as_str());
+                }
+            }
             e.close();
             let k = match &gkey {
                 Some(gk) => {
@@ -469,7 +783,7 @@ impl Resolver {
                 self.errorf(
                     Some(r.p.file),
                     r.at,
-                    `derive macro ${r.name}: the program's output is malformed`.to_string(),
+                    `${r.kind()} ${r.name}: the program's output is malformed`.to_string(),
                 );
                 continue;
             }
@@ -495,7 +809,7 @@ impl Resolver {
                 self.errorf(
                     Some(r.p.file),
                     r.at,
-                    `derive macro ${r.name}: the program's output is malformed`.to_string(),
+                    `${r.kind()} ${r.name}: the program's output is malformed`.to_string(),
                 );
                 continue;
             }
@@ -623,8 +937,7 @@ impl Resolver {
     // type's module.
     fn collect_generated(&mut self, r: &mut Req, code: String, spans: Vec<(Pos, Pos, Pos)>) {
         let p = r.p;
-        let tn = type_name(&p.it);
-        let what = `derive ${r.name} for ${tn}`.to_string();
+        let what = r.what();
         let name = `${p.file.name}[${what}@${p.it.pos()}]`.to_string();
         if RECORD {
             EXPANDED.push((p.krate.clone(), what.clone(), code.clone()));
@@ -654,7 +967,7 @@ impl Resolver {
         for gi in sf.items.iter() {
             match gi {
                 Item::Use(_) | Item::Mod(_) | Item::Extern(_) => {
-                    self.errorf(Some(sf.file), gi.pos(), `derive macro ${r.name} generated a use, mod or extern item: only items of its own (impls, helper types and functions) are allowed`.to_string());
+                    self.errorf(Some(sf.file), gi.pos(), `${r.kind()} ${r.name} generated a use, mod or extern item: only items of its own (impls, helper types and functions) are allowed`.to_string());
                 }
                 _ => self.collect_item(p.m, sf.file, gi, &mut files),
             }
@@ -695,7 +1008,12 @@ impl Resolver {
             {
                 let n = t.text;
                 if n == "std" || m.krate.deps.contains_key(&n.to_string()) {
-                    self.errorf(Some(sf.file), t.pos, `derive ${r.name} generated a path starting with the crate ${n}: derived code writes ::${n}::..., which means the crate whatever the type's module calls ${n}`.to_string());
+                    let msg = if r.attr.is_some() {
+                        `attribute macro ${r.name} generated a path starting with the crate ${n}: generated code writes ::${n}::..., which means the crate whatever the item's module calls ${n}`.to_string()
+                    } else {
+                        `derive ${r.name} generated a path starting with the crate ${n}: derived code writes ::${n}::..., which means the crate whatever the type's module calls ${n}`.to_string()
+                    };
+                    self.errorf(Some(sf.file), t.pos, msg);
                     return;
                 }
             }
@@ -745,16 +1063,29 @@ impl Resolver {
             );
         }
         let mut src = String::new();
-        src.push_str("// Generated by navi: the program of a crate's derive macros.\n");
-        src.push_str("fn main() {\n    std::derive::serve(|name: &str, t: &std::derive::TypeInfo| -> Result<std::derive::Code, std::derive::Error> {\n        match name {\n");
-        for (n, path) in g.macros.iter() {
-            src.push_str(
-                `            ${util::quote(n.as_str())} => ${path}(t),\n`
-                    .to_string()
-                    .as_str(),
-            );
+        src.push_str("// Generated by navi: the program of a crate's macros.\n");
+        src.push_str("fn main() {\n    std::derive::serve_all(\n        |name: &str, t: &std::derive::TypeInfo| -> Result<std::derive::Code, std::derive::Error> {\n            match name {\n");
+        for (n, path, attr) in g.macros.iter() {
+            if !*attr {
+                src.push_str(
+                    `                ${util::quote(n.as_str())} => ${path}(t),\n`
+                        .to_string()
+                        .as_str(),
+                );
+            }
         }
-        src.push_str("            _ => Err(std::derive::Error::new(\"no such derive macro\")),\n        }\n    });\n}\n");
+        src.push_str("                _ => Err(std::derive::Error::new(\"no such derive macro\")),\n            }\n        },\n");
+        src.push_str("        |name: &str, a: &std::derive::Attr, it: &std::derive::Item| -> Result<std::derive::Code, std::derive::Error> {\n            match name {\n");
+        for (n, path, attr) in g.macros.iter() {
+            if *attr {
+                src.push_str(
+                    `                ${util::quote(n.as_str())} => ${path}(a, it),\n`
+                        .to_string()
+                        .as_str(),
+                );
+            }
+        }
+        src.push_str("                _ => Err(std::derive::Error::new(\"no such attribute macro\")),\n            }\n        },\n    );\n}\n");
         (lines, src)
     }
 

@@ -1923,6 +1923,374 @@ impl FromAttrValue for Raw {
     }
 }
 
+// --- Attribute macros ------------------------------------------------------
+
+impl Attr {
+    /// Returns the `i`th argument (in `#[route(GET, "/a")]`, `GET` is the
+    /// first), or an error at the attribute if it has fewer.
+    pub fn arg(&self, i: usize) -> Result<&AttrArg, Error> {
+        if i < self.args.len() {
+            Ok(&self.args[i])
+        } else {
+            Err(Error::at(
+                self,
+                `#[${self.name}] needs at least ${i + 1} argument${if i == 0 { "" } else { "s" }}`
+                    .to_string()
+                    .as_str(),
+            ))
+        }
+    }
+}
+
+impl AttrArg {
+    /// Returns the argument as written (`GET`, `Method::GET`, `"/a"`,
+    /// `key = 1`).
+    pub fn raw(&self) -> String {
+        let mut s = self.key.name.clone();
+        match &self.value {
+            Some(AttrValue::Str(t, _)) => {
+                s.push_str(" = ");
+                s.push_str(string_literal(t.as_str()).as_str());
+            }
+            Some(AttrValue::Int(n, _)) => s.push_str(` = ${n}`.to_string().as_str()),
+            Some(AttrValue::Bool(b, _)) => s.push_str(` = ${b}`.to_string().as_str()),
+            Some(AttrValue::Other(t, _)) => {
+                // (key(...), a::b: the rest as written; key = x: after =.)
+                if !t.starts_with("(") && !t.starts_with("::") {
+                    s.push_str(" = ");
+                }
+                s.push_str(t.as_str());
+            }
+            None => {}
+        }
+        s
+    }
+
+    /// Returns the value of an argument that is a string literal alone
+    /// (`"/users/:id"`), unescaped, or an error at it.
+    pub fn string(&self) -> Result<String, Error> {
+        let k = self.key.name.as_str();
+        if self.value.is_none() && k.len() >= 2 && k.starts_with("\"") && k.ends_with("\"") {
+            return Ok(unescape(&k[1..k.len() - 1]));
+        }
+        Err(Error::at(self, "expected a string literal"))
+    }
+}
+
+// The value of a string literal's text between its quotes.
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut esc = false;
+    for c in s.chars() {
+        if esc {
+            out.push(match c {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '0' => '\0',
+                _ => c,
+            });
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The item an attribute macro is on, as written.
+#[derive(Clone, Debug)]
+pub enum Item {
+    /// A function (free, or in an `impl` or `extern` block: see
+    /// [`ImplInfo`], [`ExternInfo`]).
+    Fn(FnInfo),
+    /// A struct or enum.
+    Type(TypeInfo),
+    /// An `impl` block.
+    Impl(ImplInfo),
+    /// An `extern` block.
+    Extern(ExternInfo),
+}
+
+impl Spanned for Item {
+    fn pos(&self) -> i32 {
+        match self {
+            Item::Fn(f) => f.pos(),
+            Item::Type(t) => t.pos(),
+            Item::Impl(i) => i.pos(),
+            Item::Extern(x) => x.pos(),
+        }
+    }
+}
+
+/// How a method takes `self`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Receiver {
+    /// No `self`: a free or associated function.
+    None,
+    /// `self`
+    Value,
+    /// `&self`
+    Ref,
+    /// `&mut self`
+    RefMut,
+}
+
+/// A parameter of a function.
+#[derive(Clone, Debug)]
+pub struct Param {
+    name: Option<Ident>,
+    index: usize,
+    ty: TypeRef,
+    attrs: Vec<Attr>,
+    pos: i32,
+}
+
+impl Param {
+    /// Returns the parameter's name if its pattern is a name alone (`x` or
+    /// `mut x`), else `None` (`(a, b): (i32, i32)`).
+    pub fn name(&self) -> Option<Ident> {
+        self.name.clone()
+    }
+
+    /// Returns the name to call the parameter in generated code: its own,
+    /// or `__arg<index>` if its pattern is not a name alone.
+    pub fn ident(&self) -> Ident {
+        match &self.name {
+            Some(n) => n.clone(),
+            None => Ident::with_pos(`__arg${self.index}`.to_string().as_str(), self.pos),
+        }
+    }
+
+    /// Returns its position among the parameters (not counting `self`).
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Returns its type as written.
+    pub fn ty(&self) -> &TypeRef {
+        &self.ty
+    }
+
+    /// Returns its attributes.
+    pub fn attrs(&self) -> &Vec<Attr> {
+        &self.attrs
+    }
+
+    /// Returns `true` if it has an attribute named `name`.
+    pub fn has_attr(&self, name: &str) -> bool {
+        has(self.attrs.as_slice(), name)
+    }
+
+    /// Parses its `#[ns(...)]` attributes into `T` (see [`FromAttrs`]).
+    pub fn parse_attrs<T: FromAttrs>(&self, ns: &str) -> Result<T, Error> {
+        parse_attrs(self.attrs.as_slice(), ns, self.pos)
+    }
+}
+
+impl Spanned for Param {
+    fn pos(&self) -> i32 {
+        self.pos
+    }
+}
+
+impl ToCode for Param {
+    fn to_code(&self) -> Code {
+        self.ident().to_code()
+    }
+}
+
+/// A function an attribute macro is on (or one in the `impl` or `extern`
+/// block it is on), as written.
+#[derive(Clone, Debug)]
+pub struct FnInfo {
+    name: Ident,
+    module: String,
+    vis: String,
+    attrs: Vec<Attr>,
+    generics: Generics,
+    receiver: Receiver,
+    params: Vec<Param>,
+    ret: Option<TypeRef>,
+    has_body: bool,
+    is_unsafe: bool,
+    // The type of the impl it is in ("" if none).
+    owner: String,
+}
+
+impl FnInfo {
+    /// Returns the function's name.
+    pub fn name(&self) -> Ident {
+        self.name.clone()
+    }
+
+    /// Returns the path of its module from the crate's root ("" for the
+    /// root).
+    pub fn module(&self) -> &str {
+        self.module.as_str()
+    }
+
+    /// Returns its visibility as written ("" if private, `pub`,
+    /// `pub(crate)`...).
+    pub fn vis(&self) -> &str {
+        self.vis.as_str()
+    }
+
+    /// Returns its attributes (its `///` comments as `#[doc(text = "...")]`).
+    pub fn attrs(&self) -> &Vec<Attr> {
+        &self.attrs
+    }
+
+    /// Returns `true` if it has an attribute named `name`.
+    pub fn has_attr(&self, name: &str) -> bool {
+        has(self.attrs.as_slice(), name)
+    }
+
+    /// Returns its documentation (`///` comments), if any.
+    pub fn doc(&self) -> Option<String> {
+        doc_of(self.attrs.as_slice())
+    }
+
+    /// Parses its `#[ns(...)]` attributes into `T` (see [`FromAttrs`]).
+    pub fn parse_attrs<T: FromAttrs>(&self, ns: &str) -> Result<T, Error> {
+        parse_attrs(self.attrs.as_slice(), ns, self.name.pos)
+    }
+
+    /// Returns its generic parameters and where clause.
+    pub fn generics(&self) -> &Generics {
+        &self.generics
+    }
+
+    /// Returns how it takes `self`.
+    pub fn receiver(&self) -> Receiver {
+        self.receiver.clone()
+    }
+
+    /// Returns its parameters (not `self`).
+    pub fn params(&self) -> &Vec<Param> {
+        &self.params
+    }
+
+    /// Returns its result type as written (`None` if it has none: `()`).
+    pub fn ret(&self) -> Option<&TypeRef> {
+        match &self.ret {
+            Some(t) => Some(t),
+            None => None,
+        }
+    }
+
+    /// Returns `true` if it has a body (functions of an `extern` block
+    /// have none).
+    pub fn has_body(&self) -> bool {
+        self.has_body
+    }
+
+    /// Returns `true` if it is an `unsafe fn`.
+    pub fn is_unsafe(&self) -> bool {
+        self.is_unsafe
+    }
+
+    /// Returns the path that calls it from code generated in its module:
+    /// `f`, or `Type::f` for a function of an `impl` block.
+    pub fn path(&self) -> Code {
+        if self.owner.len() > 0 {
+            let mut c = Code::spanned(self.owner.as_str(), self.name.pos);
+            c.push_str("::");
+            c.push(&self.name.to_code());
+            c
+        } else {
+            self.name.to_code()
+        }
+    }
+}
+
+impl Spanned for FnInfo {
+    fn pos(&self) -> i32 {
+        self.name.pos
+    }
+}
+
+/// An `impl` block an attribute macro is on, as written.
+#[derive(Clone, Debug)]
+pub struct ImplInfo {
+    self_ty: TypeRef,
+    trait_path: Option<String>,
+    attrs: Vec<Attr>,
+    generics: Generics,
+    items: Vec<FnInfo>,
+    pos: i32,
+}
+
+impl ImplInfo {
+    /// Returns the type the block is for.
+    pub fn self_ty(&self) -> &TypeRef {
+        &self.self_ty
+    }
+
+    /// Returns the trait's path as written, `None` for an inherent impl.
+    pub fn trait_path(&self) -> Option<&str> {
+        match &self.trait_path {
+            Some(t) => Some(t.as_str()),
+            None => None,
+        }
+    }
+
+    /// Returns the block's attributes.
+    pub fn attrs(&self) -> &Vec<Attr> {
+        &self.attrs
+    }
+
+    /// Returns its generic parameters and where clause.
+    pub fn generics(&self) -> &Generics {
+        &self.generics
+    }
+
+    /// Returns its functions.
+    pub fn items(&self) -> &Vec<FnInfo> {
+        &self.items
+    }
+}
+
+impl Spanned for ImplInfo {
+    fn pos(&self) -> i32 {
+        self.pos
+    }
+}
+
+/// An `extern` block an attribute macro is on, as written.
+#[derive(Clone, Debug)]
+pub struct ExternInfo {
+    abi: String,
+    attrs: Vec<Attr>,
+    items: Vec<FnInfo>,
+    pos: i32,
+}
+
+impl ExternInfo {
+    /// Returns the ABI (`C`, `js`).
+    pub fn abi(&self) -> &str {
+        self.abi.as_str()
+    }
+
+    /// Returns the block's attributes.
+    pub fn attrs(&self) -> &Vec<Attr> {
+        &self.attrs
+    }
+
+    /// Returns the functions it declares.
+    pub fn items(&self) -> &Vec<FnInfo> {
+        &self.items
+    }
+}
+
+impl Spanned for ExternInfo {
+    fn pos(&self) -> i32 {
+        self.pos
+    }
+}
+
 // --- The macro program -------------------------------------------------------
 
 /// The main of a derive macro program (the compiler makes it): reads the
@@ -1976,6 +2344,75 @@ pub fn serve<F: FnMut(&str, &TypeInfo) -> Result<Code, Error>>(mut f: F) {
     crate::io::print(out.s);
     // (Out now: a navi from before the standard output was buffered does not
     // write it out when main returns.)
+    let _ = crate::io::Write::flush(&mut crate::io::stdout());
+}
+
+/// The main of a macro program of derive and attribute macros (the
+/// compiler makes it): as [`serve`], with each request a derive's (`d`, a
+/// name and a TypeInfo) or an attribute macro's (`a`, a name, the attribute
+/// and the item).
+pub fn serve_all<
+    D: FnMut(&str, &TypeInfo) -> Result<Code, Error>,
+    A: FnMut(&str, &Attr, &Item) -> Result<Code, Error>,
+>(
+    mut derive: D,
+    mut attr: A,
+) {
+    let args: Vec<String> = crate::env::args().collect();
+    if args.len() != 2 {
+        crate::io::eprintln("usage: a macro program takes a file of requests (navi runs it)");
+        crate::process::exit(2);
+    }
+    let input = match crate::fs::read_to_string(args[1].as_str()) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::io::eprintln(`macro: ${e}`);
+            crate::process::exit(2);
+        }
+    };
+    let mut d = Dec {
+        b: input.as_bytes(),
+        i: 0,
+    };
+    let mut out = Enc { s: String::new() };
+    d.open();
+    while !d.at_close() {
+        d.open();
+        let kind = d.str();
+        let name = d.str();
+        let r = if kind == "a" {
+            let mut list = d.attrs();
+            let a = match list.pop() {
+                Some(a) => a,
+                None => d.fail(),
+            };
+            let it = d.item();
+            attr(name.as_str(), &a, &it)
+        } else {
+            let t = d.type_info();
+            derive(name.as_str(), &t)
+        };
+        d.close();
+        match r {
+            Ok(c) => {
+                out.s.push('o');
+                out.str(c.text.as_str());
+                out.s.push('[');
+                for s in c.spans.iter() {
+                    out.int(s.start as i64);
+                    out.int(s.end as i64);
+                    out.int(s.pos as i64);
+                }
+                out.s.push(']');
+            }
+            Err(e) => {
+                out.s.push('e');
+                out.int(e.pos as i64);
+                out.str(e.msg.as_str());
+            }
+        }
+    }
+    crate::io::print(out.s);
     let _ = crate::io::Write::flush(&mut crate::io::stdout());
 }
 
@@ -2125,6 +2562,146 @@ impl Dec {
             },
             is_enum,
             variants,
+        }
+    }
+
+    // [params] where: a type's or function's generics.
+    fn generics(&mut self) -> Generics {
+        let mut params = Vec::new();
+        self.open();
+        while !self.at_close() {
+            self.open();
+            let pname = self.ident();
+            let is_const = self.int() != 0;
+            let bounds = self.str();
+            let ty = self.str();
+            self.close();
+            params.push(GenericParam {
+                name: pname,
+                is_const,
+                bounds,
+                ty,
+            });
+        }
+        let where_clause = self.str();
+        Generics {
+            params,
+            where_clause,
+        }
+    }
+
+    // [kind ...]: 0 a function, 1 a type, 2 an impl, 3 an extern block.
+    fn item(&mut self) -> Item {
+        self.open();
+        let it = match self.int() {
+            0 => Item::Fn(self.fn_info()),
+            1 => Item::Type(self.type_info()),
+            2 => {
+                self.open();
+                let pos = self.int() as i32;
+                let self_ty = self.type_ref();
+                let t = self.str();
+                let trait_path = if t.len() > 0 { Some(t) } else { None };
+                let attrs = self.attrs();
+                let generics = self.generics();
+                let mut items = Vec::new();
+                self.open();
+                while !self.at_close() {
+                    items.push(self.fn_info());
+                }
+                self.close();
+                Item::Impl(ImplInfo {
+                    self_ty,
+                    trait_path,
+                    attrs,
+                    generics,
+                    items,
+                    pos,
+                })
+            }
+            _ => {
+                self.open();
+                let pos = self.int() as i32;
+                let abi = self.str();
+                let attrs = self.attrs();
+                let mut items = Vec::new();
+                self.open();
+                while !self.at_close() {
+                    items.push(self.fn_info());
+                }
+                self.close();
+                Item::Extern(ExternInfo {
+                    abi,
+                    attrs,
+                    items,
+                    pos,
+                })
+            }
+        };
+        self.close();
+        it
+    }
+
+    // [name module vis [attrs] generics receiver [params] ret body unsafe
+    // owner]; a param [name pos [attrs] type], a missing ret [].
+    fn fn_info(&mut self) -> FnInfo {
+        self.open();
+        let name = self.ident();
+        let module = self.str();
+        let vis = self.str();
+        let attrs = self.attrs();
+        let generics = self.generics();
+        let receiver = match self.int() {
+            1 => Receiver::Value,
+            2 => Receiver::Ref,
+            3 => Receiver::RefMut,
+            _ => Receiver::None,
+        };
+        let mut params = Vec::new();
+        self.open();
+        while !self.at_close() {
+            self.open();
+            let pname = self.str();
+            let pos = self.int() as i32;
+            let pattrs = self.attrs();
+            let ty = self.type_ref();
+            self.close();
+            params.push(Param {
+                name: if pname.len() > 0 {
+                    Some(Ident { name: pname, pos })
+                } else {
+                    None
+                },
+                index: params.len(),
+                ty,
+                attrs: pattrs,
+                pos,
+            });
+        }
+        self.open();
+        let ret = if self.at_close() {
+            None
+        } else {
+            let t = self.type_ref();
+            self.close();
+            Some(t)
+        };
+        let has_body = self.int() != 0;
+        let is_unsafe = self.int() != 0;
+        let owner = self.str();
+        self.close();
+        FnInfo {
+            name,
+            module,
+            vis,
+            attrs,
+            generics,
+            receiver,
+            params,
+            ret,
+            has_body,
+            is_unsafe,
+            owner,
         }
     }
 
