@@ -14,6 +14,8 @@ export function first_char(s: string): string | undefined;
  */
 export function greet(name: string): string;
 export function half(n: number): number;
+export function line(n: number): any[];
+export function moved(p: any, dx: number): any;
 export function nothing(): void;
 export function reversed(bytes: Uint8Array): Uint8Array;
 export function started(): number;

@@ -70,11 +70,11 @@ std 实现：
 | `js::Value` | 原样 | `any` |
 | `js::Func`、`fn` 值和闭包（参数） | function | 函数类型 |
 | `HashMap<String, T>` | 普通对象 | `Record<string, T>` |
-| 带 `#[derive(Serialize, Deserialize)]` 的类型 | 普通对象，按 serde 的表示方式 | `any`（第一版） |
+| 带 `#[derive(Serialize, Deserialize, ToJs, FromJs)]` 的类型 | 普通对象，按 serde 的表示方式 | `any`（第一版） |
 | `#[wasm_export]` 的结构体（阶段②） | 对应的 JS class 的实例 | 类名 |
 
 - 转换失败（类型不对、缺字段、越界）时，导出函数不运行，JS 一侧抛 `TypeError`，消息里带参数名。
-- serde 那一行：`std::js` 提供一个实现了 serde `Serializer`/`Deserializer` 的 `Value` 转换器（同 Rust 的 `serde-wasm-bindgen`），宏对没有 `ToJs`/`FromJs` 的类型生成经 serde 的调用。实现了 serde 的类型因此不用另外写转换。
+- serde 那一行：`std::js::to_value` / `from_value` 经 serde 转换（同 Rust 的 `serde-wasm-bindgen`；实现上经过 `json::Value`），`#[derive(ToJs, FromJs)]` 生成调用它们的 `ToJs`/`FromJs`。宏只看得到语法，不知道一个类型有没有实现 serde，所以要写这两个派生，不能由 `#[wasm_export]` 自动选择。
 
 ## 阶段①：`#[wasm_export]` 函数和库模块
 
@@ -218,7 +218,7 @@ const t = await fetch_title("https://example.com");
 
 前提：`docs/macros.md` 的第 1–4 步（属性宏、注册表、自定义段、给 `extern` 声明补函数体）。
 
-1. **阶段①**：`ToJs`/`FromJs` 和 std 的实现、经 serde 的转换器、`EXPORTS` 注册表和运行时登记、胶水的 `callExport`、库模块的 `init` 入口和 `start` 函数、`navi build` 输出 `.js` 和 `.d.ts`、`#[wasm_export]` 宏；程序 crate 以 js-wasm32 为目标时报错，`docs/wasm.md` 里程序模式的部分（入口、参数和环境变量、输出的文件）改掉；`tests/wasm/export_lib`（各种类型、转换错误、`start`、`.d.ts` 比较）。（2026-12-01 完成了经 serde 的转换器以外的部分：`std::js` 拆成 `js/web.navi`（只在 js-wasm32 上）、`js/convert.navi`（`ToJs`、`FromJs`、`JsError`、`EXPORTS`、`lib_main`）和 `js/export.navi`（宏，所有目标都编译）；库模块的入口是生成的 `navi_lib_main`（调用 `std::js::lib_main`：运行 `start` 函数，然后一直等待导出被调用）；导出调用走事件，编号 -2，名字经 `js_event_export` 取，错误经 `js_event_throw` 交回；`navi wasm-page <目录> <脚本>` 在无头浏览器里运行一个模块脚本，`tools/wasm_test.sh` 用它跑 `tests/wasm/export_lib/test.js`，并比较 `.d.ts`。参数上的 `#[js(...)]` 属性还不支持（解析器还不支持参数属性）。顺带修了一个各后端都有的问题：C 函数（和 wasm 导入）返回的有符号窄整数被符号扩展，而 navi 在寄存器里把窄整数统一按零扩展保存，`atoi("-1") == -1` 为 false（`tests/run/c_narrow.navi`）。）
+1. **阶段①**：`ToJs`/`FromJs` 和 std 的实现、经 serde 的转换器、`EXPORTS` 注册表和运行时登记、胶水的 `callExport`、库模块的 `init` 入口和 `start` 函数、`navi build` 输出 `.js` 和 `.d.ts`、`#[wasm_export]` 宏；程序 crate 以 js-wasm32 为目标时报错，`docs/wasm.md` 里程序模式的部分（入口、参数和环境变量、输出的文件）改掉；`tests/wasm/export_lib`（各种类型、转换错误、`start`、`.d.ts` 比较）。（2026-12-01 完成：`std::js` 拆成 `js/web.navi`（只在 js-wasm32 上）、`js/convert.navi`（`ToJs`、`FromJs`、`JsError`、`EXPORTS`、`lib_main`）和 `js/export.navi`（宏，所有目标都编译）；库模块的入口是生成的 `navi_lib_main`（调用 `std::js::lib_main`：运行 `start` 函数，然后一直等待导出被调用）；导出调用走事件，编号 -2，名字经 `js_event_export` 取，错误经 `js_event_throw` 交回；`navi wasm-page <目录> <脚本>` 在无头浏览器里运行一个模块脚本，`tools/wasm_test.sh` 用它跑 `tests/wasm/export_lib/test.js`，并比较 `.d.ts`。经 serde 的转换是 `to_value`/`from_value` 和 `#[derive(ToJs, FromJs)]`。参数上的 `#[js(...)]` 属性还不支持（解析器还不支持参数属性）。顺带修了一个各后端都有的问题：C 函数（和 wasm 导入）返回的有符号窄整数被符号扩展，而 navi 在寄存器里把窄整数统一按零扩展保存，`atoi("-1") == -1` 为 false（`tests/run/c_narrow.navi`）。）
 2. **阶段②**：句柄表、class 的生成、`FinalizationRegistry` 释放、`free()`；测试：构造、方法、getter/setter、释放后使用报错、同一对象在 JS 和 navi 两侧共享。
 3. **阶段③**：`extern "js"`、`module` 导入、不透明类型、`js::Promise`；测试：调用测试页提供的 ES 模块，异常变成 panic。
 4. **阶段④**：`promise` 导出；测试：导出函数里 `sleep`、channel、`http::Client`（用测试服务器的 fetch 端点），并发的多个调用，拒绝的 Promise。
