@@ -103,11 +103,13 @@ try {
   } catch (e) {
     blocked = e.message;
   }
+  // (Its frames, docs/traceback.md: from where it waits to the export.)
   eq(
-    blocked,
-    "dozes blocked (sleeping) in a call from JS:\n    sleep_ns\n    sleep\n    nap\n    dozes\n" +
-      "  export it with #[wasm_export(promise)], which returns a Promise",
-    "an export that blocked through a function value throws",
+    blocked.startsWith("dozes blocked (sleeping) in a call from JS:\nstd::thread::sleep()\n\t") &&
+      blocked.includes("lib.navi:271\nexport_lib::dozes()\n\t") &&
+      blocked.endsWith("lib.navi:280\n  export it with #[wasm_export(promise)], which returns a Promise"),
+    true,
+    `an export that blocked through a function value throws: ${blocked}`,
   );
   eq(m.greet("again"), "hello, again", "calls go on after one blocked");
   throws(() => m.dozes(20), Error, "dozes blocked (sleeping)", "again");
@@ -119,9 +121,10 @@ try {
   }
   eq(
     w.startsWith("waits blocked (receiving from a channel) in a call from JS:\n") &&
-      w.includes("\n    wait_promise\n    wait\n    wait_later\n    waits\n"),
+      w.includes("\nexport_lib::wait_later()\n\t") &&
+      w.includes("\nexport_lib::waits()\n\t"),
     true,
-    "one waiting for a JS promise throws",
+    `one waiting for a JS promise throws: ${w}`,
   );
   await new Promise((r) => setTimeout(r, 80));
   eq(m.napped(), 2, "the calls that blocked went on");

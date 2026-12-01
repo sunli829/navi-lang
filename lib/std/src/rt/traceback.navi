@@ -39,15 +39,11 @@ const MAX_FRAMES: usize = 100;
 // The table: where it is, its entry count, the text's start and the names
 // part (0: none).
 fn table() -> (usize, usize, usize, usize) {
+    // (The first word's halves, read as such: usize is 32 bits on wasm.)
     let t = crate::rt::func_table();
-    let w0 = unsafe { *(t as *const usize) };
-    let names = if w0 >> 32 != 0 { t + (w0 >> 32) } else { 0 };
-    (
-        t,
-        w0 & 0xffffffff,
-        unsafe { *((t + 8) as *const usize) },
-        names,
-    )
+    let at = u32_at(t + 4);
+    let names = if at != 0 { t + at } else { 0 };
+    (t, u32_at(t), unsafe { *((t + 8) as *const usize) }, names)
 }
 
 fn u32_at(a: usize) -> usize {
@@ -192,10 +188,94 @@ fn hidden(name: &str) -> bool {
     name.len() == 0 || name.starts_with("std::rt::") || name.starts_with("std::panic::")
 }
 
+/// Where a call stack goes: straight to the standard error, to the G's
+/// output capture (as a panic's message), or to a text (text()).
+pub const TO_STDERR: usize = 0;
+pub const TO_CAPTURE: usize = 1;
+pub const TO_TEXT: usize = 2;
+
+// The text: C memory (TEXT_CAP bytes, made once), how much it holds.
+static mut TEXT: usize = 0;
+static mut TEXT_LEN: usize = 0;
+const TEXT_CAP: usize = 8192;
+
+/// Empties the text (TO_TEXT).
+pub fn text_reset() {
+    if TEXT == 0 {
+        TEXT = unsafe { native::calloc_c(1, TEXT_CAP) } as usize;
+    }
+    TEXT_LEN = 0;
+}
+
+/// What the text holds: where, how many bytes.
+pub fn text() -> (usize, usize) {
+    (TEXT, TEXT_LEN)
+}
+
+fn put(s: &str, to: usize) {
+    if to != TO_TEXT {
+        native::err_put(s, to == TO_CAPTURE);
+        return;
+    }
+    let mut i = 0;
+    while i < s.len() && TEXT_LEN < TEXT_CAP {
+        unsafe {
+            *((TEXT + TEXT_LEN) as *mut u8) = *s.as_ptr().add(i);
+        }
+        TEXT_LEN += 1;
+        i += 1;
+    }
+}
+
+fn num(v: u64, hex: bool, to: usize) {
+    if to != TO_TEXT {
+        native::err_num(v, hex, to == TO_CAPTURE);
+        return;
+    }
+    let base = if hex { 16 } else { 10 };
+    if hex {
+        put("0x", to);
+    }
+    let mut n = 1;
+    let mut x = v / base;
+    while x != 0 {
+        n += 1;
+        x = x / base;
+    }
+    if TEXT_LEN + n > TEXT_CAP {
+        return;
+    }
+    let mut k = n;
+    x = v;
+    while k > 0 {
+        k -= 1;
+        let d = (x % base) as u8;
+        unsafe {
+            *((TEXT + TEXT_LEN + k) as *mut u8) = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        }
+        x = x / base;
+    }
+    TEXT_LEN += n;
+}
+
+// Where the frames of a call from JS end (js_stuck): the function that
+// makes the call, an export's wrapper or the events' handler.
+fn call_end(name: &str) -> bool {
+    let last = match name.rfind("::") {
+        Some(i) => &name[i + 2..],
+        None => name,
+    };
+    last.starts_with("__wasm_export_") || name == "std::js::web::handle_events"
+}
+
+// What frame returns once a frame ends the frames (until_call).
+const END: usize = 1 << 40;
+
 /// Prints the frames of a stack from the frame record at fp (each holds
 /// the caller's record, then the return address into the caller): within
-/// [lo, hi) if lo is not 0, else until the chain ends.
-pub fn frames(fp0: usize, lo: usize, hi: usize, system: bool, captured: bool) {
+/// [lo, hi) if lo is not 0, else until the chain ends; with until_call,
+/// before a call from JS's wrapper (call_end).
+pub fn frames(fp0: usize, lo: usize, hi: usize, system: bool, to: usize, until_call: bool) {
     let (_, _, text, names) = table();
     let top = crate::rt::stack_top() as usize;
     let mut fp = fp0;
@@ -205,12 +285,16 @@ pub fn frames(fp0: usize, lo: usize, hi: usize, system: bool, captured: bool) {
             break;
         }
         if k >= MAX_FRAMES {
-            native::err_put("...additional frames elided...\n", captured);
+            put("...additional frames elided...\n", to);
             break;
         }
         let ret = unsafe { *((fp + 8) as *const usize) };
         let next = unsafe { *(fp as *const usize) };
-        k += frame(ret, text, names, system, captured);
+        let n = frame(ret, text, names, system, to, until_call);
+        if n >= END {
+            break;
+        }
+        k += n;
         if next <= fp {
             break;
         }
@@ -219,12 +303,20 @@ pub fn frames(fp0: usize, lo: usize, hi: usize, system: bool, captured: bool) {
 }
 
 // The frames of return address ret (the inlined calls it is in, then
-// its function's): how many were shown.
-fn frame(ret: usize, text: usize, names: usize, system: bool, captured: bool) -> usize {
+// its function's): how many were shown (END plus that if its function
+// ends a call from JS).
+fn frame(
+    ret: usize,
+    text: usize,
+    names: usize,
+    system: bool,
+    to: usize,
+    until_call: bool,
+) -> usize {
     if names == 0 {
-        native::err_put("\tpc=", captured);
-        native::err_num(ret as u64, true, captured);
-        native::err_put("\n", captured);
+        put("\tpc=", to);
+        num(ret as u64, true, to);
+        put("\n", to);
         return 1;
     }
     let (i, start) = match func_of(ret) {
@@ -233,9 +325,9 @@ fn frame(ret: usize, text: usize, names: usize, system: bool, captured: bool) ->
             if !system {
                 return 0;
             }
-            native::err_put("?()\n\tpc=", captured);
-            native::err_num(ret as u64, true, captured);
-            native::err_put("\n", captured);
+            put("?()\n\tpc=", to);
+            num(ret as u64, true, to);
+            put("\n", to);
             return 1;
         }
     };
@@ -247,10 +339,10 @@ fn frame(ret: usize, text: usize, names: usize, system: bool, captured: bool) ->
     while inl >= 0 {
         let (name, parent, cfile, cline) = inl_call(i, inl as usize);
         if system || !hidden(name) {
-            native::err_put(name, captured);
-            native::err_put("(...)\n\t", captured);
-            put_line(file, line, captured);
-            native::err_put("\n", captured);
+            put(name, to);
+            put("(...)\n\t", to);
+            put_line(file, line, to);
+            put("\n", to);
             shown += 1;
         }
         file = cfile;
@@ -258,27 +350,30 @@ fn frame(ret: usize, text: usize, names: usize, system: bool, captured: bool) ->
         inl = parent;
     }
     let name = func_name(i);
+    if until_call && call_end(name) {
+        return END + shown;
+    }
     if !system && hidden(name) {
         return shown;
     }
-    native::err_put(name, captured);
-    native::err_put("()\n\t", captured);
-    put_line(file, line, captured);
+    put(name, to);
+    put("()\n\t", to);
+    put_line(file, line, to);
     if OFFSETS {
-        native::err_put(" +", captured);
-        native::err_num((rel + 1) as u64, true, captured);
+        put(" +", to);
+        num((rel + 1) as u64, true, to);
     }
-    native::err_put("\n", captured);
+    put("\n", to);
     shown + 1
 }
 
-fn put_line(file: &str, line: usize, captured: bool) {
+fn put_line(file: &str, line: usize, to: usize) {
     if file.len() > 0 {
-        native::err_put(file, captured);
-        native::err_put(":", captured);
-        native::err_num(line as u64, false, captured);
+        put(file, to);
+        put(":", to);
+        num(line as u64, false, to);
     } else {
-        native::err_put("?", captured);
+        put("?", to);
     }
 }
 
@@ -289,9 +384,10 @@ pub fn here(captured: bool) {
     if mode == NONE {
         return;
     }
-    native::err_put("\nthread ", captured);
-    native::err_num(sched::current_id(), false, captured);
-    native::err_put(" [running]:\n", captured);
+    let to = if captured { TO_CAPTURE } else { TO_STDERR };
+    put("\nthread ", to);
+    num(sched::current_id(), false, to);
+    put(" [running]:\n", to);
     // (Not on a scheduler record, whose stack's bounds are not kept.)
     if sched::on_scheduler() {
         return;
@@ -303,7 +399,8 @@ pub fn here(captured: bool) {
         if size != 0 { hi - size } else { 0 },
         hi,
         mode == SYSTEM,
-        captured,
+        to,
+        false,
     );
     if mode >= ALL {
         sched::print_threads(mode == SYSTEM, false);
