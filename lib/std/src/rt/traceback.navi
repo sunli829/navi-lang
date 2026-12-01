@@ -115,50 +115,75 @@ pub fn func_name(i: usize) -> &str {
     if names == 0 {
         return "";
     }
-    name_at(names, u32_at(names + 16 + 8 * i))
+    name_at(names, u32_at(names + 16 + 12 * i))
 }
 
-/// The file and line of offset rel in function i (the last row at or
-/// before it), or ("", 0).
-pub fn func_line(i: usize, rel: usize) -> (&str, usize) {
+// A file of the names part by number.
+fn file_at(names: usize, f: usize) -> &str {
+    name_at(names, u32_at(names + u32_at(names + 4) + 4 * f))
+}
+
+/// The file, line and inlined call (-1: none) of offset rel in function i
+/// (the last row at or before it), or ("", 0, -1).
+pub fn func_line(i: usize, rel: usize) -> (&str, usize, i64) {
     let names = table().3;
     if names == 0 {
-        return ("", 0);
+        return ("", 0, -1);
     }
-    let prog = u32_at(names + 16 + 8 * i + 4);
+    let prog = u32_at(names + 16 + 12 * i + 4);
     if prog == 0xffffffff {
-        return ("", 0);
+        return ("", 0, -1);
     }
     let mut p = names + u32_at(names + 12) + prog;
     let rows = uleb(&mut p);
     let mut off = 0usize;
     let mut line = 0i64;
     let mut file = 0xffffffffusize;
-    let mut found_file = 0xffffffffusize;
-    let mut found_line = 0i64;
+    let mut inl = -1i64;
+    let mut found = (0xffffffffusize, 0i64, -1i64);
     let mut k = 0;
     while k < rows {
         off += uleb(&mut p) as usize;
         let zz = uleb(&mut p);
-        let d = zz >> 1;
+        let d = zz >> 2;
         line += ((d >> 1) as i64) ^ -((d & 1) as i64);
         if zz & 1 != 0 {
             file = uleb(&mut p) as usize;
         }
+        if zz & 2 != 0 {
+            inl = uleb(&mut p) as i64 - 1;
+        }
         if off > rel {
             break;
         }
-        found_file = file;
-        found_line = line;
+        found = (file, line, inl);
         k += 1;
     }
-    if found_file == 0xffffffff {
-        return ("", 0);
+    if found.0 == 0xffffffff {
+        return ("", 0, -1);
     }
-    (
-        name_at(names, u32_at(names + u32_at(names + 4) + 4 * found_file)),
-        found_line as usize,
-    )
+    (file_at(names, found.0), found.1 as usize, found.2)
+}
+
+/// Inlined call n of function i: its function's name, the inlined call
+/// it is in (-1: none), and the call's file and line.
+pub fn inl_call(i: usize, n: usize) -> (&str, i64, &str, usize) {
+    let names = table().3;
+    let at = u32_at(names + 16 + 12 * i + 8);
+    let mut p = names + u32_at(names + 12) + at;
+    let count = uleb(&mut p) as usize;
+    let mut k = 0;
+    while k < count {
+        let name = uleb(&mut p) as usize;
+        let parent = uleb(&mut p) as i64 - 1;
+        let file = uleb(&mut p) as usize;
+        let line = uleb(&mut p) as usize;
+        if k == n {
+            return (name_at(names, name), parent, file_at(names, file), line);
+        }
+        k += 1;
+    }
+    ("", -1, "", 0)
 }
 
 // Frames of the runtime and the panic machinery, not shown but with
@@ -179,15 +204,13 @@ pub fn frames(fp0: usize, lo: usize, hi: usize, system: bool, captured: bool) {
         if lo != 0 && (fp < lo || fp >= hi) {
             break;
         }
-        if k == MAX_FRAMES {
+        if k >= MAX_FRAMES {
             native::err_put("...additional frames elided...\n", captured);
             break;
         }
         let ret = unsafe { *((fp + 8) as *const usize) };
         let next = unsafe { *(fp as *const usize) };
-        if frame(ret, text, names, system, captured) {
-            k += 1;
-        }
+        k += frame(ret, text, names, system, captured);
         if next <= fp {
             break;
         }
@@ -195,34 +218,61 @@ pub fn frames(fp0: usize, lo: usize, hi: usize, system: bool, captured: bool) {
     }
 }
 
-// One frame (return address ret): whether it was shown.
-fn frame(ret: usize, text: usize, names: usize, system: bool, captured: bool) -> bool {
+// The frames of return address ret (the inlined calls it is in, then
+// its function's): how many were shown.
+fn frame(ret: usize, text: usize, names: usize, system: bool, captured: bool) -> usize {
     if names == 0 {
         native::err_put("\tpc=", captured);
         native::err_num(ret as u64, true, captured);
         native::err_put("\n", captured);
-        return true;
+        return 1;
     }
     let (i, start) = match func_of(ret) {
         Some(f) => f,
         None => {
             if !system {
-                return false;
+                return 0;
             }
             native::err_put("?()\n\tpc=", captured);
             native::err_num(ret as u64, true, captured);
             native::err_put("\n", captured);
-            return true;
+            return 1;
         }
     };
+    let rel = ret - 1 - text - start;
+    let (mut file, mut line, mut inl) = func_line(i, rel);
+    let mut shown = 0;
+    // Inlined calls (as Go's, "(...)" and no offset): each at its file and
+    // line, then the function it is in at the call.
+    while inl >= 0 {
+        let (name, parent, cfile, cline) = inl_call(i, inl as usize);
+        if system || !hidden(name) {
+            native::err_put(name, captured);
+            native::err_put("(...)\n\t", captured);
+            put_line(file, line, captured);
+            native::err_put("\n", captured);
+            shown += 1;
+        }
+        file = cfile;
+        line = cline;
+        inl = parent;
+    }
     let name = func_name(i);
     if !system && hidden(name) {
-        return false;
+        return shown;
     }
     native::err_put(name, captured);
     native::err_put("()\n\t", captured);
-    let rel = ret - 1 - text - start;
-    let (file, line) = func_line(i, rel);
+    put_line(file, line, captured);
+    if OFFSETS {
+        native::err_put(" +", captured);
+        native::err_num((rel + 1) as u64, true, captured);
+    }
+    native::err_put("\n", captured);
+    shown + 1
+}
+
+fn put_line(file: &str, line: usize, captured: bool) {
     if file.len() > 0 {
         native::err_put(file, captured);
         native::err_put(":", captured);
@@ -230,12 +280,6 @@ fn frame(ret: usize, text: usize, names: usize, system: bool, captured: bool) ->
     } else {
         native::err_put("?", captured);
     }
-    if OFFSETS {
-        native::err_put(" +", captured);
-        native::err_num((rel + 1) as u64, true, captured);
-    }
-    native::err_put("\n", captured);
-    true
 }
 
 /// The running thread's call stack (after a panic's message, captured, or

@@ -757,16 +757,27 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
                 off: c.to[obj::TEXT][a] + l.off - ts[a],
                 file: fi,
                 line: l.line,
+                inl: l.inl,
             });
         }
         for f in p.funcs.iter() {
             if !c.reached(obj::TEXT, f.off) {
                 continue;
             }
+            let mut inl: Vec<obj::InlNode> = Vec::with_capacity(f.inl.len());
+            for n in f.inl.iter() {
+                inl.push(obj::InlNode {
+                    name: n.name.clone(),
+                    parent: n.parent,
+                    file: o.file_id(&p.files[n.file as usize]),
+                    line: n.line,
+                });
+            }
             o.funcs.push(obj::FuncRange {
                 name: f.name.clone(),
                 off: c.at(obj::TEXT, f.off),
                 size: f.size,
+                inl,
             });
         }
         for (off, size, push) in p.frames.iter() {
@@ -795,37 +806,46 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
 
 // The names part of the stack map table (docs/traceback.md), at the end of
 // DATA_CONST, if the program has debug information (not built with -s):
-// [file count, then where the files, names and line programs start (u32s,
-// from the part)], for each entry its function's name and line program
-// (0xffffffff: none), the files (where their names are), the names (a
-// length, then the bytes), the line programs. The table's first word gets
-// its offset from the table in the high half (0: none, as in a table an
-// older compiler made).
+// [file count, then where the files, names and programs start (u32s, from
+// the part)], for each entry its function's name, line program and inline
+// tree (where in the programs; 0xffffffff: none), the files (where their
+// names are), the names (a length, then the bytes), the programs. The
+// table's first word gets its offset from the table in the high half (0:
+// none, as in a table an older compiler made).
 //
 // A line program: a row count, then for each row the code offset's
 // increase (from the function's start), the line's increase, zigzagged,
-// times two, plus one if the file changes, then the file if it does.
+// times four, plus one if the file changes and two if the inlined call
+// does, then the file and the inlined call (+1; 0: none) that do. An
+// inline tree (as Go's): a call count, then for each the function's name,
+// the inlined call it is in (+1; 0: none), and its file and line.
 fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
     if o.funcs.len() == 0 {
         return;
     }
-    let mut name_of: HashMap<u64, String> = HashMap::new();
-    for f in o.funcs.iter() {
-        name_of.insert(f.off, f.name.clone());
+    let mut func_at: HashMap<u64, usize> = HashMap::new();
+    let mut i = 0;
+    while i < o.funcs.len() {
+        func_at.insert(o.funcs[i].off, i);
+        i += 1;
     }
-    let mut rows: Vec<(u64, u32, u32)> = Vec::with_capacity(o.lines.len());
+    let mut rows: Vec<(u64, u32, u32, i64)> = Vec::with_capacity(o.lines.len());
     for l in o.lines.iter() {
-        rows.push((l.off, l.file, l.line));
+        rows.push((l.off, l.file, l.line, l.inl));
     }
     rows.sort();
     let mut strs: Vec<u8> = Vec::new();
     let mut str_at: HashMap<String, u32> = HashMap::new();
-    let mut ents: Vec<u8> = Vec::with_capacity(8 * funcs.len());
+    let mut ents: Vec<u8> = Vec::with_capacity(12 * funcs.len());
     let mut progs: Vec<u8> = Vec::new();
     let mut r = 0usize;
     for (start, size) in funcs.iter() {
-        let name = match name_of.get(start) {
-            Some(n) => n.clone(),
+        let f = match func_at.get(start) {
+            Some(k) => Some(o.funcs[*k].clone()),
+            None => None,
+        };
+        let name = match f {
+            Some(ff) => ff.name.clone(),
             None => String::new(),
         };
         put(&mut ents, intern(&mut strs, &mut str_at, &name) as u64, 4);
@@ -836,29 +856,95 @@ fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
         while r < rows.len() && rows[r].0 < *start + *size {
             r += 1;
         }
+        // The inlined calls some code is in, and those they are in: kept,
+        // renumbered in order (the code of the others was optimized away).
+        let ninl = match f {
+            Some(ff) => ff.inl.len(),
+            None => 0,
+        };
+        let mut renum: Vec<i64> = Vec::with_capacity(ninl);
+        let mut j = 0;
+        while j < ninl {
+            renum.push(-1);
+            j += 1;
+        }
+        let mut k0 = first;
+        while k0 < r {
+            let mut n = rows[k0].3;
+            while n >= 0 && (n as usize) < ninl && renum[n as usize] < 0 {
+                renum[n as usize] = 0;
+                n = f.unwrap().inl[n as usize].parent;
+            }
+            k0 += 1;
+        }
+        let mut kept = 0i64;
+        j = 0;
+        while j < ninl {
+            if renum[j] == 0 {
+                renum[j] = kept;
+                kept += 1;
+            }
+            j += 1;
+        }
         if r == first {
             put(&mut ents, 0xffffffff, 4);
-            continue;
-        }
-        put(&mut ents, progs.len() as u64, 4);
-        crate::link::put_uleb(&mut progs, (r - first) as u64);
-        let mut off = *start;
-        let mut line = 0i64;
-        let mut file = 0xffffffffu32;
-        let mut k = first;
-        while k < r {
-            let (o2, f2, l2) = rows[k];
-            crate::link::put_uleb(&mut progs, o2 - off);
-            let d = l2 as i64 - line;
-            let zz = ((d << 1) ^ (d >> 63)) as u64;
-            crate::link::put_uleb(&mut progs, zz << 1 | if f2 != file { 1 } else { 0 });
-            if f2 != file {
-                crate::link::put_uleb(&mut progs, f2 as u64);
+        } else {
+            put(&mut ents, progs.len() as u64, 4);
+            crate::link::put_uleb(&mut progs, (r - first) as u64);
+            let mut off = *start;
+            let mut line = 0i64;
+            let mut file = 0xffffffffu32;
+            let mut inl = -1i64;
+            let mut k = first;
+            while k < r {
+                let (o2, f2, l2, n0) = rows[k];
+                let n2 = if n0 >= 0 && (n0 as usize) < ninl {
+                    renum[n0 as usize]
+                } else {
+                    -1
+                };
+                crate::link::put_uleb(&mut progs, o2 - off);
+                let d = l2 as i64 - line;
+                let zz = ((d << 1) ^ (d >> 63)) as u64;
+                let fc = if f2 != file { 1 } else { 0 };
+                let ic = if n2 != inl { 2 } else { 0 };
+                crate::link::put_uleb(&mut progs, zz << 2 | fc | ic);
+                if fc != 0 {
+                    crate::link::put_uleb(&mut progs, f2 as u64);
+                }
+                if ic != 0 {
+                    crate::link::put_uleb(&mut progs, (n2 + 1) as u64);
+                }
+                off = o2;
+                line = l2 as i64;
+                file = f2;
+                inl = n2;
+                k += 1;
             }
-            off = o2;
-            line = l2 as i64;
-            file = f2;
-            k += 1;
+        }
+        if kept > 0 {
+            let ff = f.unwrap();
+            put(&mut ents, progs.len() as u64, 4);
+            crate::link::put_uleb(&mut progs, kept as u64);
+            j = 0;
+            while j < ninl {
+                if renum[j] >= 0 {
+                    let n = ff.inl[j].clone();
+                    let at = intern(&mut strs, &mut str_at, &n.name);
+                    crate::link::put_uleb(&mut progs, at as u64);
+                    let parent = if n.parent >= 0 {
+                        renum[n.parent as usize]
+                    } else {
+                        -1
+                    };
+                    crate::link::put_uleb(&mut progs, (parent + 1) as u64);
+                    crate::link::put_uleb(&mut progs, n.file as u64);
+                    crate::link::put_uleb(&mut progs, n.line as u64);
+                }
+                j += 1;
+            }
+        } else {
+            put(&mut ents, 0xffffffff, 4);
         }
     }
     let mut files: Vec<u8> = Vec::with_capacity(4 * o.files.len());

@@ -326,8 +326,14 @@ struct Copier {
     track: bool,
     callee: &Func,
     caller_file: Option<&File>,
-    /// The caller's positions in other files (shared with its Body).
-    ext: Vec<(&File, Pos)>,
+    /// The caller's positions in other files or of inlined code (shared
+    /// with its Body).
+    ext: Vec<(&File, Pos, i64)>,
+    /// Inlining: the inlined call the callee's own code is in (an index
+    /// into the caller's inl) and where the callee's inlined calls start
+    /// there. -2: copying (instantiating), positions keep theirs.
+    node: i64,
+    node_base: i64,
     /// Instantiating (crate::mir::mono): types are made concrete
     /// (projections normalized, opaque types revealed) and the closures the
     /// function makes are copied (by the original's id; the copies go to
@@ -377,6 +383,7 @@ impl Copier {
         nf.shim = f.shim;
         nf.mono = true;
         nf.ext = f.ext.clone();
+        nf.inl = f.inl.clone();
         for t in f.captures.iter() {
             nf.captures.push(self.sty(*t));
         }
@@ -392,6 +399,8 @@ impl Copier {
             callee: f,
             caller_file: f.file,
             ext: nf.ext,
+            node: -2,
+            node_base: 0,
             info: self.info,
             copies: self.copies,
             made: self.made,
@@ -490,7 +499,8 @@ impl Copier {
         n
     }
 
-    // A position of the callee in the caller.
+    // A position of the callee in the caller: inlined, in the inlined
+    // call it is (docs/traceback.md).
     fn at(&self, pos: Pos) -> Pos {
         if self.track || pos <= 0 {
             return self.pos;
@@ -500,20 +510,30 @@ impl Copier {
             Some(f) => f,
             None => return self.pos,
         };
-        if let Some(cf) = self.caller_file {
-            if std::ptr::eq(cf, f) {
-                return p;
+        let own = self.callee.inl_of(pos);
+        let node = if self.node == -2 {
+            own
+        } else if own < 0 {
+            self.node
+        } else {
+            self.node_base + own
+        };
+        if node < 0 {
+            if let Some(cf) = self.caller_file {
+                if std::ptr::eq(cf, f) {
+                    return p;
+                }
             }
         }
         let mut ext = self.ext;
         let mut i = 0;
         while i < ext.len() {
-            if std::ptr::eq(ext[i].0, f) && ext[i].1 == p {
+            if ext[i].1 == p && ext[i].2 == node && std::ptr::eq(ext[i].0, f) {
                 return EXT_POS + i as Pos;
             }
             i += 1;
         }
-        ext.push((f, p));
+        ext.push((f, p, node));
         EXT_POS + i as Pos
     }
 
@@ -582,6 +602,8 @@ pub fn instantiate(
         callee: f,
         caller_file: f.file,
         ext: nf.ext,
+        node: -2,
+        node_base: 0,
         info: Some(info),
         copies: HashMap::new(),
         made: Vec::new(),
@@ -852,6 +874,7 @@ pub fn inline_program(
                 blocks: caller.blocks.clone(),
                 locals: caller.locals.clone(),
                 ext: caller.ext.clone(),
+                inl: caller.inl.clone(),
             };
             let n = body.blocks.len();
             let mut bi = 0;
@@ -871,6 +894,7 @@ pub fn inline_program(
             funcs[lv[k]].blocks = b.blocks;
             funcs[lv[k]].locals = b.locals;
             funcs[lv[k]].ext = b.ext;
+            funcs[lv[k]].inl = b.inl;
             k += 1;
         }
     }
@@ -939,6 +963,7 @@ pub fn inline_closures(
             blocks: caller.blocks.clone(),
             locals: caller.locals.clone(),
             ext: caller.ext.clone(),
+            inl: caller.inl.clone(),
         };
         let none: Vec<&Type> = Vec::new();
         for k in ks.iter() {
@@ -962,6 +987,7 @@ pub fn inline_closures(
             funcs[i].blocks = b.blocks;
             funcs[i].locals = b.locals;
             funcs[i].ext = b.ext;
+            funcs[i].inl = b.inl;
             changed[i] = true;
         }
         i += 1;
@@ -974,7 +1000,8 @@ pub fn inline_closures(
 struct Body {
     blocks: Vec<&mut Block>,
     locals: Vec<&mut Local>,
-    ext: Vec<(&File, Pos)>,
+    ext: Vec<(&File, Pos, i64)>,
+    inl: Vec<InlCall>,
 }
 
 /// Replaces the call ending block bi of the body with a copy of callee.
@@ -1010,6 +1037,23 @@ fn inline_call(
         }
         track = is_track_caller(d);
     }
+    // The call's node in the caller's inline tree (docs/traceback.md),
+    // in the inlined call the call itself is in; the callee's own inlined
+    // calls follow it.
+    let call_node = if pos >= EXT_POS && ((pos - EXT_POS) as usize) < body.ext.len() {
+        body.ext[(pos - EXT_POS) as usize].2
+    } else {
+        -1
+    };
+    let node = body.inl.len() as i64;
+    let mut inl = body.inl;
+    if !track {
+        inl.push(InlCall {
+            name: callee.name.clone(),
+            parent: call_node,
+            pos,
+        });
+    }
     let cp = &mut Copier {
         ctx: Some(info.ctx),
         m,
@@ -1022,10 +1066,28 @@ fn inline_call(
         callee,
         caller_file: caller.file,
         ext: body.ext,
+        node: if track { call_node } else { node },
+        node_base: node + 1,
         info: None,
         copies: HashMap::new(),
         made: Vec::new(),
     };
+    // (Their positions are the caller's now: where each call is.)
+    if !track {
+        for c in callee.inl.iter() {
+            let parent = if c.parent < 0 {
+                node
+            } else {
+                node + 1 + c.parent
+            };
+            let at = cp.at(c.pos);
+            inl.push(InlCall {
+                name: c.name.clone(),
+                parent,
+                pos: at,
+            });
+        }
+    }
     for l in callee.locals.iter() {
         body.locals.push(&mut Local {
             ty: cp.sty(l.ty),
