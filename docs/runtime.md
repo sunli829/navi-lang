@@ -19,9 +19,9 @@
 检查：
 
 - **运行时**：分配器每次离开快路径（大约每个 span 一次）时检查，在 g0 上或由停住世界的 G 分配，立即 `fatal`（`gc::allocation_allowed`）。
-- **编译时**：函数标 `#[noheap]`，编译器在逃逸分析和装箱之后检查它和它调用的一切（`mir/noheap.navi`，同 Go 的 `//go:nowritebarrierrec`）：装箱局部变量、调用分配器或 `alloc`/`alloc_array`、经函数值或 `dyn` 调用，都报错，并给出调用链。只通向 panic 的代码不算（程序在那里结束）；代码生成器生成的内建实现（shim）看不到。已标注：`poll_loop`、`sysmon_loop`、`mloop`、`find_runnable`、`run_timers`、`release_locks`、`exit_g`、`os_cond_wait_ns`、`stop_the_world`、`start_the_world`。
+- **编译时**：函数标 `#[forbid(heap)]`（`docs/effects.md`，原来的 `#[noheap]`），编译器在逃逸分析和装箱之后检查它和它调用的一切（`mir/effects.navi`，同 Go 的 `//go:nowritebarrierrec`）：装箱局部变量、调用分配器或 `alloc`/`alloc_array`、经函数值或 `dyn` 调用，都报错，并给出调用链。只通向 panic 的代码不算（程序在那里结束）；代码生成器生成的内建实现（shim）看不到。已标注：`poll_loop`、`sysmon_loop`、`mloop`、`find_runnable`、`run_timers`、`release_locks`、`exit_g`、`os_cond_wait_ns`、`stop_the_world`、`start_the_world`。
 
-上一个 release 的编译器不认识 `#[noheap]`，忽略它；stage2 起检查。
+上一个 release 的编译器不认识 `#[forbid]`，忽略它；stage2 起检查。
 
 ## 2. 生成的代码使用的运行时布局
 

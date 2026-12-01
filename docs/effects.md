@@ -104,7 +104,7 @@ Go 在这种情况下以 `fatal error: all goroutines are asleep - deadlock!` �
 
 ## 分步计划
 
-1. **通用机制**：效果表、`#[effect]`/`#[forbid]`、MIR 上的分析和见证、报错；`noheap.navi` 改写成 `heap` 效果；std 里的 `#[noheap]`（约 28 处）全部改成 `#[forbid(heap)]`，`#[noheap]` 从编译器认识的属性里去掉（写它报未知属性）；检查的内容不变，报错信息加上调用链。测试：`tests/ui/noheap.navi` 改成 `#[forbid(heap)]`。（自举用的 v0.0.10 不认识 `#[forbid]`，按未知的函数属性忽略，所以 stage1 编 std 时不做这项检查，stage2 起照常检查。）
+1. **通用机制**：效果表、`#[effect]`/`#[forbid]`、MIR 上的分析和见证、报错；`noheap.navi` 改写成 `heap` 效果；std 里的 `#[noheap]`（16 处，都在运行时里）全部改成 `#[forbid(heap)]`，`#[noheap]` 从编译器认识的属性里去掉（写它报未知属性）；检查的内容不变，报错信息加上调用链。测试：`tests/ui/noheap.navi` 改成 `#[forbid(heap)]`。（自举用的 v0.0.10 不认识 `#[forbid]`，按未知的函数属性忽略，所以 stage1 编 std 时不做这项检查，stage2 起照常检查。）
 2. **`block` 效果**：拆开 `recv`、`run_select` 的阻塞和非阻塞两条路；标上表里的源头和公开的 `Mutex`/`RwLock`；std 内部只做计算的锁换成内部的不标记的锁；`#[wasm_export]` 给非 `promise` 包装函数生成 `#[forbid(block)]`。测试：`tests/derive/badjs` 加会阻塞的导出函数（直接、经过第三方 crate、经过 trait 方法）；`try_recv`、带 `default` 的 `select` 不报。
 3. **库的摘要**：效果集合存进单独编译的库的摘要；测试：阻塞发生在单独编译的依赖里，开关构建缓存各一次。
 4. **运行时报错**：等待原因、报告函数、放弃的调用、新的事件处理 G；测试：`tests/wasm/export_lib` 里经过函数指针阻塞的导出函数，报错信息和之后的调用。

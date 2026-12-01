@@ -1,12 +1,22 @@
-//! #[noheap]: a function that must not allocate GC memory, nor anything it
-//! calls (as Go's //go:nowritebarrierrec and the like): the runtime's code
-//! on a scheduler record (g0), the poller and sysmon, and the G holding the
-//! world stopped. Checked after escape analysis and boxing (a local whose
-//! address escapes is a heap cell: the runtime's past mistakes), over the
-//! program's MIR: a function may allocate if it boxes a local, calls the
-//! alloc intrinsics, calls a function that may, or calls through a
-//! function value or dyn (not known). A call that does not return (a panic,
-//! fatal) is left out: the program ends there.
+//! Effects (docs/effects.md): what a function may do (allocate GC memory,
+//! block), carried from where it is done up the call graph, against
+//! functions that #[forbid(...)] it (as Go's //go:nowritebarrierrec and the
+//! like). Checked after escape analysis and boxing (a local whose address
+//! escapes is a heap cell: the runtime's past mistakes), over the program's
+//! MIR; a function has an effect if it does it itself or calls a function
+//! that may. A call that does not return (a panic, fatal) is left out: the
+//! program ends there.
+//!
+//! - heap: a local in a heap cell, the alloc intrinsics, the collector's
+//!   allocator; a call through a function value or dyn counts (not known: the
+//!   runtime's code on scheduler records, the poller, sysmon and with the world
+//!   stopped must not allocate).
+//! - block: a function marked #[effect(block)] (std's runtime: where a green
+//!   thread stops); a call through a function value or dyn does not count (the
+//!   runtime reports what blocks then).
+//!
+//! #[effect(name)] is std's alone. #[forbid(e, ..., note = "...")]: the
+//! note, if any, says what the function is in the error.
 
 use std::collections::HashMap;
 
@@ -17,24 +27,145 @@ use crate::{
     types::collect::{Info, has_attr},
 };
 
-// What a function may allocate through ("": nothing).
+// An effect: its name, what a function with it does (for errors), and
+// whether a call through a function value or dyn has it.
+struct Effect {
+    name: &str,
+    verb: &str,
+    unknown: bool,
+}
+
+const EFFECTS: [Effect; 2] = [
+    Effect {
+        name: "heap",
+        verb: "allocate",
+        unknown: true,
+    },
+    Effect {
+        name: "block",
+        verb: "block",
+        unknown: false,
+    },
+];
+
+fn effect_named(name: &str) -> i64 {
+    let mut i = 0;
+    while i < EFFECTS.len() {
+        if EFFECTS[i].name == name {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+// What functions' effects come through ("": none), by effect.
 struct Check {
     by_def: HashMap<u32, &mut Func>,
     // A trait method's bodies (its impls' and default) with their self
     // types' heads (crate::mir::escape::head; [-1]: any), by "trait.name".
     impls: HashMap<String, Vec<(&mut Func, Vec<i64>)>>,
-    // By func id: the reason (empty: none); in progress while visited.
-    memo: HashMap<u32, String>,
+    // By effect and func id: the reason (empty: none); in progress while
+    // visited.
+    memo: HashMap<String, String>,
 }
 
-/// Reports, for every #[noheap] function among funcs, a way it may allocate.
-pub fn check(info: &mut Info, funcs: &Vec<&mut Func>) {
-    let mut marked: Vec<&mut Func> = Vec::new();
-    for f in funcs.iter() {
-        if let Some(d) = f.def {
-            if fn_attr(d, "noheap") {
-                marked.push(*f);
+// A function's #[forbid(...)]: the effects, and its note ("" if none).
+fn forbidden(d: &Def) -> (Vec<usize>, String, Vec<String>) {
+    let mut effs: Vec<usize> = Vec::new();
+    let mut note = String::new();
+    let mut bad: Vec<String> = Vec::new();
+    let attrs = match &d.node {
+        Node::Item(Item::Fn(fd)) => fd.base.attrs.clone(),
+        _ => return (effs, note, bad),
+    };
+    for a in attrs.iter() {
+        if a.path.segments.len() != 1 || a.path.segments[0].name.value != "forbid" {
+            continue;
+        }
+        let toks = &a.args;
+        let mut i = 0;
+        while i < toks.len() {
+            let t = toks[i];
+            if t.kind == crate::syntax::token::IDENT {
+                if t.text == "note"
+                    && i + 2 < toks.len()
+                    && toks[i + 1].kind == crate::syntax::token::EQ
+                {
+                    note = String::from_utf8_lossy(
+                        crate::mir::expr::unquote(toks[i + 2].text).as_slice(),
+                    );
+                    i += 3;
+                    continue;
+                }
+                let e = effect_named(t.text);
+                if e < 0 {
+                    bad.push(t.text.to_string());
+                } else {
+                    effs.push(e as usize);
+                }
             }
+            i += 1;
+        }
+    }
+    (effs, note, bad)
+}
+
+// Whether d is marked #[effect(e)].
+fn marked_effect(d: &Def, e: usize) -> bool {
+    let attrs = match &d.node {
+        Node::Item(Item::Fn(fd)) => fd.base.attrs.clone(),
+        _ => return false,
+    };
+    for a in attrs.iter() {
+        if a.path.segments.len() != 1 || a.path.segments[0].name.value != "effect" {
+            continue;
+        }
+        for t in a.args.iter() {
+            if t.kind == crate::syntax::token::IDENT && t.text == EFFECTS[e].name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Reports, for every function among funcs that #[forbid]s an effect, a
+/// way it may have it; and #[effect] outside std.
+pub fn check(info: &mut Info, funcs: &Vec<&mut Func>) {
+    let mut marked: Vec<(&mut Func, Vec<usize>, String)> = Vec::new();
+    for f in funcs.iter() {
+        let d = match f.def {
+            Some(d) => d,
+            None => continue,
+        };
+        if f.mono {
+            continue;
+        }
+        if !d.krate.is_std && fn_attr(d, "effect") {
+            if let Some(col) = info.c {
+                col.errorf(
+                    d.file,
+                    d.pos,
+                    "#[effect] is std's (its runtime marks where effects are done)".to_string(),
+                );
+            }
+        }
+        if !fn_attr(d, "forbid") {
+            continue;
+        }
+        let (effs, note, bad) = forbidden(d);
+        for b in bad.iter() {
+            if let Some(col) = info.c {
+                col.errorf(
+                    d.file,
+                    d.pos,
+                    `unknown effect ${b} in #[forbid] (heap, block)`.to_string(),
+                );
+            }
+        }
+        if effs.len() > 0 {
+            marked.push((*f, effs, note));
         }
     }
     if marked.len() == 0 {
@@ -77,16 +208,21 @@ pub fn check(info: &mut Info, funcs: &Vec<&mut Func>) {
             }
         }
     }
-    for f in marked.iter() {
-        let why = c.allocates(*f);
-        if why.len() > 0 {
+    for (f, effs, note) in marked.iter() {
+        for e in effs.iter() {
+            let why = c.has(*e, *f);
+            if why.len() == 0 {
+                continue;
+            }
             let d = f.def.unwrap();
+            let what = if note.len() > 0 {
+                note.clone()
+            } else {
+                `#[forbid(${EFFECTS[*e].name})] function ${d.name} may ${EFFECTS[*e].verb}`
+                    .to_string()
+            };
             if let Some(col) = info.c {
-                col.errorf(
-                    d.file,
-                    d.pos,
-                    `#[noheap] function ${d.name} may allocate: ${why}`.to_string(),
-                );
+                col.errorf(d.file, d.pos, `${what}: ${why}`.to_string());
             }
         }
     }
@@ -153,19 +289,20 @@ fn fn_attr(d: &Def, name: &str) -> bool {
 }
 
 impl Check {
-    // How f may allocate ("": it does not).
-    fn allocates(&mut self, f: &Func) -> String {
-        if let Some(r) = self.memo.get(&f.id) {
+    // How f may have effect e ("": it does not).
+    fn has(&mut self, e: usize, f: &Func) -> String {
+        let key = `${e}.${f.id}`.to_string();
+        if let Some(r) = self.memo.get(&key) {
             return r.clone();
         }
         // (A cycle: what the rest of it does decides.)
-        self.memo.insert(f.id, String::new());
-        let why = self.walk(f);
-        self.memo.insert(f.id, why.clone());
+        self.memo.insert(key.clone(), String::new());
+        let why = self.walk(e, f);
+        self.memo.insert(key, why.clone());
         why
     }
 
-    fn walk(&mut self, f: &Func) -> String {
+    fn walk(&mut self, e: usize, f: &Func) -> String {
         let live = going_on(f);
         let mut bi = 0;
         while bi < f.blocks.len() {
@@ -178,6 +315,9 @@ impl Check {
             }
             for s in b.stmts.iter() {
                 if let Stmt::Box { local, .. } = s {
+                    if EFFECTS[e].name != "heap" {
+                        continue;
+                    }
                     let name = f.locals[*local].name.clone();
                     return if name.len() > 0 {
                         `${f.name} keeps ${name} in a heap cell (its address escapes)`.to_string()
@@ -187,7 +327,7 @@ impl Check {
                     };
                 }
                 if let Stmt::PushDefer { fn_op, .. } = s {
-                    let why = self.call(f, fn_op);
+                    let why = self.call(e, f, fn_op);
                     if why.len() > 0 {
                         return why;
                     }
@@ -198,7 +338,7 @@ impl Check {
                 if *target < 0 {
                     continue;
                 }
-                let why = self.call(f, fn_op);
+                let why = self.call(e, f, fn_op);
                 if why.len() > 0 {
                     return why;
                 }
@@ -207,15 +347,17 @@ impl Check {
         String::new()
     }
 
-    // How a call in f through fn_op may allocate.
-    fn call(&mut self, f: &Func, fn_op: &Operand) -> String {
-        if fn_op.is_copy() {
-            return `${f.name} calls through a function value`.to_string();
+    // How a call in f through fn_op may have effect e.
+    fn call(&mut self, e: usize, f: &Func, fn_op: &Operand) -> String {
+        let heap = EFFECTS[e].name == "heap";
+        if fn_op.is_copy() || fn_op.constant().kind != C_FN {
+            return if EFFECTS[e].unknown {
+                `${f.name} calls through a function value`.to_string()
+            } else {
+                String::new()
+            };
         }
         let c = fn_op.constant();
-        if c.kind != C_FN {
-            return `${f.name} calls through a function value`.to_string();
-        }
         let r = c.fn_ref.unwrap();
         if r.closure.is_some() || r.ctor {
             return String::new();
@@ -224,22 +366,26 @@ impl Check {
             Some(d) => d,
             None => return String::new(),
         };
+        if marked_effect(d, e) {
+            return `${f.name} calls ${d.name}, which may ${EFFECTS[e].verb}`.to_string();
+        }
         if d.kind == resolve::DEF_EXTERN_FN || fn_attr(d, "asm") {
             return String::new();
         }
         if fn_attr(d, "intrinsic") {
-            return if crate::mir::intrinsic::has(d.name.as_str(), crate::mir::intrinsic::ALLOCATES)
+            return if heap
+                && crate::mir::intrinsic::has(d.name.as_str(), crate::mir::intrinsic::ALLOCATES)
             {
                 `${f.name} calls ${d.name}`.to_string()
             } else {
                 String::new()
             };
         }
-        if allocator(d) {
+        if heap && allocator(d) {
             return `${f.name} calls the allocator (${d.name})`.to_string();
         }
         if let Some(g) = r.inst {
-            let why = self.allocates(g);
+            let why = self.has(e, g);
             if why.len() > 0 {
                 return `${f.name} calls ${why}`.to_string();
             }
@@ -267,7 +413,7 @@ impl Check {
                     if !crate::mir::escape::heads_meet(h, &ch) {
                         continue;
                     }
-                    let why = self.allocates(*g);
+                    let why = self.has(e, *g);
                     if why.len() > 0 {
                         return `${f.name} calls ${why}`.to_string();
                     }
@@ -279,7 +425,7 @@ impl Check {
             Some(g) => *g,
             None => return String::new(),
         };
-        let why = self.allocates(g);
+        let why = self.has(e, g);
         if why.len() > 0 {
             return `${f.name} calls ${why}`.to_string();
         }
