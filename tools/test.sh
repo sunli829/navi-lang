@@ -132,7 +132,9 @@ if [ "$(uname -s)" = Darwin ] && command -v clang > /dev/null && command -v objd
 fi
 # navi test and navi bench on a crate with passing and failing tests.
 set +e
-"$navi" test tests/harness > "$tmp/harness.out" 2>/dev/null
+# (Without call stacks: they name threads and full paths; tests/run/traceback
+# has them.)
+NAVI_TRACEBACK=none "$navi" test tests/harness > "$tmp/harness.out" 2>/dev/null
 code=$?
 # (A failed test's panic message names its file by its full path.)
 got_out=$(grep -v ' panicked at ' "$tmp/harness.out")

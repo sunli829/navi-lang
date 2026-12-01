@@ -284,7 +284,7 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
         let off = ftab_off as u64;
         let a = find(&part.starts[obj::DATA_CONST], off);
         part.ftab = a as i64;
-        let n = rd(&dc, off as usize, 8);
+        let n = rd(&dc, off as usize, 4);
         part.maps = off + rd(&dc, off as usize + 16, 8);
         part.maps_end = part.end(p, obj::DATA_CONST, a);
         let mut e = 0;
@@ -549,7 +549,7 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
     while head_len % 8 != 0 {
         head_len += 1;
     }
-    o.define("_navi_ftab", obj::DATA_CONST, 8, false);
+    let ftab_at = o.define("_navi_ftab", obj::DATA_CONST, 8, false);
     o.zeros(obj::DATA_CONST, head_len as i64);
     // The maps: per part, each reached function's (until the next map).
     let mut map_at: Vec<HashMap<u64, u64>> = Vec::new();
@@ -618,7 +618,8 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
     o.define("_navi_data_end", obj::DATA, 8, false);
     o.zeros(obj::DATA, 8);
     // The merged table: [count, text start (relocated), maps offset from
-    // the table], the entries.
+    // the table], the entries (and their functions, for names_part).
+    let mut funcs: Vec<(u64, u64)> = Vec::with_capacity(nentries);
     {
         let mut t: Vec<u8> = Vec::new();
         put(&mut t, nentries as u64, 8);
@@ -639,6 +640,7 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
                 put(&mut t, fo, 4);
                 put(&mut t, e.1, 4);
                 put(&mut t, mo, 4);
+                funcs.push((fo, e.1));
             }
             pi += 1;
         }
@@ -787,5 +789,115 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
     for n in gone.iter() {
         o.undef.remove(n);
     }
+    names_part(o, ftab_at, &funcs);
     Ok(o)
+}
+
+// The names part of the stack map table (docs/traceback.md), at the end of
+// DATA_CONST, if the program has debug information (not built with -s):
+// [file count, then where the files, names and line programs start (u32s,
+// from the part)], for each entry its function's name and line program
+// (0xffffffff: none), the files (where their names are), the names (a
+// length, then the bytes), the line programs. The table's first word gets
+// its offset from the table in the high half (0: none, as in a table an
+// older compiler made).
+//
+// A line program: a row count, then for each row the code offset's
+// increase (from the function's start), the line's increase, zigzagged,
+// times two, plus one if the file changes, then the file if it does.
+fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
+    if o.funcs.len() == 0 {
+        return;
+    }
+    let mut name_of: HashMap<u64, String> = HashMap::new();
+    for f in o.funcs.iter() {
+        name_of.insert(f.off, f.name.clone());
+    }
+    let mut rows: Vec<(u64, u32, u32)> = Vec::with_capacity(o.lines.len());
+    for l in o.lines.iter() {
+        rows.push((l.off, l.file, l.line));
+    }
+    rows.sort();
+    let mut strs: Vec<u8> = Vec::new();
+    let mut str_at: HashMap<String, u32> = HashMap::new();
+    let mut ents: Vec<u8> = Vec::with_capacity(8 * funcs.len());
+    let mut progs: Vec<u8> = Vec::new();
+    let mut r = 0usize;
+    for (start, size) in funcs.iter() {
+        let name = match name_of.get(start) {
+            Some(n) => n.clone(),
+            None => String::new(),
+        };
+        put(&mut ents, intern(&mut strs, &mut str_at, &name) as u64, 4);
+        while r < rows.len() && rows[r].0 < *start {
+            r += 1;
+        }
+        let first = r;
+        while r < rows.len() && rows[r].0 < *start + *size {
+            r += 1;
+        }
+        if r == first {
+            put(&mut ents, 0xffffffff, 4);
+            continue;
+        }
+        put(&mut ents, progs.len() as u64, 4);
+        crate::link::put_uleb(&mut progs, (r - first) as u64);
+        let mut off = *start;
+        let mut line = 0i64;
+        let mut file = 0xffffffffu32;
+        let mut k = first;
+        while k < r {
+            let (o2, f2, l2) = rows[k];
+            crate::link::put_uleb(&mut progs, o2 - off);
+            let d = l2 as i64 - line;
+            let zz = ((d << 1) ^ (d >> 63)) as u64;
+            crate::link::put_uleb(&mut progs, zz << 1 | if f2 != file { 1 } else { 0 });
+            if f2 != file {
+                crate::link::put_uleb(&mut progs, f2 as u64);
+            }
+            off = o2;
+            line = l2 as i64;
+            file = f2;
+            k += 1;
+        }
+    }
+    let mut files: Vec<u8> = Vec::with_capacity(4 * o.files.len());
+    let fnames = o.files.clone();
+    for f in fnames.iter() {
+        put(&mut files, intern(&mut strs, &mut str_at, f) as u64, 4);
+    }
+    let files_at = 16 + ents.len();
+    let strs_at = files_at + files.len();
+    let progs_at = strs_at + strs.len();
+    let mut part: Vec<u8> = Vec::with_capacity(progs_at + progs.len());
+    put(&mut part, o.files.len() as u64, 4);
+    put(&mut part, files_at as u64, 4);
+    put(&mut part, strs_at as u64, 4);
+    put(&mut part, progs_at as u64, 4);
+    part.extend_from_slice(ents.as_slice());
+    part.extend_from_slice(files.as_slice());
+    part.extend_from_slice(strs.as_slice());
+    part.extend_from_slice(progs.as_slice());
+    let mut dc = o.sects[obj::DATA_CONST];
+    align_to(&mut dc, 8);
+    let at = dc.len() as u64 - ftab_at;
+    dc.extend_from_slice(part.as_slice());
+    let w = ftab_at as usize + 4;
+    let mut i = 0;
+    while i < 4 {
+        dc[w + i] = (at >> (8 * i) as u32) as u8;
+        i += 1;
+    }
+}
+
+// Where s is in strs (a length, then the bytes), added once.
+fn intern(strs: &mut Vec<u8>, at: &mut HashMap<String, u32>, s: &String) -> u32 {
+    if let Some(a) = at.get(s) {
+        return *a;
+    }
+    let a = strs.len() as u32;
+    crate::link::put_uleb(strs, s.len() as u64);
+    strs.extend_from_slice(s.as_bytes());
+    at.insert(s.clone(), a);
+    a
 }

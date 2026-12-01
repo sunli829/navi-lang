@@ -135,7 +135,7 @@ thread 1 [running]:
 
 ## 分步计划
 
-1. **表和 panic 的调用栈**：`_navi_ftab` 收录所有函数；名字部分（函数项、名字、文件、行号表），先不带内联树（内联进来的代码先算作外层函数的一行）；panic、致命错误打印调用栈，`NAVI_TRACEBACK`；死锁报告改为带名字和等待原因；`-s` 去掉名字部分。测试：`tests/run` 里检查 panic 输出的调用栈（函数名和行号）、`NAVI_TRACEBACK=none`、`-s` 构建的输出只有地址；实测体积。
+1. **表和 panic 的调用栈**：`_navi_ftab` 收录所有函数；名字部分（函数项、名字、文件、行号表），先不带内联树（内联进来的代码先算作外层函数的一行）；panic、致命错误打印调用栈，`NAVI_TRACEBACK`；死锁报告改为带名字和等待原因；`-s` 去掉名字部分。测试：`tests/run` 里检查 panic 输出的调用栈（函数名和行号）、`NAVI_TRACEBACK=none`、`-s` 构建的输出只有地址；实测体积。（2026-12-01 完成。和上面不同的地方：`_navi_ftab` 不用改成收录所有函数：会调用别的函数的函数都有栈图，已经在表里，栈上作为调用者出现的只有它们；汇编写的运行时入口（线程起点等）不在表里，`system` 时显示为 `?()`。名字部分的位置放在表第一个字的高 32 位（低 32 位是条目数）：v0.0.10 编出的 stage1 的表那里是 0，运行时就当作没有名字。名字部分由 merge 在合并后生成（`merge::names_part`），来源是后端为 DWARF 记录的函数范围和行号（原生默认就记录）。方法的名字改成 `模块::Type<T>::m` 和 `<Type as Trait>::m`（原来是 `模块::impl::m`，编译期报错里的调用链也跟着变）。`NAVI_TRACEBACK=all` 时的其他线程、死锁、`navi test` 超时都用 `sched::print_threads`；没有名字部分时照旧先打印 `mstart at`，给 `tools/symbolize.py` 用。实测：编译器 14.48 MB → 15.13 MB（+4.5%），一个小程序 558 KB → 575 KB（+3%）；`-s` 时和原来一样大。测试：`tests/run/traceback.navi`（帧和行号、`none`、`all` 时另一个线程和它的等待原因、`system`、`-s` 只有地址），`tests/run/fatal.navi` 的死锁带线程的等待原因和 `main::main()`；`tools/test.sh` 跑 `tests/harness` 时设 `NAVI_TRACEBACK=none`（调用栈里有线程号和完整路径）。）
 2. **内联树**：内联记录节点，位置带节点号，表里加内联树，打印时展开内联帧。测试：panic 发生在内联进来的函数里（含 std 的 `Vec::index`），内联的帧和调用位置都列出来；`#[track_caller]` 的照旧报调用处。
 3. **wasm**：同一张表在 wasm 上生成（行号按块号）；阻塞报错由 navi 自己按表写出帧（交给 JS 的是文本），JS 不再解析 name 段；name 段写完整路径，`-s` 时不写。测试：`tests/wasm` 里 panic 的调用栈，`export_lib` 的报错带完整路径和行号。
 

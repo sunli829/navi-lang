@@ -1,0 +1,267 @@
+//! Call stacks (docs/traceback.md): the names part of the stack map table
+//! (written by the compiler's merge::names_part) turns return addresses
+//! into functions and lines, printed after a panic's message, a fatal
+//! error's and at a deadlock (NAVI_TRACEBACK says how much). Nothing here
+//! allocates GC memory: a panic may come while memory ran out, a fatal
+//! error on a scheduler record.
+
+use crate::rt::{native, sched};
+
+/// How much a call stack shows (NAVI_TRACEBACK, as Go's GOTRACEBACK).
+pub const NONE: usize = 0;
+/// The thread in trouble (the default).
+pub const SINGLE: usize = 1;
+/// Every thread.
+pub const ALL: usize = 2;
+/// Every thread, with the runtime's own frames.
+pub const SYSTEM: usize = 3;
+
+/// What NAVI_TRACEBACK says.
+pub fn mode() -> usize {
+    match native::getenv_c(b"NAVI_TRACEBACK\0") {
+        Some("none") | Some("0") => NONE,
+        Some("all") => ALL,
+        Some("system") => SYSTEM,
+        _ => SINGLE,
+    }
+}
+
+// Whether a frame shows its return address's offset in the function (not
+// on wasm, whose return addresses are a function and a block).
+#[cfg(not(target_arch = "wasm32"))]
+const OFFSETS: bool = true;
+#[cfg(target_arch = "wasm32")]
+const OFFSETS: bool = false;
+
+/// At most this many frames of a stack.
+const MAX_FRAMES: usize = 100;
+
+// The table: where it is, its entry count, the text's start and the names
+// part (0: none).
+fn table() -> (usize, usize, usize, usize) {
+    let t = crate::rt::func_table();
+    let w0 = unsafe { *(t as *const usize) };
+    let names = if w0 >> 32 != 0 { t + (w0 >> 32) } else { 0 };
+    (
+        t,
+        w0 & 0xffffffff,
+        unsafe { *((t + 8) as *const usize) },
+        names,
+    )
+}
+
+fn u32_at(a: usize) -> usize {
+    unsafe { *(a as *const u32) as usize }
+}
+
+fn uleb(p: &mut usize) -> u64 {
+    let mut v = 0u64;
+    let mut shift = 0;
+    loop {
+        let b = unsafe { *(*p as *const u8) };
+        *p += 1;
+        v = v | ((b & 0x7f) as u64) << shift;
+        shift += 7;
+        if b < 0x80 {
+            return v;
+        }
+    }
+}
+
+// A string of the names part: at off in its strings, a length then bytes.
+fn name_at(names: usize, off: usize) -> &str {
+    let mut p = names + u32_at(names + 8) + off;
+    let n = uleb(&mut p) as usize;
+    crate::rt::str_from_raw(p as *const u8, n)
+}
+
+/// Whether the table has its names part (not built with -s).
+pub fn has_names() -> bool {
+    table().3 != 0
+}
+
+/// The entry of the function return address pc is in (its index and its
+/// start's offset in the text), or none.
+pub fn func_of(pc: usize) -> Option<(usize, usize)> {
+    let (t, n, text, _) = table();
+    if pc <= text {
+        return None;
+    }
+    let at = pc - 1 - text;
+    let mut lo = 0;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if u32_at(t + 24 + 12 * mid) <= at {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return None;
+    }
+    let e = t + 24 + 12 * (lo - 1);
+    let start = u32_at(e);
+    if at >= start + u32_at(e + 4) {
+        return None;
+    }
+    Some((lo - 1, start))
+}
+
+/// The name of function i of the table ("" without the names part).
+pub fn func_name(i: usize) -> &str {
+    let names = table().3;
+    if names == 0 {
+        return "";
+    }
+    name_at(names, u32_at(names + 16 + 8 * i))
+}
+
+/// The file and line of offset rel in function i (the last row at or
+/// before it), or ("", 0).
+pub fn func_line(i: usize, rel: usize) -> (&str, usize) {
+    let names = table().3;
+    if names == 0 {
+        return ("", 0);
+    }
+    let prog = u32_at(names + 16 + 8 * i + 4);
+    if prog == 0xffffffff {
+        return ("", 0);
+    }
+    let mut p = names + u32_at(names + 12) + prog;
+    let rows = uleb(&mut p);
+    let mut off = 0usize;
+    let mut line = 0i64;
+    let mut file = 0xffffffffusize;
+    let mut found_file = 0xffffffffusize;
+    let mut found_line = 0i64;
+    let mut k = 0;
+    while k < rows {
+        off += uleb(&mut p) as usize;
+        let zz = uleb(&mut p);
+        let d = zz >> 1;
+        line += ((d >> 1) as i64) ^ -((d & 1) as i64);
+        if zz & 1 != 0 {
+            file = uleb(&mut p) as usize;
+        }
+        if off > rel {
+            break;
+        }
+        found_file = file;
+        found_line = line;
+        k += 1;
+    }
+    if found_file == 0xffffffff {
+        return ("", 0);
+    }
+    (
+        name_at(names, u32_at(names + u32_at(names + 4) + 4 * found_file)),
+        found_line as usize,
+    )
+}
+
+// Frames of the runtime and the panic machinery, not shown but with
+// NAVI_TRACEBACK=system.
+fn hidden(name: &str) -> bool {
+    name.len() == 0 || name.starts_with("std::rt::") || name.starts_with("std::panic::")
+}
+
+/// Prints the frames of a stack from the frame record at fp (each holds
+/// the caller's record, then the return address into the caller): within
+/// [lo, hi) if lo is not 0, else until the chain ends.
+pub fn frames(fp0: usize, lo: usize, hi: usize, system: bool, captured: bool) {
+    let (_, _, text, names) = table();
+    let top = crate::rt::stack_top() as usize;
+    let mut fp = fp0;
+    let mut k = 0;
+    while fp != 0 && fp != top {
+        if lo != 0 && (fp < lo || fp >= hi) {
+            break;
+        }
+        if k == MAX_FRAMES {
+            native::err_put("...additional frames elided...\n", captured);
+            break;
+        }
+        let ret = unsafe { *((fp + 8) as *const usize) };
+        let next = unsafe { *(fp as *const usize) };
+        if frame(ret, text, names, system, captured) {
+            k += 1;
+        }
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+}
+
+// One frame (return address ret): whether it was shown.
+fn frame(ret: usize, text: usize, names: usize, system: bool, captured: bool) -> bool {
+    if names == 0 {
+        native::err_put("\tpc=", captured);
+        native::err_num(ret as u64, true, captured);
+        native::err_put("\n", captured);
+        return true;
+    }
+    let (i, start) = match func_of(ret) {
+        Some(f) => f,
+        None => {
+            if !system {
+                return false;
+            }
+            native::err_put("?()\n\tpc=", captured);
+            native::err_num(ret as u64, true, captured);
+            native::err_put("\n", captured);
+            return true;
+        }
+    };
+    let name = func_name(i);
+    if !system && hidden(name) {
+        return false;
+    }
+    native::err_put(name, captured);
+    native::err_put("()\n\t", captured);
+    let rel = ret - 1 - text - start;
+    let (file, line) = func_line(i, rel);
+    if file.len() > 0 {
+        native::err_put(file, captured);
+        native::err_put(":", captured);
+        native::err_num(line as u64, false, captured);
+    } else {
+        native::err_put("?", captured);
+    }
+    if OFFSETS {
+        native::err_put(" +", captured);
+        native::err_num((rel + 1) as u64, true, captured);
+    }
+    native::err_put("\n", captured);
+    true
+}
+
+/// The running thread's call stack (after a panic's message, captured, or
+/// a fatal error's), and every other thread's if NAVI_TRACEBACK says so.
+pub fn here(captured: bool) {
+    let mode = mode();
+    if mode == NONE {
+        return;
+    }
+    native::err_put("\nthread ", captured);
+    native::err_num(sched::current_id(), false, captured);
+    native::err_put(" [running]:\n", captured);
+    // (Not on a scheduler record, whose stack's bounds are not kept.)
+    if sched::on_scheduler() {
+        return;
+    }
+    let hi = sched::current_stack_hi();
+    let size = sched::current_stack_size();
+    frames(
+        crate::rt::frame_address() as usize,
+        if size != 0 { hi - size } else { 0 },
+        hi,
+        mode == SYSTEM,
+        captured,
+    );
+    if mode >= ALL {
+        sched::print_threads(mode == SYSTEM, false);
+    }
+}
