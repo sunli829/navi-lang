@@ -1,0 +1,236 @@
+//! `#[wasm_export]` (docs/wasm-bindgen.md): an attribute macro (std's own,
+//! built for the host like serde's derives) that makes a function of a
+//! library built for js-wasm32 callable from JS.
+
+use crate::{
+    macros::{Attr, AttrValue, Code, Error, Ident, Item, Receiver, TypeKind, TypeRef, quote},
+    string::{String, ToString},
+    vec::Vec,
+};
+
+/// Exports a function to JS (on js-wasm32; elsewhere it adds nothing):
+/// the module's generated JS (`navi build --target js-wasm32` writes
+/// `<name>.js` and `<name>.d.ts` next to `<name>.wasm`) exports a function
+/// of the same name that converts its arguments ([`FromJs`]) and its result
+/// ([`ToJs`]); a result `Err` throws an `Error` with its message.
+///
+/// - `#[wasm_export(js_name = "name")]` names it differently in JS.
+/// - `#[wasm_export(start)]` runs it when the module starts (it takes no
+///   arguments) instead of exporting it.
+///
+/// The function is `pub`, not generic, not `unsafe` and not a method.
+///
+/// ```navi
+/// use std::js::wasm_export;
+///
+/// #[wasm_export]
+/// pub fn greet(name: &str) -> String {
+///     `hello, ${name}`.to_string()
+/// }
+/// ```
+///
+/// [`FromJs`]: crate::js::FromJs
+/// [`ToJs`]: crate::js::ToJs
+#[attr_macro(wasm_export)]
+pub fn wasm_export(a: &Attr, it: &Item) -> Result<Code, Error> {
+    let f = match it {
+        Item::Fn(f) => f,
+        _ => return Err(Error::at(a, "#[wasm_export] goes on a function")),
+    };
+    let mut js_name = f.name().to_string();
+    let mut start = false;
+    for g in a.args.iter() {
+        match g.key.as_str() {
+            "js_name" => match &g.value {
+                Some(AttrValue::Str(s, _)) => js_name = s.clone(),
+                _ => return Err(Error::at(g, "js_name takes a string: js_name = \"name\"")),
+            },
+            "start" => start = true,
+            _ => {
+                return Err(Error::at(
+                    g,
+                    `unknown argument ${g.key} in #[wasm_export] (js_name = "...", start)`
+                        .to_string()
+                        .as_str(),
+                ));
+            }
+        }
+    }
+    if f.generics().params.len() > 0 {
+        return Err(Error::at(f, "a #[wasm_export] function is not generic"));
+    }
+    if f.is_unsafe() {
+        return Err(Error::at(f, "a #[wasm_export] function is not unsafe"));
+    }
+    if f.receiver() != Receiver::None {
+        return Err(Error::at(f, "#[wasm_export] goes on a free function"));
+    }
+    if !start && !f.vis().starts_with("pub") {
+        return Err(Error::at(f, "a #[wasm_export] function is pub"));
+    }
+    if start && f.params().len() > 0 {
+        return Err(Error::at(
+            f,
+            "a #[wasm_export(start)] function takes no arguments",
+        ));
+    }
+    let name = f.name().to_string();
+    let wrapper = Ident::with_pos(`__wasm_export_${name}`.to_string().as_str(), a.pos);
+    let reg = Ident::with_pos(`__WASM_EXPORT_${name}`.to_string().as_str(), a.pos);
+    let mut lets: Vec<Code> = Vec::new();
+    let mut args: Vec<Code> = Vec::new();
+    let mut js_params: Vec<String> = Vec::new();
+    let mut ts_params: Vec<String> = Vec::new();
+    for p in f.params().iter() {
+        let id = p.ident();
+        let pname = match p.name() {
+            Some(n) => n.to_string(),
+            None => `arg${p.index()}`.to_string(),
+        };
+        let (owned, how) = owned_type(p.ty());
+        let i = p.index();
+        lets.push(quote`let mut ${id}: ${owned} = ::std::js::arg(&args, ${i}, ${pname})?;`);
+        let r = Code::from_text(how);
+        args.push(quote`${r}${id},`);
+        js_params.push(pname.clone());
+        ts_params.push(`${pname}: ${ts_type(p.ty())}`.to_string());
+    }
+    let path = f.path();
+    let is_result = match f.ret() {
+        Some(t) => t.last_name() == Some("Result"),
+        None => false,
+    };
+    let body = if is_result {
+        quote`match ${path}(${args}) {
+            ::std::result::Result::Ok(v) => ::std::result::Result::Ok(::std::js::ToJs::to_js(&v)),
+            ::std::result::Result::Err(e) => ::std::result::Result::Err(::std::js::JsError::new(::std::string::ToString::to_string(&e).as_str())),
+        }`
+    } else {
+        quote`let r = ${path}(${args}); ::std::result::Result::Ok(::std::js::ToJs::to_js(&r))`
+    };
+    let ret_ts = match f.ret() {
+        Some(t) => ts_type(t),
+        None => "void".to_string(),
+    };
+    let mut out = quote`
+        #[cfg(target_os = "js")]
+        fn ${wrapper}(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
+            let _ = &args;
+            ${lets}
+            ${body}
+        }
+        #[cfg(target_os = "js")]
+        #[register(::std::js::EXPORTS)]
+        static ${reg}: ::std::js::Export = ::std::js::Export { name: ${js_name}, start: ${start}, call: ${wrapper} };
+    `;
+    if !start {
+        let ps = js_params.join(", ");
+        let js = `export function ${js_name}(${ps}) {\n  return __call(${quote_js(js_name.as_str())}, [${ps}]);\n}\n`.to_string();
+        let mut doc = String::new();
+        if let Some(d) = f.doc() {
+            doc.push_str("/**\n");
+            for l in d.lines() {
+                doc.push_str(` * ${l.trim()}\n`.to_string().as_str());
+            }
+            doc.push_str(" */\n");
+        }
+        let ts =
+            `${doc}export function ${js_name}(${ts_params.join(", ")}): ${ret_ts};\n`.to_string();
+        let js_static = Ident::with_pos(`__WASM_JS_${name}`.to_string().as_str(), a.pos);
+        let ts_static = Ident::with_pos(`__WASM_DTS_${name}`.to_string().as_str(), a.pos);
+        out.push(&quote`
+            #[cfg(target_os = "js")]
+            #[link_section = "navi.js"]
+            static ${js_static}: &str = ${js};
+            #[cfg(target_os = "js")]
+            #[link_section = "navi.d.ts"]
+            static ${ts_static}: &str = ${ts};
+        `);
+    }
+    Ok(out)
+}
+
+// The type a parameter's value is converted to, and what is passed: &str
+// is a String passed by reference, &[T] a Vec<T>, &T a T.
+fn owned_type(t: &TypeRef) -> (Code, &str) {
+    match t.kind() {
+        TypeKind::Ref(m, inner) => {
+            let how = if *m { "&mut " } else { "&" };
+            let owned = match inner.kind() {
+                TypeKind::Slice(e) => {
+                    let e = *e;
+                    quote`::std::vec::Vec<${e}>`
+                }
+                _ => {
+                    if inner.is("str") {
+                        quote`::std::string::String`
+                    } else {
+                        let i = *inner;
+                        quote`${i}`
+                    }
+                }
+            };
+            (owned, how)
+        }
+        _ => (quote`${t}`, ""),
+    }
+}
+
+// A type's TypeScript type, from its syntax (any if unknown).
+fn ts_type(t: &TypeRef) -> String {
+    match t.kind() {
+        TypeKind::Ref(_, inner) => ts_type(*inner),
+        TypeKind::Slice(e) => {
+            if e.is("u8") {
+                "Uint8Array".to_string()
+            } else {
+                `${ts_type(*e)}[]`.to_string()
+            }
+        }
+        TypeKind::Tuple(ts) => {
+            if ts.len() == 0 {
+                "void".to_string()
+            } else {
+                "any".to_string()
+            }
+        }
+        TypeKind::Path(_) => {
+            let n = t.last_name().unwrap_or("");
+            let args = t.args();
+            match n {
+                "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+                | "f32" | "f64" => "number".to_string(),
+                "bool" => "boolean".to_string(),
+                "char" | "String" | "str" => "string".to_string(),
+                "Value" => "any".to_string(),
+                "Vec" if args.len() == 1 => {
+                    if args[0].is("u8") {
+                        "Uint8Array".to_string()
+                    } else {
+                        `${ts_type(&args[0])}[]`.to_string()
+                    }
+                }
+                "Option" if args.len() == 1 => `${ts_type(&args[0])} | undefined`.to_string(),
+                "Result" if args.len() >= 1 => ts_type(&args[0]),
+                "HashMap" if args.len() == 2 => `Record<string, ${ts_type(&args[1])}>`.to_string(),
+                _ => "any".to_string(),
+            }
+        }
+        _ => "any".to_string(),
+    }
+}
+
+// s as a JS string literal.
+fn quote_js(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

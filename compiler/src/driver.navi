@@ -692,11 +692,13 @@ pub fn find_main(info: &types::collect::Info, name: &str) -> Option<&mut resolve
     None
 }
 
-/// What an executable runs: main, or the harness of navi test / bench.
+/// What an executable runs: main, the harness of navi test / bench, or
+/// (lib) a js-wasm32 library's std::js::lib_main.
 pub struct Entry {
     pub main: Option<&mut resolve::Def>,
     pub tests: Vec<&mut resolve::Def>,
     pub bench: bool,
+    pub lib: bool,
 }
 
 pub fn main_entry(main: &mut resolve::Def) -> &Entry {
@@ -704,6 +706,7 @@ pub fn main_entry(main: &mut resolve::Def) -> &Entry {
         main: Some(main),
         tests: Vec::new(),
         bench: false,
+        lib: false,
     }
 }
 
@@ -995,7 +998,13 @@ fn code_split(
     lazy_errors(info)?;
     let mf = match entry.main {
         Some(m) => prog.func(m).unwrap(),
-        None => crate::mir::harness::harness(prog, &entry.tests, entry.bench),
+        None => {
+            if entry.lib {
+                crate::mir::harness::lib_entry(prog)
+            } else {
+                crate::mir::harness::harness(prog, &entry.tests, entry.bench)
+            }
+        }
     };
     phase("mir");
     let plan = crate::codegen::build_plan(prog, entry.main, mf, &registered);
@@ -1080,13 +1089,25 @@ pub fn native(
     if target_wasm() {
         let o = code(info, entry, false)?;
         let mut module = crate::link::wasm::link(o)?;
+        // A library's JS and TypeScript (#[wasm_export]'s sections) go to
+        // files of their own.
+        let mut js: Vec<u8> = Vec::new();
+        let mut dts: Vec<u8> = Vec::new();
         for (n, b) in sections.iter() {
-            crate::link::wasm::custom_section(&mut module, n.as_str(), b.as_slice());
+            if WASM_LIB && n == "navi.js" {
+                js = b.clone();
+            } else if WASM_LIB && n == "navi.d.ts" {
+                dts = b.clone();
+            } else {
+                crate::link::wasm::custom_section(&mut module, n.as_str(), b.as_slice());
+            }
         }
         if let Err(e) = write_new(out, module.as_slice()) {
             return Err(`${e}`.to_string());
         }
-        write_wasm_page(out)?;
+        if WASM_LIB {
+            write_wasm_js(out, js.as_slice(), dts.as_slice())?;
+        }
         phase("link");
         return Ok(());
     }
@@ -1325,16 +1346,29 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
             return 1;
         }
     };
-    let bins = us.iter().filter(|u| u.bin).count();
+    // (js-wasm32 builds libraries: docs/wasm-bindgen.md.)
+    let wasm = target_wasm();
+    let bins = us
+        .iter()
+        .filter(|u| u.bin != wasm || u.member.is_none())
+        .count();
     if f.out.len() > 0 && bins != 1 {
-        eprintln(`navi: -o names one output, and ${path} has ${bins} programs: choose one with -p`);
+        eprintln(
+            `navi: -o names one output, and ${path} has ${bins} ${if wasm { "libraries" } else { "programs" }}: choose one with -p`,
+        );
         return 2;
     }
     let mut code = 0;
     let read = crate::cache::READ.clone();
     for u in us.iter() {
         next_unit(&read);
-        let r = if u.bin {
+        let r = if wasm {
+            if u.bin && u.member.is_some() {
+                Err(`${u.root}: js-wasm32 builds libraries: JS calls what it exports, no main runs; put the code in src/lib.navi and export it with #[wasm_export]`.to_string())
+            } else {
+                build_wasm_lib(*u, f).map(|_| ())
+            }
+        } else if u.bin {
             build_unit(*u, f).map(|_| ())
         } else {
             check_unit(*u)
@@ -1567,39 +1601,166 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
     }
 }
 
-// Next to the module out: the glue (lib/std/wasm/navi_wasm.js), and a page
-// running the program (index.html, unless there is one) as an example.
-fn write_wasm_page(out: &str) -> Result<(), String> {
-    let dir = util::path_dir(out);
-    let glue = util::path_join(std_crate().fs_root.as_str(), "wasm/navi_wasm.js");
-    let to = util::path_join(dir.as_str(), "navi_wasm.js");
-    match std::fs::read(glue.as_str()) {
-        Ok(b) => {
-            if let Err(e) = std::fs::write(to.as_str(), b.as_slice()) {
-                return Err(`${to}: ${e}`.to_string());
-            }
-        }
-        Err(e) => return Err(`${glue}: ${e}`.to_string()),
-    }
-    let page = util::path_join(dir.as_str(), "index.html");
-    if !Path::new(page.as_str()).exists() {
-        let name = util::path_base(out);
-        let html = `<!doctype html>
-<html><head><meta charset="utf-8"><script src="navi_wasm.js"></script></head>
-<body><script>
-(async () => {
-  const navi = new Navi({ args: ["${name}"] });
-  const { instance } = await WebAssembly.instantiateStreaming(fetch("${name}"), navi.importObject());
-  await navi.run(instance);
-})();
-</script></body></html>
+/// While a js-wasm32 library is built (build_wasm_lib): the module's JS
+/// and TypeScript are written next to it.
+static mut WASM_LIB: bool = false;
+
+/// The ES module and TypeScript declarations of the js-wasm32 library at
+/// out (docs/wasm-bindgen.md): the glue, init() and the exports' JS (js:
+/// #[wasm_export]'s navi.js section), and their declarations (dts).
+fn write_wasm_js(out: &str, js: &[u8], dts: &[u8]) -> Result<(), String> {
+    let stem = if out.ends_with(".wasm") {
+        out[..out.len() - 5].to_string()
+    } else {
+        out.to_string()
+    };
+    let base = util::path_base(out);
+    let name = util::path_base(stem.as_str());
+    let glue_path = util::path_join(std_crate().fs_root.as_str(), "wasm/navi_wasm.js");
+    let glue = match std::fs::read_to_string(glue_path.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err(`${glue_path}: ${e}`.to_string()),
+    };
+    let wasm = util::quote(base.as_str());
+    let tag = util::quote(name.as_str());
+    let mut m = `// Generated by navi build (docs/wasm-bindgen.md): ${base} and its exports.
 `
-            .to_string();
-        if let Err(e) = std::fs::write(page.as_str(), html.as_bytes()) {
-            return Err(`${page}: ${e}`.to_string());
-        }
+    .to_string();
+    m.push_str(glue.as_str());
+    m.push_str(
+        `
+const __Navi = globalThis.Navi;
+let __navi = null;
+let __started = null;
+
+function __call(name, args) {
+  if (__navi === null) throw new Error(${tag} + ": call init() first");
+  return __navi.callExport(name, args);
+}
+
+// Loads and starts the module (input: its URL, a Response, its bytes or a
+// WebAssembly.Module; by default ${base} next to this file), once.
+export default function __navi_init(input) {
+  if (__started === null) {
+    __started = (async () => {
+      if (input === undefined) input = new URL(${wasm}, import.meta.url);
+      if (typeof input === "string" || input instanceof URL) input = fetch(input);
+      input = await input;
+      const n = new __Navi({ args: [${tag}], env: {} });
+      let instance;
+      if (input instanceof WebAssembly.Module) {
+        instance = await WebAssembly.instantiate(input, n.importObject());
+      } else if (typeof Response !== "undefined" && input instanceof Response) {
+        ({ instance } = await WebAssembly.instantiateStreaming(input, n.importObject()));
+      } else {
+        ({ instance } = await WebAssembly.instantiate(input, n.importObject()));
+      }
+      n.run(instance);
+      __navi = n;
+    })();
+  }
+  return __started;
+}
+
+`
+        .to_string()
+        .as_str(),
+    );
+    m.push_str(String::from_utf8_lossy(js).as_str());
+    let mut d = `// Generated by navi build (docs/wasm-bindgen.md): the exports of ${base}.
+
+/** Loads and starts the module (by default ${base} next to the JS), once. */
+export default function init(
+  input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module,
+): Promise<void>;
+`
+    .to_string();
+    if dts.len() > 0 {
+        d.push('\n');
+    }
+    d.push_str(String::from_utf8_lossy(dts).as_str());
+    let js_out = `${stem}.js`.to_string();
+    if let Err(e) = std::fs::write(js_out.as_str(), m.as_bytes()) {
+        return Err(`${js_out}: ${e}`.to_string());
+    }
+    let dts_out = `${stem}.d.ts`.to_string();
+    if let Err(e) = std::fs::write(dts_out.as_str(), d.as_bytes()) {
+        return Err(`${dts_out}: ${e}`.to_string());
     }
     Ok(())
+}
+
+/// navi build of a library for js-wasm32 (docs/wasm-bindgen.md): a module
+/// whose entry point is std::js::lib_main, with its JS and TypeScript
+/// (<name>.wasm, .js and .d.ts in the output directory, or at -o).
+fn build_wasm_lib(u: &Unit, f: &BuildFlags) -> Result<String, String> {
+    let mut out = f.out.clone();
+    if out.len() == 0 {
+        if let Err(e) = std::fs::create_dir_all(u.out_dir.as_str()) {
+            return Err(`${u.out_dir}: ${e}`.to_string());
+        }
+        out = util::path_join(u.out_dir.as_str(), `${u.name}.wasm`.to_string().as_str());
+    }
+    let stem = if out.ends_with(".wasm") {
+        out[..out.len() - 5].to_string()
+    } else {
+        out.clone()
+    };
+    let files = [
+        out.clone(),
+        `${stem}.js`.to_string(),
+        `${stem}.d.ts`.to_string(),
+    ];
+    let key = crate::cache::key(
+        `wasmlib target=${target_name()} name=${util::path_base(out.as_str())}`
+            .to_string()
+            .as_str(),
+        u.root.as_str(),
+    );
+    if let Some(k) = &key {
+        if !f.force
+            && crate::cache::lookup(`${k}w`.to_string().as_str(), files[0].as_str())
+            && crate::cache::lookup(`${k}j`.to_string().as_str(), files[1].as_str())
+            && crate::cache::lookup(`${k}d`.to_string().as_str(), files[2].as_str())
+        {
+            phase("cached");
+            return Ok(out);
+        }
+    }
+    let (info, errs) = check_specs(host_config(), &u.specs);
+    let (warnings, failed) = diagnostics(&errs);
+    if warnings.len() > 0 {
+        eprintln(warnings);
+    }
+    if failed {
+        return Err(String::new());
+    }
+    if find_main(info, u.name.as_str()).is_some() {
+        return Err(`${u.root}: js-wasm32 builds libraries: JS calls what it exports, no main runs; put the code in src/lib.navi and export it with #[wasm_export]`.to_string());
+    }
+    let entry = &Entry {
+        main: None,
+        tests: Vec::new(),
+        bench: false,
+        lib: true,
+    };
+    WASM_LIB = true;
+    let r = native(info, entry, out.as_str(), false);
+    WASM_LIB = false;
+    r?;
+    if late_errors(info, &errs) {
+        return Err(String::new());
+    }
+    if let Some(k) = key {
+        crate::cache::store(
+            `${k}w`.to_string().as_str(),
+            files[0].as_str(),
+            warnings.as_str(),
+        );
+        crate::cache::store(`${k}j`.to_string().as_str(), files[1].as_str(), "");
+        crate::cache::store(`${k}d`.to_string().as_str(), files[2].as_str(), "");
+    }
+    Ok(out)
 }
 
 /// Writes a new file at path (removing an old one first: macOS kills a
@@ -2305,8 +2466,6 @@ fn run_harness(
         };
         let code = crate::wasmrun::run(exe.as_str(), &wargs, &wenv, limit);
         let _ = std::fs::remove_file(exe.as_str());
-        let _ = std::fs::remove_file(util::path_join(dir.as_str(), "navi_wasm.js").as_str());
-        let _ = std::fs::remove_file(util::path_join(dir.as_str(), "index.html").as_str());
         let _ = std::fs::remove_dir(dir.as_str());
         return code;
     }
@@ -2444,6 +2603,7 @@ fn build_harness(
         main: None,
         tests: fns,
         bench,
+        lib: false,
     };
     if let Err(e) = native(info, entry, exe, true) {
         eprintln(e);

@@ -2,7 +2,9 @@
 //! headless browser (Chrome or Chromium, else Firefox; NAVI_BROWSER names
 //! one), which loads it from a local HTTP server with the glue
 //! (lib/std/wasm/navi_wasm.js) and a page that sends the program's output
-//! and exit status back; that output is ours.
+//! and exit status back; that output is ours. navi wasm-page runs a module
+//! script of a directory the same way (the tests of js-wasm32 libraries,
+//! docs/wasm-bindgen.md).
 
 use std::{
     http::{Method, Request, Response, Server, StatusCode},
@@ -56,6 +58,65 @@ function send(path, body) {
 })();
 </script></body></html>
 `.to_string()
+}
+
+// The page of a module script (run_page): __out(fd, text) and
+// __exit(code) report as a program's page does.
+fn module_page(script: &str) -> String {
+    `<!doctype html>
+<html><head><meta charset="utf-8"></head>
+<body><script>
+function __send(path, body) {
+  const x = new XMLHttpRequest();
+  x.open("POST", path, false);
+  x.send(body);
+}
+globalThis.__out = (fd, t) => __send("/out/" + fd, t);
+globalThis.__exit = (code) => __send("/exit/" + code, "");
+window.addEventListener("error", (e) => { __out(2, "uncaught: " + e.message + "\\n"); __exit(2); });
+window.addEventListener("unhandledrejection", (e) => { __out(2, "unhandled: " + (e.reason && e.reason.stack ? e.reason.stack : e.reason) + "\\n"); __exit(2); });
+</script>
+<script type="module" src="/${script}"></script>
+</body></html>
+`.to_string()
+}
+
+/// navi wasm-page dir script: serves the files of dir and runs the module
+/// script there in a headless browser; its exit status (__exit's).
+pub fn page_command(args: &Vec<String>) -> i32 {
+    if args.len() != 2 {
+        eprintln("usage: navi wasm-page <dir> <script.js>");
+        return 2;
+    }
+    let mut files: Vec<(String, Vec<u8>, String)> = Vec::new();
+    let rd = match std::fs::read_dir(args[0].as_str()) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln(`navi: ${args[0]}: ${e}`);
+            return 1;
+        }
+    };
+    for e in rd {
+        let e = match e {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = e.file_name().to_string();
+        let ty = if name.ends_with(".js") {
+            "text/javascript"
+        } else if name.ends_with(".wasm") {
+            "application/wasm"
+        } else if name.ends_with(".html") {
+            "text/html; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        };
+        match std::fs::read(e.path()) {
+            Ok(b) => files.push((`/${name}`.to_string(), b, ty.to_string())),
+            Err(_) => continue,
+        }
+    }
+    serve(module_page(args[1].as_str()), files, 120000000000)
 }
 
 // s as a JS string literal.
@@ -215,6 +276,24 @@ pub fn run(wasm: &str, args: &Vec<String>, env: &Vec<(String, String)>, timeout_
             return 1;
         }
     };
+    let mut files: Vec<(String, Vec<u8>, String)> = Vec::new();
+    files.push((
+        "/navi_wasm.js".to_string(),
+        glue,
+        "text/javascript".to_string(),
+    ));
+    files.push((
+        "/app.wasm".to_string(),
+        module,
+        "application/wasm".to_string(),
+    ));
+    serve(page(args, env), files, timeout_ns)
+}
+
+// Serves html at / and files (path, bytes, content type) to a headless
+// browser opening it until the page reports its exit status (or timeout:
+// nanoseconds, 0 none); the status (1 for a timeout or no browser).
+fn serve(html: String, files: Vec<(String, Vec<u8>, String)>, timeout_ns: u64) -> i32 {
     let (b, firefox) = match browser() {
         Some(x) => x,
         None => {
@@ -224,7 +303,6 @@ pub fn run(wasm: &str, args: &Vec<String>, env: &Vec<(String, String)>, timeout_
             return 1;
         }
     };
-    let html = page(args, env);
     let server = match Server::bind("127.0.0.1:0") {
         Ok(s) => s,
         Err(e) => {
@@ -237,23 +315,28 @@ pub fn run(wasm: &str, args: &Vec<String>, env: &Vec<(String, String)>, timeout_
     std::thread::spawn(|| {
         let _ = srv.serve(|req: &mut Request| -> Response {
             let path = req.path().to_string();
+            if std::env::var("NAVI_WASMRUN_DEBUG").is_ok() {
+                eprintln(`wasmrun: ${req.method().as_str()} ${path}`);
+            }
             // For the tests of http::Client over fetch (tests/wasm).
             if path.starts_with("/__navi/") {
                 return test_endpoint(req, path.as_str());
             }
             if *req.method() == Method::GET {
-                let (body, ty) = if path == "/" {
-                    (html.as_bytes().to_vec(), "text/html; charset=utf-8")
-                } else if path == "/navi_wasm.js" {
-                    (glue.clone(), "text/javascript")
-                } else if path == "/app.wasm" {
-                    (module.clone(), "application/wasm")
-                } else {
-                    return Response::new(StatusCode::NOT_FOUND);
-                };
-                let mut r = Response::from_body(body);
-                r.headers_mut().insert("content-type", ty);
-                return r;
+                if path == "/" {
+                    let mut r = Response::from_body(html.as_bytes().to_vec());
+                    r.headers_mut()
+                        .insert("content-type", "text/html; charset=utf-8");
+                    return r;
+                }
+                for (p, body, ty) in files.iter() {
+                    if *p == path {
+                        let mut r = Response::from_body(body.clone());
+                        r.headers_mut().insert("content-type", ty.as_str());
+                        return r;
+                    }
+                }
+                return Response::new(StatusCode::NOT_FOUND);
             }
             if let Some(fd) = path.strip_prefix("/out/") {
                 let body = req.bytes().unwrap_or(Vec::new());

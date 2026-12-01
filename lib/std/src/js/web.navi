@@ -1,26 +1,4 @@
-//! Access to JavaScript from programs built for js-wasm32 (docs/wasm.md),
-//! as Go's syscall/js: [`Value`]s are JS values (a number, a string, an
-//! object, a function...), [`Func`] makes a navi closure callable from JS.
-//!
-//! Calls are synchronous and block the green thread making them (as the
-//! rest of navi); a JS function that returns a Promise returns it as a
-//! Value. A JS exception thrown by [`Value::call`], [`Value::invoke`] or
-//! [`Value::new`] panics with the exception's message, as Go's.
-//!
-//! ```no_run
-//! use std::js::{self, Func, Value};
-//!
-//! let doc = js::global().get("document");
-//! let p = doc.call("createElement", &[Value::from("p")]);
-//! p.set("textContent", Value::from("hello"));
-//! doc.get("body").call("appendChild", &[p]);
-//!
-//! let cb = Func::new(|_this: Value, args: Vec<Value>| -> Value {
-//!     println(`clicked at ${args[0].get("clientX").int()}`);
-//!     Value::undefined()
-//! });
-//! doc.call("addEventListener", &[Value::from("click"), cb.value()]);
-//! ```
+//! Values, calls and Funcs (std::js on js-wasm32).
 
 use crate::{fmt, string::String, vec::Vec};
 
@@ -59,6 +37,9 @@ extern "C" {
     fn js_event_nargs() -> u32;
     fn js_event_arg(i: u32) -> u32;
     fn js_event_return(v: u32);
+    // A call of an export (#[wasm_export]): its name; the error it threw.
+    fn js_event_export() -> u32;
+    fn js_event_throw(v: u32);
 }
 
 // The values the glue's table starts with.
@@ -394,6 +375,8 @@ pub struct Func {
 // the runtime calling std::js.)
 static mut FUNCS: Option<Vec<Option<&mut dyn FnMut(Value, Vec<Value>) -> Value>>> = None;
 static mut LIVE: usize = 0;
+// 1 in a library module (lib_main): it waits for calls of its exports.
+pub(crate) static mut LIBRARY: usize = 0;
 
 fn funcs() -> Vec<Option<&mut dyn FnMut(Value, Vec<Value>) -> Value>> {
     if let Some(v) = FUNCS {
@@ -424,7 +407,7 @@ impl Func {
             fs[id] = Some(f);
         }
         LIVE += 1;
-        crate::rt::js::set_waiters(LIVE);
+        crate::rt::js::set_waiters(LIVE + LIBRARY);
         crate::rt::js::start_events();
         let v = value(unsafe { js_func(id as u32) });
         Func { id: id as u32, v }
@@ -441,7 +424,7 @@ impl Func {
         if fs[self.id as usize].is_some() {
             fs[self.id as usize] = None;
             LIVE -= 1;
-            crate::rt::js::set_waiters(LIVE);
+            crate::rt::js::set_waiters(LIVE + LIBRARY);
         }
     }
 }
@@ -451,7 +434,7 @@ impl Func {
 pub(crate) fn handle_events() {
     loop {
         let f = unsafe { js_event_func() };
-        if f < 0 {
+        if f < 0 && f != -2 {
             return;
         }
         let this = value(unsafe { js_event_this() });
@@ -461,6 +444,15 @@ pub(crate) fn handle_events() {
         while i < n {
             args.push(value(unsafe { js_event_arg(i) }));
             i += 1;
+        }
+        // (-2: an export's, JS calling a #[wasm_export] function.)
+        if f == -2 {
+            let name = value(unsafe { js_event_export() }).string();
+            match super::call_export(name.as_str(), args) {
+                Ok(v) => unsafe { js_event_return(v.r.id) },
+                Err(e) => unsafe { js_event_throw(Value::from(e.message()).r.id) },
+            }
+            continue;
         }
         let r = match funcs()[f as usize] {
             Some(g) => g(this, args),

@@ -10,7 +10,7 @@ use std::js::wasm_export;
 
 #[wasm_export]
 pub fn greet(name: &str) -> String {
-    `hello, ${name}`
+    `hello, ${name}`.to_string()
 }
 
 #[wasm_export]
@@ -123,9 +123,9 @@ static __WASM_DTS_greet: [u8; 46] = *b"export function greet(name: string): stri
 **`navi build` 的输出**（库模块，`--target js-wasm32`）：
 
 ```
-target/js-wasm32/mylib.wasm      模块（去掉了 navi.js、navi.d.ts 两个自定义段）
-target/js-wasm32/mylib.js        ES 模块：胶水 + 各导出的片段 + init
-target/js-wasm32/mylib.d.ts      TypeScript 声明
+target/mylib.wasm      模块（navi.js、navi.d.ts 两个自定义段不放进模块）
+target/mylib.js        ES 模块：胶水 + 各导出的片段 + init
+target/mylib.d.ts      TypeScript 声明
 ```
 
 - `mylib.js` 的默认导出是 `init(input?)`：`input` 可以是 wasm 的 URL、`Response`、`ArrayBuffer` 或 `WebAssembly.Module`，省略时用 `new URL("mylib.wasm", import.meta.url)`（同 wasm-bindgen 的 `--target web`）。
@@ -218,7 +218,7 @@ const t = await fetch_title("https://example.com");
 
 前提：`docs/macros.md` 的第 1–4 步（属性宏、注册表、自定义段、给 `extern` 声明补函数体）。
 
-1. **阶段①**：`ToJs`/`FromJs` 和 std 的实现、经 serde 的转换器、`EXPORTS` 注册表和运行时登记、胶水的 `callExport`、库模块的 `init` 入口和 `start` 函数、`navi build` 输出 `.js` 和 `.d.ts`、`#[wasm_export]` 宏；程序 crate 以 js-wasm32 为目标时报错，`docs/wasm.md` 里程序模式的部分（入口、参数和环境变量、输出的文件）改掉；`tests/wasm/export_lib`（各种类型、转换错误、`start`、`.d.ts` 比较）。
+1. **阶段①**：`ToJs`/`FromJs` 和 std 的实现、经 serde 的转换器、`EXPORTS` 注册表和运行时登记、胶水的 `callExport`、库模块的 `init` 入口和 `start` 函数、`navi build` 输出 `.js` 和 `.d.ts`、`#[wasm_export]` 宏；程序 crate 以 js-wasm32 为目标时报错，`docs/wasm.md` 里程序模式的部分（入口、参数和环境变量、输出的文件）改掉；`tests/wasm/export_lib`（各种类型、转换错误、`start`、`.d.ts` 比较）。（2026-12-01 完成了经 serde 的转换器以外的部分：`std::js` 拆成 `js/web.navi`（只在 js-wasm32 上）、`js/convert.navi`（`ToJs`、`FromJs`、`JsError`、`EXPORTS`、`lib_main`）和 `js/export.navi`（宏，所有目标都编译）；库模块的入口是生成的 `navi_lib_main`（调用 `std::js::lib_main`：运行 `start` 函数，然后一直等待导出被调用）；导出调用走事件，编号 -2，名字经 `js_event_export` 取，错误经 `js_event_throw` 交回；`navi wasm-page <目录> <脚本>` 在无头浏览器里运行一个模块脚本，`tools/wasm_test.sh` 用它跑 `tests/wasm/export_lib/test.js`，并比较 `.d.ts`。参数上的 `#[js(...)]` 属性还不支持（解析器还不支持参数属性）。顺带修了一个各后端都有的问题：C 函数（和 wasm 导入）返回的有符号窄整数被符号扩展，而 navi 在寄存器里把窄整数统一按零扩展保存，`atoi("-1") == -1` 为 false（`tests/run/c_narrow.navi`）。）
 2. **阶段②**：句柄表、class 的生成、`FinalizationRegistry` 释放、`free()`；测试：构造、方法、getter/setter、释放后使用报错、同一对象在 JS 和 navi 两侧共享。
 3. **阶段③**：`extern "js"`、`module` 导入、不透明类型、`js::Promise`；测试：调用测试页提供的 ES 模块，异常变成 panic。
 4. **阶段④**：`promise` 导出；测试：导出函数里 `sleep`、channel、`http::Client`（用测试服务器的 fetch 端点），并发的多个调用，拒绝的 Promise。

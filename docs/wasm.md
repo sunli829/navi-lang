@@ -1,6 +1,6 @@
 # WebAssembly 目标设计（浏览器，照 Go 的 js/wasm）
 
-目标：`navi build --target js-wasm32` 生成一个 `.wasm` 文件，配上 std 自带的胶水 JS（`navi_wasm.js`），在浏览器里运行。只面向浏览器，不支持 Node（不提供 Node 下的文件系统、子进程等）。语言、std 的 API 和运行时的约定都不变：GC、可增长的栈、绿色线程、channel 和 `select`、`defer`、panic 和 `catch_unwind` 照常可用。另外新增 `std::js`，对应 Go 的 `syscall/js`，用来访问 JS 的值和 DOM。
+目标：`navi build --target js-wasm32` 生成一个 `.wasm` 文件，配上 std 自带的胶水 JS（`navi_wasm.js`），在浏览器里运行。（2026-12-01 起 js-wasm32 只构建库：没有 `main`，JS 调用 `#[wasm_export]` 导出的函数，见 `docs/wasm-bindgen.md`；下文里程序和 `main` 的说法，现在对应库的入口 `std::js::lib_main` 和 `navi test` 生成的测试程序。）只面向浏览器，不支持 Node（不提供 Node 下的文件系统、子进程等）。语言、std 的 API 和运行时的约定都不变：GC、可增长的栈、绿色线程、channel 和 `select`、`defer`、panic 和 `catch_unwind` 照常可用。另外新增 `std::js`，对应 Go 的 `syscall/js`，用来访问 JS 的值和 DOM。
 
 整体照 Go 的 js/wasm 做（`cmd/compile/internal/wasm`、`runtime/*_wasm.*`、`syscall/js`、`lib/wasm/wasm_exec.js`）。原因是 navi 的运行时本来就是照 Go 写的：
 - 精确的栈图；
@@ -138,7 +138,7 @@ wasm 模块从模块 `"navi"` 导入下面这些函数，参数和返回值都�
 - 维护 JS 值的引用表（navi 侧持有的是下标）；
 - 驱动 `run()` 和 `resume()`。
 
-`navi build --target js-wasm32` 输出 `.wasm`，同时把 `navi_wasm.js` 和一个最小的 `index.html` 放在旁边。
+`navi build --target js-wasm32` 构建库：输出 `<名字>.wasm`，以及把胶水和各个导出拼在一起的 ES 模块 `<名字>.js` 和 TypeScript 声明 `<名字>.d.ts`（`docs/wasm-bindgen.md`）。程序（有 `main` 的 crate）报错。
 
 用户自己的 `extern "C"` 块在 js 上变成 wasm 导入，模块名取 `#[link(wasm_import_module = "...")]`（Rust 的写法），默认是 `"env"`。导入函数的参数照 wasm 的值类型直接传。
 
@@ -209,7 +209,7 @@ doc.call("addEventListener", &[Value::from("click"), cb.value()]);
 | `time`、`thread::sleep`、定时器 | `performance.now`、`Date`、`setTimeout` |
 | `rand` | `crypto.getRandomValues` |
 | `chrono` 的本地时区（`Local`） | 用 JS `Date` 的时区偏移（导入 `tz_offset(sec) -> sec`） |
-| `env::args`、`env::var` | 由页面通过胶水 JS 传入 |
+| `env::args`、`env::var` | 库模块里为空（`navi test` 的测试程序由测试页传入） |
 | `thread`、`sync`、`mpmc`、`select` | 支持，所有 G 在一个 M 上；`available_parallelism()` 为 1 |
 | `process::exit` | 支持 |
 | `fs`、`net`（TCP、UDP、DNS）、`http` 的服务端、`tls`、`process::Command`、`io::stdin`、`env::current_dir` / `home_dir` / `temp_dir` 等 | 照常能编译，运行时返回 `ErrorKind::Unsupported`（同 Rust 的 wasm32-unknown-unknown 和 Go 的 js/wasm：跨平台的代码和库不用加 cfg 就能编译）。`stdin` 读到的是空 |
