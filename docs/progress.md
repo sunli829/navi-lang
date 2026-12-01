@@ -214,7 +214,7 @@
     - 输出是动态加载 libc 的 PIE：导入函数经 GOT 加跳板调用，GOT 在装载时一次绑好（BIND_NOW）；数据里的指针用 RELATIVE 重定位；`_start` 调 `__libc_start_main`；带 DT_HASH，并带 .symtab 和 DWARF 供调试器用。
     - `NAVI_LINKER=cc` 还能改回系统 cc，`-c` 照样生成 ELF 目标文件。
     - arm64 的 ldr 低 12 位用单独的重定位类型（R_AARCH64_LDST64_ABS_LO12_NC）。
-    - linux-arm64 的原子操作用 LL/SC 循环，因为 ARMv8.0 的板子（如树莓派 4）没有 LSE。`NAVI_LLSC=1` 可以在 macOS 上试这种写法。
+    - linux-arm64 的原子操作用 LL/SC 循环，因为 ARMv8.0 的板子（如树莓派 4）没有 LSE。`-d llsc` 可以在 macOS 上试这种写法。（2026-12-02 起照 Go：linux-arm64 的原子操作先看运行时启动时检测的 `std::rt::native::LSE`（`getauxval(AT_HWCAP)` 的 HWCAP_ATOMICS），有 LSE 用 `casal`/`ldaddal`，没有再走 LL/SC 循环，每次多三条指令；`-d lsedyn` 在 macOS 上也生成这种代码来测。）
     - 在本机的 Android arm64 模拟器上验证过（Linux 内核加 bionic）。`NAVI_ELF_LIBC=bionic` 会换成 bionic 的动态链接器、libc.so 和 `__libc_init`，这样 navic 链接出的程序可以直接在模拟器上运行。
     - 结果：全部测试在各种模式下都通过；navic 在模拟器上链接自身，产物与 mac 上的逐字节相同。用的脚本是 `tools/androidtest.sh`，加 `ANDROID_LINK=ndk` 则改用 NDK 的 clang 链接。
     - linux-x64 只做了静态检查（llvm-readelf/objdump），没有运行。
