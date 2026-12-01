@@ -3,7 +3,7 @@
 ## 目标
 
 - 一套通用的编译期机制：某种"效果"（分配 GC 内存、让绿色线程停下……）从源头沿调用图传到调用者，标了禁止的函数如果可能带上这种效果就报错，并给出一条调用链。
-- 现有的 `#[noheap]`（`compiler/src/mir/noheap.navi`）改成这个机制的一个实例，行为不变。
+- 现有的 `#[noheap]`（`compiler/src/mir/noheap.navi`）改成这个机制的一个实例：`#[forbid(heap)]`，检查的内容不变；`#[noheap]` 这个属性去掉，std 里的用法全部改写。
 - 第一个新用途：`#[wasm_export]` 的导出函数没写 `promise` 却会阻塞时，编译期报错，提示加 `#[wasm_export(promise)]`（`docs/wasm-bindgen.md`）。
 - 只在编译时有开销，不生成任何代码；程序里没有任何禁止标记时完全不运行。
 - 第三方库不需要做任何标注：效果的源头都在 std 里，库函数只要调用到它们就会被找到。
@@ -24,14 +24,14 @@ fn __wasm_export_greet(args: Vec<Value>) -> Result<Value, JsError> { ... }
 
 - `#[effect(名字)]`：这个函数本身就有这种效果（源头）。
 - `#[forbid(名字, ...)]`：这个函数和它调用的一切都不能有这些效果。
-- `#[noheap]` 保留，作为 `#[forbid(heap)]` 的写法。
+- 不再有 `#[noheap]`：原来写它的地方写 `#[forbid(heap)]`。
 - 第一版只有 std 和编译器生成的代码使用这两个属性（`#[effect]` 只在 std 里允许）；以后需要时再考虑开放给用户自定义效果。
 
 ## 效果
 
 | 效果 | 源头 | 看不到的调用（`dyn`、函数指针） | 禁止它的地方 |
 |---|---|---|---|
-| `heap` | 编译器认出：分配的内建函数、装箱的局部变量（现有 `noheap.navi` 的规则） | 算作可能有（保守：运行时必须保证不分配） | `#[noheap]` 的运行时函数 |
+| `heap` | 编译器认出：分配的内建函数、装箱的局部变量（现有 `noheap.navi` 的规则） | 算作可能有（保守：运行时必须保证不分配） | 运行时里不能分配的函数（原来的 `#[noheap]`） |
 | `block` | `#[effect(block)]` 标的运行时函数（下表） | 算作没有（乐观：只报确定会阻塞的；漏掉的由运行时报错兜底） | `#[wasm_export]` 生成的非 `promise` 包装函数 |
 
 每种效果自己决定看不到的调用怎么算，定义在编译器里（一张效果表：名字、源头怎么认、看不到的调用怎么算）。
@@ -75,7 +75,7 @@ lib.navi:12:3: fetch_title may block: fetch_title → load → std::js::Promise:
 
 ### 开销
 
-- 程序里没有 `#[forbid]` 和 `#[noheap]` 时不运行（库的摘要照常算，量和逃逸摘要相当，只在有效果时才存）。
+- 程序里没有 `#[forbid]` 时不运行（库的摘要照常算，量和逃逸摘要相当，只在有效果时才存）。
 - 运行时没有任何开销：只检查、报错，不生成代码。
 
 ## 运行时报错（兜底）
@@ -99,7 +99,7 @@ Go 在这种情况下以 `fatal error: all goroutines are asleep - deadlock!` �
 
 ## 分步计划
 
-1. **通用机制**：效果表、`#[effect]`/`#[forbid]`、MIR 上的分析和见证、报错；`noheap.navi` 改写成 `heap` 效果，`#[noheap]` 行为不变（现有的 `#[noheap]` 报错测试照旧通过，报错信息加上调用链）。测试：`tests/ui` 里的 `#[forbid(heap)]`。
+1. **通用机制**：效果表、`#[effect]`/`#[forbid]`、MIR 上的分析和见证、报错；`noheap.navi` 改写成 `heap` 效果；std 里的 `#[noheap]`（约 28 处）全部改成 `#[forbid(heap)]`，`#[noheap]` 从编译器认识的属性里去掉（写它报未知属性）；检查的内容不变，报错信息加上调用链。测试：`tests/ui/noheap.navi` 改成 `#[forbid(heap)]`。（自举用的 v0.0.10 不认识 `#[forbid]`，按未知的函数属性忽略，所以 stage1 编 std 时不做这项检查，stage2 起照常检查。）
 2. **`block` 效果**：拆开 `recv`、`run_select` 的阻塞和非阻塞两条路；标上表里的源头；`#[wasm_export]` 给非 `promise` 包装函数生成 `#[forbid(block)]`。测试：`tests/derive/badjs` 加会阻塞的导出函数（直接、经过第三方 crate、经过 trait 方法）；`try_recv`、带 `default` 的 `select` 不报。
 3. **库的摘要**：效果集合存进单独编译的库的摘要；测试：阻塞发生在单独编译的依赖里，开关构建缓存各一次。
 4. **运行时报错**：等待原因、报告函数、放弃的调用、新的事件处理 G；测试：`tests/wasm/export_lib` 里经过函数指针阻塞的导出函数，报错信息和之后的调用。
