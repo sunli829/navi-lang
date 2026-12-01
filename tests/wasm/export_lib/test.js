@@ -97,6 +97,35 @@ try {
     eq(e instanceof TypeError, true, "a bad argument rejects with a TypeError");
   }
   eq(await m.gather(10), 45, "green threads and channels inside");
+  let blocked = "";
+  try {
+    m.dozes(30);
+  } catch (e) {
+    blocked = e.message;
+  }
+  eq(
+    blocked,
+    "dozes blocked (sleeping) in a call from JS:\n    sleep_ns\n    sleep\n    nap\n    dozes\n" +
+      "  export it with #[wasm_export(promise)], which returns a Promise",
+    "an export that blocked through a function value throws",
+  );
+  eq(m.greet("again"), "hello, again", "calls go on after one blocked");
+  throws(() => m.dozes(20), Error, "dozes blocked (sleeping)", "again");
+  let w = "";
+  try {
+    m.waits(6);
+  } catch (e) {
+    w = e.message;
+  }
+  eq(
+    w.startsWith("waits blocked (receiving from a channel) in a call from JS:\n") &&
+      w.includes("\n    wait_promise\n    wait\n    wait_later\n    waits\n"),
+    true,
+    "one waiting for a JS promise throws",
+  );
+  await new Promise((r) => setTimeout(r, 80));
+  eq(m.napped(), 2, "the calls that blocked went on");
+  eq(m.waited(), 7, "one waiting for a JS promise too");
   log("ok");
   __exit(0);
 } catch (e) {

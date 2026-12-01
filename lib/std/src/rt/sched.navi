@@ -171,6 +171,13 @@ pub struct G {
     // A record systemstack runs f as: f and its context buffer.
     sys_f: fn(*mut usize),
     sys_ctx: usize,
+    // Why it waits (WAIT_*, as Go's waitReason; 0: not said), for the
+    // report of an export that blocked (events_stuck): set by the functions
+    // that block before they park, cleared when it runs again; and the
+    // frame of the function that set it, as its distance from the stack's
+    // top (which a move of the stack keeps).
+    reason: usize,
+    reason_off: usize,
 }
 
 // G.sys: running navi code; blocked in C (a system call or waiting for the
@@ -920,26 +927,169 @@ fn cleanup_loop() {
     }
 }
 
+// Why a G waits (G::reason).
+pub const WAIT_SLEEP: usize = 1;
+pub const WAIT_RECV: usize = 2;
+pub const WAIT_SEND: usize = 3;
+pub const WAIT_SELECT: usize = 4;
+pub const WAIT_JOIN: usize = 5;
+pub const WAIT_LOCK: usize = 6;
+pub const WAIT_CONDVAR: usize = 7;
+pub const WAIT_BARRIER: usize = 8;
+pub const WAIT_NET: usize = 9;
+
+/// Says why the running G is about to park (cleared when it runs again),
+/// and that its caller's frame is where the waiting is (the frames a
+/// report lists start there).
+#[inline(never)]
+pub fn wait_reason(r: usize) {
+    let g = current();
+    unsafe {
+        (*g).reason = r;
+        let caller = *(crate::rt::frame_address() as *const usize);
+        (*g).reason_off = (*g).stack_hi.wrapping_sub(caller);
+    }
+}
+
+fn reason_text(r: usize) -> &str {
+    match r {
+        WAIT_SLEEP => "sleeping",
+        WAIT_RECV => "receiving from a channel",
+        WAIT_SEND => "sending on a channel",
+        WAIT_SELECT => "in a select",
+        WAIT_JOIN => "joining a thread",
+        WAIT_LOCK => "waiting for a lock",
+        WAIT_CONDVAR => "waiting on a Condvar",
+        WAIT_BARRIER => "waiting at a Barrier",
+        WAIT_NET => "waiting for the network",
+        _ => "waiting",
+    }
+}
+
 // js-wasm32: the G running the Funcs JS calls while the program waits
-// (std::js), parked until JS made one.
+// (std::js), parked until JS made one; EV_GEN counts the times one blocked
+// inside a call and the spare took over (events_stuck).
 static mut EV_LK: usize = 0;
 static mut EV_G: usize = 0;
 static mut EV_PARKED: bool = false;
 static mut EV_WAKE: bool = false;
+static mut EV_GEN: usize = 0;
+// The spare: a G parked to take over the events from one blocked inside a
+// call, as the scheduler's record (where that is found) cannot make a G.
+static mut SP_LK: usize = 0;
+static mut SP_G: usize = 0;
+static mut SP_WAKE: bool = false;
 
 /// The loop of the G running the Funcs JS calls (run each time it is
-/// woken).
-pub fn event_loop(run: fn()) -> ! {
+/// woken). It ends once another took over (its call blocked; run returns
+/// after the call).
+pub fn event_loop(run: fn()) {
+    let me = current() as usize;
+    obj_lock(&mut EV_LK as *mut usize);
+    EV_G = me;
+    obj_unlock(&mut EV_LK as *mut usize);
+    crate::thread::spawn(|| spare_loop(run));
     loop {
         run();
         obj_lock(&mut EV_LK as *mut usize);
-        EV_G = current() as usize;
+        if EV_G != me {
+            obj_unlock(&mut EV_LK as *mut usize);
+            return;
+        }
         if !EV_WAKE {
             EV_PARKED = true;
             park_until(&mut EV_LK as *mut usize, 0);
         }
         EV_WAKE = false;
         obj_unlock(&mut EV_LK as *mut usize);
+    }
+}
+
+// The spare's: parked until it takes over.
+fn spare_loop(run: fn()) {
+    obj_lock(&mut SP_LK as *mut usize);
+    if !SP_WAKE {
+        SP_G = current() as usize;
+        park_until(&mut SP_LK as *mut usize, 0);
+    }
+    SP_WAKE = false;
+    obj_unlock(&mut SP_LK as *mut usize);
+    event_loop(run);
+}
+
+/// How many times the G running the Funcs was replaced (a call that
+/// returns after it changed was given up: JS had an error).
+pub fn event_gen() -> usize {
+    EV_GEN
+}
+
+/// The G running the Funcs JS calls if it waits inside one's call (not
+/// for the next event), else 0.
+pub fn stuck_events_g() -> usize {
+    if EV_G == 0 || EV_PARKED {
+        return 0;
+    }
+    if unsafe { (*(EV_G as *mut G)).status } != WAITING {
+        return 0;
+    }
+    EV_G
+}
+
+/// The spare takes over the events from the G running the Funcs (whose
+/// call blocked; on the scheduler's record).
+pub fn replace_events_g() {
+    obj_lock(&mut EV_LK as *mut usize);
+    EV_G = 0;
+    EV_GEN += 1;
+    obj_unlock(&mut EV_LK as *mut usize);
+    obj_lock(&mut SP_LK as *mut usize);
+    if SP_G != 0 {
+        ready(SP_G as *mut G);
+        SP_G = 0;
+    } else {
+        SP_WAKE = true;
+    }
+    obj_unlock(&mut SP_LK as *mut usize);
+}
+
+/// Why a waiting G waits.
+pub fn g_reason(g: usize) -> &str {
+    reason_text(unsafe { (*(g as *mut G)).reason })
+}
+
+/// The code addresses of a waiting G's frames, innermost first (at most
+/// max, into pcs), from the function that said why it waits (wait_reason;
+/// all of them if none did).
+pub fn g_frames(g: usize, pcs: *mut u64, max: usize) -> usize {
+    let g = g as *mut G;
+    unsafe {
+        let from = if (*g).reason != 0 {
+            (*g).stack_hi.wrapping_sub((*g).reason_off)
+        } else {
+            0
+        };
+        let mut k = 0;
+        if from == 0 {
+            *pcs = (*g).pc as u64;
+            k = 1;
+        }
+        // The frame records: the caller's frame pointer, then the return
+        // address (as dump_goroutines); a frame's return address is in the
+        // next one's function.
+        let mut fp = (*g).fp;
+        let mut on = from == 0;
+        while fp >= (*g).sp && fp < (*g).stack_hi && k < max {
+            let next = *(fp as *const usize);
+            if !on && next == from {
+                on = true;
+            }
+            if on {
+                *pcs.add(k) = *((fp + 8) as *const usize) as u64;
+                k += 1;
+            }
+            fp = next;
+        }
+        k
     }
 }
 
@@ -1206,6 +1356,7 @@ pub fn join(h: *mut Handle) -> *mut u8 {
         let lk = &mut (*h).lk as *mut usize;
         obj_lock(lk);
         while !(*h).done {
+            wait_reason(WAIT_JOIN);
             wait(&mut (*h).waiters as *mut WaitList, lk);
         }
         obj_unlock(lk);
@@ -1515,6 +1666,7 @@ fn send_locked(c: *mut Chan, src: *const u8, deadline: usize) -> usize {
             if past(deadline) {
                 return TIMED_OUT;
             }
+            wait_reason(WAIT_SEND);
             wait_until(sendq(c), lk(c), deadline);
         }
         push(c, src);
@@ -1523,6 +1675,7 @@ fn send_locked(c: *mut Chan, src: *const u8, deadline: usize) -> usize {
         signal(recvq(c));
         if (*c).cap == 0 {
             while (*c).recv_seq < seq && !(*c).closed {
+                wait_reason(WAIT_SEND);
                 wait_key(ackq(c), lk(c), seq);
             }
         }
@@ -1574,6 +1727,7 @@ fn recv_locked(c: *mut Chan, dst: *mut u8, block: bool, deadline: usize) -> usiz
                 break;
             }
             // (A timer channel's next value wakes it too.)
+            wait_reason(WAIT_RECV);
             wait_until(recvq(c), lk(c), earlier(deadline, (*c).when));
         }
         (*c).recv_waiter -= 1;
@@ -1735,6 +1889,7 @@ fn select_locked(
             }
             j += 1;
         }
+        wait_reason(WAIT_SELECT);
         if next == 0 {
             park_on(locks.as_ptr(), locks.len());
         } else {
@@ -2576,6 +2731,7 @@ pub fn sleep_ns(ns: u64) {
     let when = crate::rt::native::monotonic_nanos() as usize + ns as usize;
     obj_lock(&mut TIMER_LK as *mut usize);
     add_timer(when);
+    wait_reason(WAIT_SLEEP);
     let one = [&mut TIMER_LK as *mut usize as usize];
     park_on_few(&one as *const [usize; 1] as *const usize, 1);
     obj_unlock(&mut TIMER_LK as *mut usize);
@@ -3981,6 +4137,7 @@ pub fn mutex_lock(w: *mut usize, lk: *mut usize, q: *mut WaitList) {
                 break;
             }
         }
+        wait_reason(WAIT_LOCK);
         wait(q, lk);
         obj_unlock(lk);
     }
@@ -4052,6 +4209,9 @@ fn park_on_few(locks: *const usize, n: usize) {
         (*g).release_n = n;
     }
     stop_current(AFTER_PARK);
+    unsafe {
+        (*g).reason = 0;
+    }
     let mut i = 0;
     while i < n {
         obj_lock(held[i] as *mut usize);
@@ -4069,6 +4229,9 @@ fn park_on(locks: *const usize, n: usize) {
         (*g).release_n = n;
     }
     stop_current(AFTER_PARK);
+    unsafe {
+        (*g).reason = 0;
+    }
     let mut i = 0;
     while i < n {
         obj_lock(unsafe { *((locks as usize + 8 * i) as *const usize) } as *mut usize);

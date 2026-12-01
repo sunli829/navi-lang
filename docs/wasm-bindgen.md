@@ -110,7 +110,7 @@ static __WASM_DTS_greet: [u8; 46] = *b"export function greet(name: string): stri
 
 - 模块初始化时把 `EXPORTS` 注册表里的项登记进 `std::js` 的导出表（名字 → 包装函数）。
 - 胶水新增 `navi.callExport(name, this, args)`：和 `_callback` 一样记成事件，事件里是导出名而不是 `Func` 的编号；navi 一侧的事件处理 G 按名字找到包装函数运行。
-- 和 `Func` 一样：调用是同步的，导出函数不能阻塞（不能等 channel、`sleep`、等 JS 的 Promise）；阻塞时胶水抛错（"a wasm_export function waited"）。要阻塞的用阶段④。
+- 和 `Func` 一样：调用是同步的，导出函数不能阻塞（不能等 channel、`sleep`、等 JS 的 Promise）；编译器能看出来的阻塞在编译期报错，经过函数指针、`dyn` 的阻塞在调用时抛 `Error`，写明在等什么、停在哪些函数（`docs/effects.md`）。要阻塞的用阶段④。
 
 **库模块**（没有 `main`，同 Rust 的 `cdylib`、Go 的 `-buildmode=c-shared`）：
 

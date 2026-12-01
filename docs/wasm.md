@@ -169,7 +169,7 @@ doc.call("addEventListener", &[Value::from("click"), cb.value()]);
 - **引用和回收**：`Value` 持有 JS 引用表的下标，用 `gc::add_cleanup` 在被回收时释放（Go 用的也是 finalizer）。
 - **`Func`**：把 navi 闭包包成 JS 函数，`release()` 释放。
   - JS 调用它时，胶水 JS 设好事件，再调用 `resume()`。navi 侧有一个处理事件的 G 去运行闭包，闭包返回后 `resume()` 才返回，所以事件处理函数里可以调用 `preventDefault`。
-  - 闭包里不能阻塞，否则报死锁，同 Go。
+  - 闭包里不能阻塞（Go 这时报死锁）：阻塞了，JS 一侧的调用抛 `Error`，写明在等什么、停在哪些函数，之后的事件由另一个 G 处理（`docs/effects.md` 的运行时报错）。
 - **没有 Promise 的等待接口**，同 Go：navi 的并发是阻塞式的，用户用到的接口应该直接阻塞、返回结果，不接触 Promise。
   - std 用浏览器的异步 API 实现自己的接口时（比如 W4 用 fetch 实现 `http::Client`），在内部等 Promise（`pub(crate)` 的辅助函数：当前 G 停下，Promise 完成时由 `resume()` 唤醒），对外照旧是阻塞的 `get()`。
   - 直接用 `std::js` 调用一个返回 Promise 的 JS 函数，得到的就是一个普通的 JS 值。要等它的结果，照 Go 的写法用 `Func` 加 channel。
