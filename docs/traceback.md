@@ -1,0 +1,142 @@
+# 调用栈（设计）
+
+## 目标
+
+- panic、致命错误、死锁时打印调用栈，写明函数名和文件:行，所有目标都一样（同 Go）。
+- 运行时自己就能把代码地址换成函数名和行号，不需要 `tools/symbolize.py`、lldb 或 DWARF。
+- 内联进来的函数也列成单独的一帧（同 Go 的内联树）。
+- `navi build -s` 把这些信息连同 DWARF 一起去掉，用来缩小二进制；去掉后程序照常运行，只是调用栈里没有名字。
+- js-wasm32 的"导出函数阻塞"报错（`docs/effects.md` 第 4 步）改用同一份信息，不再由 JS 解析 name 段。
+
+## 现状
+
+- panic 只打印位置和消息：
+
+```
+thread 'main' panicked at pn.navi:1:34:
+index out of bounds: the len is 1 but the index is 5
+```
+
+- 死锁只列出各帧的返回地址（十六进制），要用 `tools/symbolize.py` 对着二进制换成名字。
+- 原生二进制默认带 DWARF（函数和行号，`-s` 去掉），只给调试器用，运行时不读。wasm 不带行号，只有 name 段（符号名，没有模块路径）。
+- 运行时有一张按代码地址排序的表 `_navi_ftab`：每个函数的起点、长度和栈图（栈上哪些位置是指针），GC 扫栈和栈搬移靠它。它只收有栈图的函数，没有名字和行号。
+- 内联时，内联进来的代码保留被调函数的位置（文件:行），但不记录"它是从哪次调用内联进来的"。
+
+## 和 Go 的关系
+
+Go 的 pclntab 把栈图、帧大小、函数名、行号、内联树放在一张表里。Go 展开栈要查每个位置的帧大小，所以整张表都去不掉，`-ldflags="-s -w"` 只能去掉符号表和 DWARF。
+
+navi 的函数都有帧指针链，展开栈不查表，所以分成两部分：
+
+- **栈图部分**（已有的 `_navi_ftab`）：运行必需，总是在。
+- **名字部分**（新加）：函数名、行号表、内联树，只给人看；`-s` 去掉。
+
+两部分共用"代码地址 → 第几个函数"这一步查找，不建两套索引。
+
+## 用户看到的
+
+panic（默认只列出 panic 的那个线程，同 Go 的 `GOTRACEBACK=single`）：
+
+```
+thread 'main' panicked at pn.navi:1:34:
+index out of bounds: the len is 1 but the index is 5
+
+thread 1 [running]:
+pn::inner(...)
+	/tmp/p16/pn.navi:1
+pn::outer()
+	/tmp/p16/pn.navi:2 +0x1c
+pn::main()
+	/tmp/p16/pn.navi:4 +0x18
+```
+
+- 标题是线程的编号（`std::thread::ThreadId`，主线程是 1）和状态；叫"线程"不叫 goroutine，和 panic 的头一行（`thread 'main'`）、`std::thread` 一致。
+- 每帧两行：函数的完整路径，下面是文件:行（同 Go）。`(...)` 表示这一帧是内联进来的；`+0x1c` 是返回地址在函数里的偏移（wasm 没有）。
+- `std::rt` 的帧（panic 机制、调度器）不列；`std` 其余的照列（`Vec::index`、`Option::unwrap` 这些对找问题有用）。
+- 头两行和现在一样（Rust 的写法），调用栈接在后面。`catch_unwind` 接住的 panic 也打印（同 Rust 的 panic hook：打印发生在 panic 的时刻，那时还不知道会不会被接住）；`navi test` 里这些输出照旧被捕获，只在测试失败时显示。
+
+致命错误（栈溢出、内存不足、运行时的 `fatal`）同样打印当前线程的调用栈。
+
+死锁（同 Go，列出所有线程，带等待原因，原因来自第 4 步加的 `G::reason`；报错的第一行原来写 goroutine，改成 threads）：
+
+```
+fatal error: all threads are asleep - deadlock!
+
+thread 1 [receiving from a channel]:
+std::sync::mpmc::Receiver<T>::recv()
+	std/src/sync/mpmc.navi:612 +0x40
+app::main()
+	/home/u/app/src/main.navi:9 +0x2c
+```
+
+`NAVI_TRACEBACK` 环境变量（同 Go 的 `GOTRACEBACK`）：
+
+| 值 | 效果 |
+|---|---|
+| `none` | 不打印调用栈 |
+| `single`（默认） | 只打印出事的线程 |
+| `all` | 打印所有线程 |
+| `system` | 所有线程，加上 `std::rt` 的帧 |
+
+js-wasm32 阻塞的报错改成：
+
+```
+dozes blocked (sleeping) in a call from JS:
+    std::thread::sleep    std/src/thread/mod.navi:88
+    export_lib::nap       src/lib.navi:263
+    export_lib::dozes     src/lib.navi:271
+  export it with #[wasm_export(promise)], which returns a Promise
+```
+
+### 加了 `-s` 之后
+
+- 名字部分、DWARF、wasm 的 name 段都去掉。
+- panic 的头两行不变（位置是编译时写进去的，不靠这张表）；调用栈每帧只打印代码地址：
+
+```
+thread 1 [running]:
+	pc=0x100003f2c
+	pc=0x100003f80
+```
+
+- wasm 的阻塞报错只说函数名和等待原因，不列帧。
+
+## 表的内容
+
+名字部分放在 `_navi_ftab` 后面（头里多一个偏移，0 表示已去掉），按函数编号对应：
+
+1. **函数项**：每个函数一项，记函数名的偏移、所在文件、行号表的偏移、内联树的偏移。`_navi_ftab` 改为收录所有函数（没有栈图的，栈图偏移写成"无"），名字部分才能按同一个编号找到它们。
+2. **名字**：所有函数名拼在一起（完整路径，如 `std::sync::mpmc::Receiver<T>::recv`；泛型实例写参数名，不写具体类型，同 Go）。
+3. **文件表**：文件路径。std 的写成 `std/src/...`，项目里的写成相对项目根目录的路径（同现在 panic 位置的写法）。
+4. **行号表**：同 Go 的 pc-value 表，按代码偏移递增，每行用变长整数记"偏移增量、行号增量"，换文件时另记文件号。查一个返回地址时从函数开头往后扫到它为止，只在打印调用栈时用，不需要更快。wasm 上偏移是块号（返回地址本来就是"函数号 << 16 | 块号"）。
+5. **内联树**：同 Go。每个函数一张表，每个节点记被内联的函数名、父节点、调用所在的行；再有一张 pc-value 表，记每段代码属于哪个节点（-1 是函数自己）。打印时，一个返回地址先列出它所在的内联节点，再沿父节点一层层往外，最后才是函数自己。
+
+编译器一侧：
+
+- 后端现在只在要 DWARF 时记录行号（`note_line`，每条带位置的 SSA 值一行）；改成不加 `-s` 时总是记录，wasm 也记录（现在 wasm 关着）。
+- 内联（`mir/inline.navi`）给每次内联记一个节点（被调函数、父节点、调用位置），内联进来的代码的位置带上节点号。现在的位置是一个整数（同文件的直接存，别的文件经 `Func::ext` 间接）；带节点号的位置都走 `ext`，`ext` 的每一项加一个节点号。
+- 表在 `gen_data` 里生成，合并（`merge.navi`）时和 `_navi_ftab` 一样整体重做；单独编译的库在构建缓存里已经存了行号和函数范围（`libcache`），再加上内联树。
+- wasm 的 name 段改写完整路径（浏览器的调试工具也能看到），`-s` 时不写。
+
+运行时一侧：
+
+- 打印调用栈时不分配 GC 内存，写到 C 内存的缓冲里再输出（同现在死锁报告和测试输出捕获的做法）：panic 可能发生在内存不足或调度器上。
+- 沿帧指针链走（同 `dump_goroutines`）；其他线程的从它保存的 `fp`、`pc` 开始；正在运行的线程（`all` 时）只写名字和 `[running]`，不列帧（同 Go 的做法：它们的帧随时在变）。
+- 最多列 100 帧，中间省略时写 `...additional frames elided...`（同 Go）。
+
+## 体积和开销
+
+现在编译器本身 14.5 MB，其中 DWARF 1.1 MB（行号 0.6 MB）；`-s` 后 13.4 MB。函数约 1.1 万个。
+
+估计名字部分约 1 MB：函数名约 0.4 MB，行号表与 DWARF 的行号相当约 0.5 MB，内联树和函数项约 0.1 MB；占二进制约 7%（Go 的 pclntab 一般占 20%–30%）。实现第一步后用编译器和一个小程序实测，写进本文。
+
+- 编译时间：原生默认构建现在就记录行号（DWARF），多出来的只是生成表和内联树，预计看不出差别；wasm 多了行号记录，要量。
+- 运行时：只在打印调用栈时查表，平时没有开销。
+
+## 分步计划
+
+1. **表和 panic 的调用栈**：`_navi_ftab` 收录所有函数；名字部分（函数项、名字、文件、行号表），先不带内联树（内联进来的代码先算作外层函数的一行）；panic、致命错误打印调用栈，`NAVI_TRACEBACK`；死锁报告改为带名字和等待原因；`-s` 去掉名字部分。测试：`tests/run` 里检查 panic 输出的调用栈（函数名和行号）、`NAVI_TRACEBACK=none`、`-s` 构建的输出只有地址；实测体积。
+2. **内联树**：内联记录节点，位置带节点号，表里加内联树，打印时展开内联帧。测试：panic 发生在内联进来的函数里（含 std 的 `Vec::index`），内联的帧和调用位置都列出来；`#[track_caller]` 的照旧报调用处。
+3. **wasm**：同一张表在 wasm 上生成（行号按块号）；阻塞报错由 navi 自己按表写出帧（交给 JS 的是文本），JS 不再解析 name 段；name 段写完整路径，`-s` 时不写。测试：`tests/wasm` 里 panic 的调用栈，`export_lib` 的报错带完整路径和行号。
+
+每一步跑全部测试、wasm 测试、自举定点，量编译器自举的时间和二进制体积。
