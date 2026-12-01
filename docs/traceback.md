@@ -143,3 +143,7 @@ thread 1 [running]:
 3. **wasm**：同一张表在 wasm 上生成（行号按块号）；阻塞报错由 navi 自己按表写出帧（交给 JS 的是文本），JS 不再解析 name 段；name 段写完整路径，`-s` 时不写。测试：`tests/wasm` 里 panic 的调用栈，`export_lib` 的报错带完整路径和行号。（2026-12-01 完成：wasm 的后端原来不记录行号和函数（"模块里没有 DWARF"），现在和原生一样不加 `-s` 就记录（链接器仍不写 DWARF）；行号表的偏移是块号，返回地址的块号减一落在调用所在的块。表第一个字的两半按 u32 读（wasm 上 usize 是 32 位）。调用栈的输出多了一个去处：C 内存里的一段文本（`traceback::TO_TEXT`），阻塞的报告用它从说明等待原因的函数写到导出函数的包装函数（或 `handle_events`）为止，交给 `js_event_stuck`；JS 只拼上原因和提示。格式和 panic 的调用栈一样（每帧两行）。实测 `tests/wasm/export_lib`：2.22 MB → 2.31 MB（+4%），`-s` 时 2.17 MB（name 段也不写）。测试：`tests/wasm/export_lib` 的 `dozes`、`waits` 的报错带完整路径和行号，`tests/wasm/js.navi` 的 `blocking_func`。）
 
 每一步跑全部测试、wasm 测试、自举定点，量编译器自举的时间和二进制体积。
+
+## 源文件的路径（2026-12-01，用户选了 Rust 的做法）
+
+程序里出现的源文件路径（panic 的位置、`#[track_caller]` 的位置、调用栈、行号表）照 Cargo：项目里的文件写成相对项目（workspace）根目录的路径（`src/main.navi`、`member/src/lib.navi`），项目外的依赖写成 `crate名/...`，std 照旧是 `std/src/...`；二进制里不带构建机器的目录。只改写进程序的路径（`util::display_path`，在 `units` 里按项目根目录和各 crate 的目录设置），编译期报错、LSP、fmt 仍用文件的实际路径。DWARF 的编译目录（comp_dir）是项目根目录，调试器据此找到源文件（同 Rust：不加 `-s` 时这是二进制里唯一的本机目录）；单独编译的一个文件照旧用命令行给的路径。测试：`tests/run/traceback.navi` 的 `project_paths_relative`（panic 位置是 `src/main.navi`，`-s` 的二进制里没有项目目录）。
