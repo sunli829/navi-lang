@@ -19,7 +19,7 @@
 派生宏是库 crate 里一个带 `#[derive_macro]` 的函数，返回生成的代码（完整的例子见 `tests/derive/macros`）：
 
 ```navi
-use std::derive::{TypeInfo, Code, Error, FromAttrs, quote};
+use std::macros::{TypeInfo, Code, Error, FromAttrs, quote};
 
 // 字段属性 #[json(rename = "...", skip)] 的形状：解析和报错由 FromAttrs 生成。
 #[derive(FromAttrs)]
@@ -47,11 +47,11 @@ pub fn serialize(t: &TypeInfo) -> Result<Code, Error> {
 - `#[derive_macro(Name, attrs = [ns, ...])]`：`Name` 是 `#[derive(...)]` 里写的名字；`attrs` 是这个宏认领的字段和类型属性的命名空间（`#[json(...)]`）。没有被任何派生认领的属性报错，拼错的属性不会被悄悄忽略。
 - 使用：派生名和普通条目一样经 `use` 引入（`use myjson::Serialize;`），然后 `#[derive(Serialize)]`，也可以写路径 `#[derive(myjson::Serialize)]`。没有全局注册表；同名的 trait 和派生宏可以从同一个路径引入（类型命名空间里的 trait，派生命名空间里的宏）。
 - 宏函数和到它的各级模块都要是 `pub`；宏只能在别的 crate 里用（宏所在的 crate 要先编成程序）。
-- 内置派生（Rust 的那八个：`Clone`、`Debug`、`PartialEq`、`Eq`、`PartialOrd`、`Ord`、`Hash`、`Default`）不用引入，写法不变。`Serialize`、`Deserialize`（`std::serde`）和 `FromAttrs`（`std::derive`）是 std 里的派生宏，和 Rust 一样要引入（`use std::serde::{Serialize, Deserialize};` 同时引入 trait 和宏）。模块里显式引入的同名派生宏（`use myjson::Serialize;`）优先；glob 引入不会遮住内置派生。
+- 内置派生（Rust 的那八个：`Clone`、`Debug`、`PartialEq`、`Eq`、`PartialOrd`、`Ord`、`Hash`、`Default`）不用引入，写法不变。`Serialize`、`Deserialize`（`std::serde`）和 `FromAttrs`（`std::macros`）是 std 里的派生宏，和 Rust 一样要引入（`use std::serde::{Serialize, Deserialize};` 同时引入 trait 和宏）。模块里显式引入的同名派生宏（`use myjson::Serialize;`）优先；glob 引入不会遮住内置派生。
 
 ## 生成代码：`quote`
 
-`` quote`...` `` 是带标签的模板（JS 的 tagged template）：普通函数 `std::derive::quote` 的调用写法，不是宏（标签只能是 `quote`）。模板可以跨行。编译器把它改写成 `quote(&[各段文字], &[std::derive::ToCode::to_code(&(插值)), ...])`：文字原样是代码（其中的转义也原样留给生成的代码，只有 `` \` `` 和 `\${` 变成 `` ` `` 和 `${`），插值不能带格式说明。`Code` 是文本加上各段文字来自用户代码的位置；拼接时只在需要的地方加空格（两个词或两个运算符之间，以及一般的分隔处；`f(x)`、`a.b`、`Vec<T>`、`x: T`、`a::b`、`&x` 不加），所以插值是一个个记号，不要写在生成代码的字符串字面量里面。
+`` quote`...` `` 是带标签的模板（JS 的 tagged template）：普通函数 `std::macros::quote` 的调用写法，不是宏（标签只能是 `quote`）。模板可以跨行。编译器把它改写成 `quote(&[各段文字], &[std::macros::ToCode::to_code(&(插值)), ...])`：文字原样是代码（其中的转义也原样留给生成的代码，只有 `` \` `` 和 `\${` 变成 `` ` `` 和 `${`），插值不能带格式说明。`Code` 是文本加上各段文字来自用户代码的位置；拼接时只在需要的地方加空格（两个词或两个运算符之间，以及一般的分隔处；`f(x)`、`a.b`、`Vec<T>`、`x: T`、`a::b`、`&x` 不加），所以插值是一个个记号，不要写在生成代码的字符串字面量里面。
 
 插值按值的类型变成代码（`ToCode` trait），不靠字符串拼接：
 
@@ -98,11 +98,13 @@ t.impl_for("::std::clone::Clone", body)
   - `t.each_construct(|b| ...)`：生成构造同一变体的表达式（`Clone` 这类）。
   - 两个值一起比较时（`PartialEq`、`Ord`），`t.each_pair(other, |a, b| ..., differ)` 同时解构两边，变体不同时是 `differ`。
 - **impl 头**：`t.impl_for("path::Trait", items)` 生成 `impl<...> path::Trait for Type<...> where ...`，类型参数自动加上这个 trait 的约束（同 Rust 的 derive）；`impl_for_with(trait, bound, items)` 给类型参数加的是 `bound`（空代码就不加）。
-- **属性解析**：`#[derive(FromAttrs)]` 描述一个属性的形状（具名字段的结构体，每个字段按它的类型的 `FromAttrValue` 取同名的键，同 darling 的 `FromMeta`：`from_value` 是 `key = value`，`from_word` 是只写了键（`bool` 是 true），`from_missing` 是没写（`Option` 是 None，`bool` 是 false，其余报缺少）；派生不看类型的名字），`f.parse_attrs::<T>("json")`（字段、变体、类型都有）把所有 `#[json(...)]` 的参数解析成它；未知的键、重复的键、缺少的键、值的类型不对都自动报错，位置在属性上。值可以是 `String`、`bool`、`i64`、`i32`、`usize`，或 `std::derive::Raw`（路径等，照写的文本）。`FromAttrs` 本身是 std 里的派生宏（`std::derive::from_attrs_derive`）。
+- **属性解析**：`#[derive(FromAttrs)]` 描述一个属性的形状（具名字段的结构体，每个字段按它的类型的 `FromAttrValue` 取同名的键，同 darling 的 `FromMeta`：`from_value` 是 `key = value`，`from_word` 是只写了键（`bool` 是 true），`from_missing` 是没写（`Option` 是 None，`bool` 是 false，其余报缺少）；派生不看类型的名字），`f.parse_attrs::<T>("json")`（字段、变体、类型都有）把所有 `#[json(...)]` 的参数解析成它；未知的键、重复的键、缺少的键、值的类型不对都自动报错，位置在属性上。值可以是 `String`、`bool`、`i64`、`i32`、`usize`，或 `std::macros::Raw`（路径等，照写的文本）。`FromAttrs` 本身是 std 里的派生宏（`std::macros::from_attrs_derive`）。
 - **查看展开结果**：`navi expand [-p 名字] [目录或文件] [类型]` 打印 crate（或其中某个类型）的派生展开后的代码（格式化后），相当于 `cargo expand`；内置派生的也打印。
 - **测试**：宏可以在普通的 `#[test]` 里调用：`TypeInfo::of::<T>()` 由编译器内建函数（`type_info`）在编译期构造，`code.text()` 是生成的文本，用来比较（`tests/run/derive_api.navi`）。
 
-## 宏能看到什么：`std::derive`
+## 宏能看到什么：`std::macros`
+
+（这组接口原来在 `std::derive`，2026-12-01 改名为 `std::macros`：属性宏（`docs/macros.md`）也用它。`std::derive` 暂时保留为重新导出，自举用的发布版生成的宏程序还在调用 `std::derive::serve`。）
 
 - `TypeInfo`：类型名、所在模块路径、可见性、类型上的属性（不含 `derive`；`///` 注释作为 `#[doc(text = "...")]` 传来，`doc()` 取出，`TypeInfo`、`Variant`、`Field` 都有；`TypeInfo::of` 拿不到源码，没有）；泛型参数和它们的约束、where 子句（`generics()`，`self_type()` 用在 impl 头上）；`is_enum()`、`variants()`（结构体是一个变体）、`fields()`（结构体的）。
 - `Variant`：名字、种类（具名、元组、单元）、字段、属性、写出来的判别值、在声明里的序号。
@@ -111,7 +113,7 @@ t.impl_for("::std::clone::Clone", body)
 - `TypeRef`：字段类型，按写出来的语法：可以拆开（路径和它的泛型参数、引用、数组、元组），插进 `quote` 就是这个类型。
 - `Error`：`Error::at(x, msg)` 在 `x`（字段、类型、属性）的位置报错，例如某个字段的类型不支持。
 
-`TypeInfo` 是纯数据，可以序列化：用户的宏在单独的进程里运行（见下），编译器把它发过去，`Code` 连同各段的位置发回来。编码很简单（字符串是 `长度:字节`，整数是 `i数;`，列表是 `[...]`），两边各写一份（`compiler/src/derive/info.navi`、`std::derive` 里的 `Dec`）。
+`TypeInfo` 是纯数据，可以序列化：用户的宏在单独的进程里运行（见下），编译器把它发过去，`Code` 连同各段的位置发回来。编码很简单（字符串是 `长度:字节`，整数是 `i数;`，列表是 `[...]`），两边各写一份（`compiler/src/derive/info.navi`、`std::macros` 里的 `Dec`）。
 
 ## 什么时候展开
 
@@ -130,8 +132,8 @@ t.impl_for("::std::clone::Clone", body)
 
 ## 怎么执行
 
-- **内置派生**写在编译器里（`compiler/src/derive/`），在编译器进程内直接调用。这样 std 自己的类型可以用它们，不需要先编出 std 再运行宏（自举不成环）。它们和派生宏的写法一样（`TypeInfo` 进，`quote` 写的 `Code` 出，用 `std::derive` 的 `each_variant`、`each_pair`、`impl_for` 等），只是在编译器里直接调用；生成代码的位置照样映射回用户代码。v0.0.4 发布之后才这样写（编译器的源码要能被上一个发布版编译），之前是拼字符串。生成比原来拼字符串慢（std 的 343 个派生 15.7ms，原来约 3ms），但读进来的 crate 不再展开（见“缓存”）。
-- **用户的派生宏**：编译器为宿主平台把宏所在的 crate 和一个生成的 main（调用 `std::derive::serve`，按名字分派到各个宏函数）编成一个小程序（交叉编译时也是宿主平台）。编译由一个子进程 `navi derive-build` 做（编译器的目标平台等是全局状态），用构建缓存：main.navi 放在缓存目录下按内容命名的地方，路径每次相同。一个 crate 的所有展开请求写进一个文件发给它（序列化的 `TypeInfo` 列表），从标准输出收回 `Code`。每个宏 crate 每次编译最多启动一次。
+- **内置派生**写在编译器里（`compiler/src/derive/`），在编译器进程内直接调用。这样 std 自己的类型可以用它们，不需要先编出 std 再运行宏（自举不成环）。它们和派生宏的写法一样（`TypeInfo` 进，`quote` 写的 `Code` 出，用 `std::macros` 的 `each_variant`、`each_pair`、`impl_for` 等），只是在编译器里直接调用；生成代码的位置照样映射回用户代码。v0.0.4 发布之后才这样写（编译器的源码要能被上一个发布版编译），之前是拼字符串。生成比原来拼字符串慢（std 的 343 个派生 15.7ms，原来约 3ms），但读进来的 crate 不再展开（见“缓存”）。
+- **用户的派生宏**：编译器为宿主平台把宏所在的 crate 和一个生成的 main（调用 `std::macros::serve`，按名字分派到各个宏函数）编成一个小程序（交叉编译时也是宿主平台）。编译由一个子进程 `navi macro-build` 做（编译器的目标平台等是全局状态），用构建缓存：main.navi 放在缓存目录下按内容命名的地方，路径每次相同。一个 crate 的所有展开请求写进一个文件发给它（序列化的 `TypeInfo` 列表），从标准输出收回 `Code`。每个宏 crate 每次编译最多启动一次。
 - 宏必须是确定的：相同的 `TypeInfo` 得到相同的输出，不读写文件、不看时间和环境。文档里写明，不强制。
 
 ## 缓存
@@ -188,11 +190,11 @@ t.impl_for("::std::clone::Clone", body)
 
 ## 分步计划（每一步都能单独验证和提交）
 
-1. **`std::derive` 的接口和编译器里的展开流程**：`TypeInfo`、`Code` 和带标签的模板 `quote`（解析、插值、位置），按绑定遍历和 `impl_for`，收集之后、检查函数体之前展开，生成的条目加进模块。先用一个内置的测试派生验证。
+1. **`std::macros` 的接口和编译器里的展开流程**：`TypeInfo`、`Code` 和带标签的模板 `quote`（解析、插值、位置），按绑定遍历和 `impl_for`，收集之后、检查函数体之前展开，生成的条目加进模块。先用一个内置的测试派生验证。
 2. **内置派生改写**：八个派生逐个改成生成源码；每改一个，跑全部测试，并比较改前改后的输出；全部改完后删掉 shims 里的派生和 builtin 里的特殊处理。量 std 的编译时间和编译器自举的产物。自举定点照常检查。
 3. **`std::serde`**：traits、std 类型的实现、内置的 `#[derive(Serialize, Deserialize)]` 和 `#[serde(...)]` 属性。
 4. **`std::json`、`std::csv`、`std::http` 改用 serde**；测试里的类型加上派生。
 5. **去掉运行期反射**：删除 `std::reflect` 和相关辅助，`type_name` 改内建，类型描述瘦身，spec 更新。
-6. **用户的派生宏**：`#[derive_macro]`、派生命名空间的名字解析、宏程序的编译和调用、属性命名空间的检查和报错，`FromAttrs`，`navi expand`，`TypeInfo::of`。（已完成，2026-11-24：`std::derive`、`quote` 标签模板、`resolve/expand.navi`、`navi derive-build`、`navi expand`；测试是 `tests/derive`（宏 crate、用它的程序、报错）、`tests/run/derive_api.navi`、`tests/ui/quote.navi`）
+6. **用户的派生宏**：`#[derive_macro]`、派生命名空间的名字解析、宏程序的编译和调用、属性命名空间的检查和报错，`FromAttrs`，`navi expand`，`TypeInfo::of`。（已完成，2026-11-24：`std::macros`、`quote` 标签模板、`resolve/expand.navi`、`navi macro-build`、`navi expand`；测试是 `tests/derive`（宏 crate、用它的程序、报错）、`tests/run/derive_api.navi`、`tests/ui/quote.navi`）
 7. **缓存和导出数据**：展开结果的缓存键、存进 `.navih`；**LSP**：跳转、悬停显示展开结果、错误位置。（已完成，2026-11-24：回答按请求缓存，不存进 `.navih`，理由见“缓存”）
 8. **用例**：`compiler/src/syntax/astcodec.navi` 改成派生，去掉 `tools/gen_astcodec.py`。（已完成：编译器依赖宏 crate `compiler/codec`，ast.navi 的 45 个类型 `#[derive(Codec)]`；写出的 `.navih` 和原来逐字节相同，解码一样快。要求自举用的发布版有派生宏：tools/bootstrap-version 为 v0.0.4）
