@@ -1,0 +1,107 @@
+# 效果检查（设计）
+
+## 目标
+
+- 一套通用的编译期机制：某种"效果"（分配 GC 内存、让绿色线程停下……）从源头沿调用图传到调用者，标了禁止的函数如果可能带上这种效果就报错，并给出一条调用链。
+- 现有的 `#[noheap]`（`compiler/src/mir/noheap.navi`）改成这个机制的一个实例，行为不变。
+- 第一个新用途：`#[wasm_export]` 的导出函数没写 `promise` 却会阻塞时，编译期报错，提示加 `#[wasm_export(promise)]`（`docs/wasm-bindgen.md`）。
+- 只在编译时有开销，不生成任何代码；程序里没有任何禁止标记时完全不运行。
+- 第三方库不需要做任何标注：效果的源头都在 std 里，库函数只要调用到它们就会被找到。
+
+参照 Go 编译器里同类的检查（`//go:nowritebarrierrec`、`//go:systemstack` 沿调用图检查）；Go 对 js/wasm 的阻塞没有编译期检查，只在运行时以死锁结束程序。
+
+## 写法
+
+```navi
+// 源头：标在少数几个运行时函数上
+#[effect(block)]
+pub fn sleep_ns(ns: u64) { ... }
+
+// 禁止：标在不能带这种效果的函数上
+#[forbid(block)]
+fn __wasm_export_greet(args: Vec<Value>) -> Result<Value, JsError> { ... }
+```
+
+- `#[effect(名字)]`：这个函数本身就有这种效果（源头）。
+- `#[forbid(名字, ...)]`：这个函数和它调用的一切都不能有这些效果。
+- `#[noheap]` 保留，作为 `#[forbid(heap)]` 的写法。
+- 第一版只有 std 和编译器生成的代码使用这两个属性（`#[effect]` 只在 std 里允许）；以后需要时再考虑开放给用户自定义效果。
+
+## 效果
+
+| 效果 | 源头 | 看不到的调用（`dyn`、函数指针） | 禁止它的地方 |
+|---|---|---|---|
+| `heap` | 编译器认出：分配的内建函数、装箱的局部变量（现有 `noheap.navi` 的规则） | 算作可能有（保守：运行时必须保证不分配） | `#[noheap]` 的运行时函数 |
+| `block` | `#[effect(block)]` 标的运行时函数（下表） | 算作没有（乐观：只报确定会阻塞的；漏掉的由运行时报错兜底） | `#[wasm_export]` 生成的非 `promise` 包装函数 |
+
+每种效果自己决定看不到的调用怎么算，定义在编译器里（一张效果表：名字、源头怎么认、看不到的调用怎么算）。
+
+### `block` 的源头
+
+std 里让绿色线程停下、等别的事情的地方，最终都落在 `std::rt` 的这几个函数上：
+
+| 运行时函数 | 上层 API |
+|---|---|
+| `sched::sleep_ns` | `thread::sleep`、定时器 |
+| `sched::recv` / `recv_until`（阻塞的那条路） | channel 接收、`recv_timeout`、`js::Promise::wait` |
+| `sched::send` / `send_until` | 有界 channel 发送 |
+| `sched::run_select`（没有 `default`） | `select` |
+| `sched::wait` / `wait_ns` | `Condvar`、`Barrier` 等 |
+| `sched::join` | `JoinHandle::join` |
+| `netpoll::wait` / `op_wait` | TCP、TLS、`http::Client` |
+
+不标的：`mutex_lock`（只在争用时才停，标上会让几乎所有用锁的代码，包括 `println`，都算作会阻塞）；运行时内部的锁和事件循环自己的等待。
+
+要先整理的两处（否则会误报）：
+
+- `recv(c, dst, block: bool)` 用参数决定阻不阻塞，`try_recv` 也调它：拆成阻塞和非阻塞两个函数，只标阻塞的。
+- `run_select` 带 `default` 时不阻塞：同样拆开。
+
+## 分析
+
+1. 在 MIR 上做（单态化、内联之后，和现在的 `noheap` 同一个位置），每个函数算出它可能带的效果集合；每种效果记一条见证：经过哪个调用、最终到哪个源头。
+2. 调用的目标：直接调用就是那个函数；trait 方法按 `noheap` 现在的做法，取所有可能的实现（按 self 类型的头部筛选）；`dyn` 和函数指针按效果表的规则。
+3. 只会 panic 的路径不算（`noheap` 现在的 `going_on`）：panic 之后程序不再往下走。
+4. 递归和环：按强连通分量求不动点（`noheap` 现在用递归加备忘）。
+5. 检查每个 `#[forbid]` 函数，报错位置在它的定义处；宏生成的包装函数，位置映射回用户写的 `#[wasm_export]`：
+
+```
+lib.navi:12:3: fetch_title may block: fetch_title → load → std::js::Promise::wait → (channel receive); export it with #[wasm_export(promise)]
+```
+
+### 单独编译的库
+
+依赖的 crate 单独编译时，构建程序看不到它们的函数体。所以库编译时算出每个导出函数的效果集合和见证，和逃逸分析的摘要（`mir::escape::Summary`）一起存进缓存；构建程序时，对库函数的调用直接查摘要。见证里库内部的那段调用链按摘要里存的名字打印。
+
+### 开销
+
+- 程序里没有 `#[forbid]` 和 `#[noheap]` 时不运行（库的摘要照常算，量和逃逸摘要相当，只在有效果时才存）。
+- 运行时没有任何开销：只检查、报错，不生成代码。
+
+## 运行时报错（兜底）
+
+编译期看不到的阻塞（经过 `dyn`、函数指针），由运行时报清楚：
+
+1. G 停下时记一个等待原因（同 Go 的 `waitReason`）：`sleep`、channel 接收或发送、`select`、等待队列、join、网络、Promise。每次停下多写一次内存。
+2. 胶水发现非 `promise` 的导出调用回到 JS 时还没完成，就调用 navi 导出的报告函数：找到停下的那个 G，取它的等待原因和栈上的几层函数（复用 panic 回溯），生成错误信息；JS 一侧抛出 `Error`：
+
+```
+Error: fetch_title blocked (waiting for a Promise) in a call from JS:
+    std::js::Promise::wait   lib.navi:40
+    load                     lib.navi:31
+    fetch_title              lib.navi:12
+  export it with #[wasm_export(promise)], which returns a Promise.
+```
+
+3. 这次调用标记为已放弃：那个 G 以后等到了继续跑完，结果丢掉；另起一个事件处理 G，之后的调用照常工作（现在事件处理 G 只有一个，它停住后整个库就卡住了）。
+
+Go 在这种情况下以 `fatal error: all goroutines are asleep - deadlock!` 结束整个程序。
+
+## 分步计划
+
+1. **通用机制**：效果表、`#[effect]`/`#[forbid]`、MIR 上的分析和见证、报错；`noheap.navi` 改写成 `heap` 效果，`#[noheap]` 行为不变（现有的 `#[noheap]` 报错测试照旧通过，报错信息加上调用链）。测试：`tests/ui` 里的 `#[forbid(heap)]`。
+2. **`block` 效果**：拆开 `recv`、`run_select` 的阻塞和非阻塞两条路；标上表里的源头；`#[wasm_export]` 给非 `promise` 包装函数生成 `#[forbid(block)]`。测试：`tests/derive/badjs` 加会阻塞的导出函数（直接、经过第三方 crate、经过 trait 方法）；`try_recv`、带 `default` 的 `select` 不报。
+3. **库的摘要**：效果集合存进单独编译的库的摘要；测试：阻塞发生在单独编译的依赖里，开关构建缓存各一次。
+4. **运行时报错**：等待原因、报告函数、放弃的调用、新的事件处理 G；测试：`tests/wasm/export_lib` 里经过函数指针阻塞的导出函数，报错信息和之后的调用。
+
+每一步跑全部测试、wasm 测试、自举定点，量编译器自举的时间（不应有可见的变化）。
