@@ -50,11 +50,13 @@ pub struct TargetConv {
 
 #[derive(Clone)]
 pub(crate) struct LocData {
+    /// Its symbol (_navi_loc<n>); in a function's flocs, its key.
     pub(crate) sym: String,
     pub(crate) file: String,
     pub(crate) line: i64,
     pub(crate) col: i64,
-    /// The module path of the file (Location's module; "" in a worker's).
+    /// The module path of the file (Location's module; "" until merge
+    /// names the location).
     pub(crate) module: String,
 }
 
@@ -82,10 +84,9 @@ pub struct Gen {
     /// Placeholder names (%S<k>, %L<k>), made once for each k.
     ph_s: Vec<String>,
     ph_l: Vec<String>,
-    /// A number for each file name, and the symbol of each file name.
+    /// A number for each file name.
     file_no: HashMap<String, u32>,
-    file_sym: HashMap<String, String>,
-    /// A worker's locations in the function by file number and position.
+    /// The function's locations by file number and position.
     pub(crate) floc_pos: HashMap<u64, usize>,
     /// Runtime symbols every function refers to (shared by relocations).
     pub(crate) sym_marking: String,
@@ -118,11 +119,11 @@ pub struct Gen {
     /// leaves it out.
     pub(crate) dwarf: bool,
     pub(crate) lay: &mut Computer,
-    locs: HashMap<String, String>,
+    /// The locations merge has named (_navi_loc<n>), for gen_data.
     pub(crate) loc_list: Vec<LocData>,
     // Each source file's module path (built when a location first needs it).
     file_mods: Option<HashMap<String, String>>,
-    /// Symbol numbers of locations (by key) and strings, for merge.
+    /// Symbol numbers of locations (by key) and strings, given by merge.
     pub(crate) loc_ids: HashMap<String, u32>,
     pub(crate) str_ids: HashMap<Vec<u8>, u32>,
     pub(crate) closure: HashMap<String, String>,
@@ -142,9 +143,9 @@ pub struct Gen {
     /// Field types by (type id, variant).
     ftypes: HashMap<u64, Vec<&Type>>,
     pub(crate) loc_ty: &Type,
-    /// A worker's functions go to the main thread (FuncOut); the current
-    /// function's strings, locations and C symbols are collected for it.
-    pub(crate) worker: bool,
+    /// The current function's strings, locations (named %S<k> and %L<k>
+    /// by index), C symbols and their libraries, collected for its FuncOut:
+    /// merge names them (the main thread's functions as the workers').
     pub(crate) fstrs: Vec<Vec<u8>>,
     pub(crate) fstr_ix: HashMap<Vec<u8>, usize>,
     pub(crate) flocs: Vec<LocData>,
@@ -201,7 +202,6 @@ pub(crate) fn new_gen(
         ti,
         dwarf,
         lay: p.lay,
-        locs: HashMap::new(),
         loc_list: Vec::new(),
         file_mods: None,
         loc_ids: HashMap::new(),
@@ -216,7 +216,6 @@ pub(crate) fn new_gen(
         lays: HashMap::new(),
         ftypes: HashMap::new(),
         loc_ty,
-        worker: false,
         fstrs: Vec::new(),
         fstr_ix: HashMap::new(),
         flocs: Vec::new(),
@@ -236,7 +235,6 @@ pub(crate) fn new_gen(
         ph_s: Vec::new(),
         ph_l: Vec::new(),
         file_no: HashMap::new(),
-        file_sym: HashMap::new(),
         floc_pos: HashMap::new(),
         sym_marking: "_navi_gc_marking".to_string(),
         sym_rundefers: "_navi_rundefers".to_string(),
@@ -455,104 +453,109 @@ impl Gen {
         self.p.info.fn_sig_of(d)
     }
 
-    /// The symbol of a C function, declared undefined.
+    /// The symbol of a C function, declared undefined when the function
+    /// naming it is placed (merge).
     pub(crate) fn extern_sym(&mut self, name: &str) -> String {
         let sym = `${self.tgt.c_prefix}${name}`.to_string();
-        if self.worker {
-            self.fundef.push(sym.clone());
-        } else {
-            self.o.undefined(sym.as_str());
-        }
+        self.fundef.push(sym.clone());
         // (wasm: the functions the compiler calls itself are the glue's,
         // module navi.)
         if self.ti.wasm {
-            self.set_lib(sym.as_str(), "wasm:navi");
+            self.flibs.push((sym.clone(), "wasm:navi".to_string()));
         }
         sym
     }
 
-    fn set_lib(&mut self, sym: &str, lib: &str) {
-        if self.worker {
-            self.flibs.push((sym.to_string(), lib.to_string()));
-        } else {
-            self.o.import_from(sym, lib);
-        }
-    }
-
     /// The symbol of an extern function, declared undefined with its
-    /// library.
+    /// library (as extern_sym).
     pub(crate) fn extern_def_sym(&mut self, d: &Def) -> String {
         let sym = self.extern_sym(link_name(d).as_str());
         // (wasm: an extern block without #[link(wasm_import_module)] imports
         // from env, as Rust's.)
         if self.ti.wasm && d.link.len() == 0 {
-            self.set_lib(sym.as_str(), "wasm:env");
+            self.flibs.push((sym.clone(), "wasm:env".to_string()));
         }
         if d.link.len() > 0 {
-            if self.worker {
-                self.flibs.push((sym.clone(), d.link.clone()));
-            } else {
-                self.o.import_from(sym.as_str(), d.link.as_str());
-            }
+            self.flibs.push((sym.clone(), d.link.clone()));
         }
         sym
     }
 
-    /// The symbol of a static Location.
+    /// Declares the C symbols named since the last function was placed
+    /// (gen_data's, for the vtables' extern functions).
+    pub(crate) fn declare_externs(&mut self) {
+        let (undef, libs) = (self.fundef, self.flibs);
+        self.fundef = Vec::new();
+        self.flibs = Vec::new();
+        self.declare(&undef, &libs);
+    }
+
+    /// Declares C symbols undefined, with their libraries.
+    pub(crate) fn declare(&mut self, undef: &Vec<String>, libs: &Vec<(String, String)>) {
+        for u in undef.iter() {
+            self.o.undefined(u.as_str());
+        }
+        for l in libs.iter() {
+            self.o.import_from(l.0.as_str(), l.1.as_str());
+        }
+    }
+
+    /// The symbol of a static Location (a placeholder, %L<k>).
     pub(crate) fn loc(&mut self, file: Option<&File>, pos: Pos) -> String {
         match file {
             Some(f) => {
-                // A worker finds a location it has without formatting it.
-                if self.worker {
-                    let key = (self.file_number(&f.name) as u64) << 32 | pos as u64;
-                    if let Some(k) = self.floc_pos.get(&key) {
-                        return self.placeholder(2, *k);
-                    }
-                    let ps = f.position(pos);
-                    let p = self.loc_at(ps.file.as_str(), ps.line as i64, ps.col as i64);
-                    self.floc_pos.insert(key, self.flocs.len() - 1);
-                    return p;
+                // A location found again is not formatted again.
+                let key = (self.file_number(&f.name) as u64) << 32 | pos as u64;
+                if let Some(k) = self.floc_pos.get(&key) {
+                    return self.placeholder(2, *k);
                 }
                 let ps = f.position(pos);
-                self.loc_at(ps.file.as_str(), ps.line as i64, ps.col as i64)
+                let k = self.loc_index(ps.file.as_str(), ps.line as i64, ps.col as i64);
+                self.floc_pos.insert(key, k);
+                self.placeholder(2, k)
             }
             None => self.loc_at("<unknown>", 0, 0),
         }
     }
 
     pub(crate) fn loc_at(&mut self, file: &str, line: i64, col: i64) -> String {
+        let k = self.loc_index(file, line, col);
+        self.placeholder(2, k)
+    }
+
+    // The index of a location in the function's (flocs).
+    fn loc_index(&mut self, file: &str, line: i64, col: i64) -> usize {
         let key = `${file}:${line}:${col}`.to_string();
-        if self.worker {
-            if let Some(k) = self.floc_ix.get(&key) {
-                return self.placeholder(2, *k);
-            }
-            let k = self.flocs.len();
-            self.floc_ix.insert(key, k);
-            // sym: the key, for merge.
-            self.flocs.push(LocData {
-                sym: key.clone(),
-                file: file.to_string(),
-                line,
-                col,
-                module: String::new(),
-            });
-            return self.placeholder(2, k);
+        if let Some(k) = self.floc_ix.get(&key) {
+            return *k;
         }
-        if let Some(s) = self.locs.get(&key) {
-            return s.clone();
-        }
-        let s = `_navi_loc${self.locs.len()}`.to_string();
-        self.locs.insert(key, s.clone());
-        let module = self.module_of_file(file);
-        self.p.str_sym(&module.as_bytes().to_vec());
-        self.loc_list.push(LocData {
-            sym: s.clone(),
+        let k = self.flocs.len();
+        self.floc_ix.insert(key.clone(), k);
+        // sym: the key, for merge.
+        self.flocs.push(LocData {
+            sym: key,
             file: file.to_string(),
             line,
             col,
+            module: String::new(),
+        });
+        k
+    }
+
+    /// The symbol of a location merge meets first (_navi_loc<n>; its data
+    /// is gen_data's).
+    pub(crate) fn loc_symbol(&mut self, l: &LocData) -> String {
+        let s = `_navi_loc${self.loc_list.len()}`.to_string();
+        let module = self.module_of_file(l.file.as_str());
+        self.p.str_sym(&module.as_bytes().to_vec());
+        self.loc_list.push(LocData {
+            sym: s.clone(),
+            file: l.file.clone(),
+            line: l.line,
+            col: l.col,
             module,
         });
-        self.p.str_sym(&file.as_bytes().to_vec());
+        self.p.str_sym(&l.file.as_bytes().to_vec());
         s
     }
 
@@ -578,10 +581,8 @@ impl Gen {
         self.str_bytes(&s.as_bytes().to_vec())
     }
 
+    /// The symbol of a string (a placeholder, %S<k>).
     pub(crate) fn str_bytes(&mut self, b: &Vec<u8>) -> String {
-        if !self.worker {
-            return self.p.str_sym(b);
-        }
         if let Some(k) = self.fstr_ix.get(b) {
             return self.placeholder(1, *k);
         }
@@ -612,19 +613,6 @@ impl Gen {
         let n = self.file_no.len() as u32;
         self.file_no.insert(name.clone(), n);
         n
-    }
-
-    // The symbol of a file's name (as str_sym), found once per file.
-    pub(crate) fn file_name_sym(&mut self, name: &String) -> String {
-        if !self.worker {
-            if let Some(s) = self.file_sym.get(name) {
-                return *s;
-            }
-            let s = self.str_sym(name.as_str());
-            self.file_sym.insert(name.clone(), s);
-            return s;
-        }
-        self.str_sym(name.as_str())
     }
 
     pub(crate) fn size_of(&mut self, t: Option<&Type>) -> i64 {
