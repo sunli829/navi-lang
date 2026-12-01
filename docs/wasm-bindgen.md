@@ -26,7 +26,9 @@ greet("navi");        // "hello, navi"
 sum([1, 2, 3.5]);     // 6.5
 ```
 
-- 现有的方式（`docs/wasm.md`：程序有 `main`，用 `std::js::Func` 把闭包挂到 JS 对象上，照 Go 的 `syscall/js`）全部保留，两种方式可以混用。
+- **js-wasm32 只构建库**：用户写 `src/lib.navi`，没有 `main`，同 Rust 的 `cdylib`。程序 crate（`src/main.navi`）以 js-wasm32 为目标时报错。原来照 Go 做的程序模式（`main` 运行起来，用 `std::js::Func` 把闭包挂到 JS 对象上，`docs/wasm.md`）去掉。
+- `std::js` 的 `Value`、`Func` 照旧，在导出函数和启动函数里用（例如给 DOM 事件挂回调）。模块加载时要运行的代码写成 `#[wasm_export(start)]` 函数（同 wasm-bindgen 的 `#[wasm_bindgen(start)]`）。
+- `navi test --target js-wasm32` 不受影响：测试程序由 `navi test` 生成，入口是测试框架自己的，不是用户的 `main`。
 - `#[wasm_export]`、`#[wasm_import]` 是 std 里的属性宏（`docs/macros.md`），编译器只提供通用的机制：属性宏、注册表、自定义段、库模块的构建。
 - 参照：Rust 的 `wasm-bindgen`（用法、生成的 JS 和 `.d.ts`、自定义段里放描述）；Go 1.24 的 `//go:wasmexport`（运行时在第一次调用前初始化、不运行 `main` 的库模式）。
 
@@ -34,7 +36,7 @@ sum([1, 2, 3.5]);     // 6.5
 
 - 模块只导出 `run`、`resume`、`callback`、`memory`；JS 只能通过胶水 `navi_wasm.js` 的 `Navi` 类运行整个程序。
 - JS 调用 navi 只有 `Func` 一种方式：胶水把调用记成一个事件，调用导出的 `resume`（或在 navi 调 JS 的过程中调用 `callback`），navi 的事件处理 G 运行闭包，闭包返回后结果交回 JS。参数和返回值都是 JS 值（引用表的下标），在 navi 一侧用 `std::js::Value` 读写。
-- `navi build --target js-wasm32` 只为程序（有 `main`）生成模块；库 crate 只检查。
+- `navi build --target js-wasm32` 只为程序（有 `main`）生成模块，同时输出 `navi_wasm.js` 和 `index.html`；库 crate 只检查。参数和环境变量由页面经胶水传入（`run(argc, argv)`）。
 
 ## 怎么调用：沿用 Func 的事件机制
 
@@ -106,15 +108,16 @@ static __WASM_DTS_greet: [u8; 46] = *b"export function greet(name: string): stri
 
 **运行时**：
 
-- 运行时启动时（`main` 之前，或库模块的初始化里）把 `EXPORTS` 注册表里的项登记进 `std::js` 的导出表（名字 → 包装函数）。
+- 模块初始化时把 `EXPORTS` 注册表里的项登记进 `std::js` 的导出表（名字 → 包装函数）。
 - 胶水新增 `navi.callExport(name, this, args)`：和 `_callback` 一样记成事件，事件里是导出名而不是 `Func` 的编号；navi 一侧的事件处理 G 按名字找到包装函数运行。
 - 和 `Func` 一样：调用是同步的，导出函数不能阻塞（不能等 channel、`sleep`、等 JS 的 Promise）；阻塞时胶水抛错（"a wasm_export function waited"）。要阻塞的用阶段④。
 
 **库模块**（没有 `main`，同 Rust 的 `cdylib`、Go 的 `-buildmode=c-shared`）：
 
-- 库 crate（`src/lib.navi`）用 `navi build --target js-wasm32` 构建时，输出一个 wasm 模块，不再只是检查。程序 crate 照旧。
-- 入口换成 `init`：初始化 runtime（g0、堆、主 G、`static` 的初始化、注册导出），然后返回 JS；runtime 一直保持运行，等待调用和定时器，不会因为没有 `main` 而退出。和 Go 的 `_initialize` 相同。
-- 库模块里 `std::process::exit` 照常结束 runtime；之后再调用导出函数抛错。
+- 库 crate（`src/lib.navi`）用 `navi build --target js-wasm32` 构建时，输出一个 wasm 模块，不再只是检查。程序 crate 以 js-wasm32 为目标时报错：`js-wasm32 builds libraries: put the code in src/lib.navi and export it with #[wasm_export]`。
+- 入口 `run(argc, argv)` 换成 `init`：初始化 runtime（g0、堆、主 G、`static` 的初始化、注册导出），运行 `#[wasm_export(start)]` 函数（最多一个，可以没有），然后返回 JS；runtime 一直保持运行，等待调用和定时器，不会因为没有 `main` 而退出。和 Go 的 `_initialize` 相同。
+- 没有命令行：`std::env::args()` 为空，`std::env::var` 都没有值。
+- `std::process::exit` 结束 runtime；之后再调用导出函数抛错。
 - 没有初始化就调用导出函数时报错（Go：`wasmexport function called before runtime initialization`）。生成的 JS 模块里的 `init()` 负责这件事，正常用法碰不到。
 
 **`navi build` 的输出**（库模块，`--target js-wasm32`）：
@@ -126,13 +129,14 @@ target/js-wasm32/mylib.d.ts      TypeScript 声明
 ```
 
 - `mylib.js` 的默认导出是 `init(input?)`：`input` 可以是 wasm 的 URL、`Response`、`ArrayBuffer` 或 `WebAssembly.Module`，省略时用 `new URL("mylib.wasm", import.meta.url)`（同 wasm-bindgen 的 `--target web`）。
-- 程序模块（有 `main`）也会生成这三个文件：`init()` 运行 `main`，`main` 开始以后导出函数就可以调用（同 Go 的命令模式）。原来的 `navi_wasm.js` 和 `index.html` 照旧输出，旧的用法不变。
+- 原来给程序用的 `navi_wasm.js`（`Navi` 类和 `run`）和 `index.html` 不再输出，胶水并进 `mylib.js`。
 - 生成 JS 的是 `navi build` 的链接后一步：读出两个自定义段，拼上胶水，写文件，再把这两个段从模块里去掉。这一步不认识任何具体的导出，只拼接宏生成的片段。
 
 **测试**：
 
 - `tests/wasm/export_lib/`：一个库 crate 导出各种参数类型的函数，测试页 `import` 生成的模块调用它们，比较结果和抛出的错误；`.d.ts` 和期望的文件比较。
 - `navi test` 需要支持这种"库 + JS 测试页"的用例：`tests/wasm` 下带 `test.html` 的目录，由测试运行器（`crate::wasmrun`）用测试页代替默认页。
+- 现有的 `tests/wasm/*.navi` 和 `tools/wasm_test.sh` 跑的 `tests/run` 照旧：测试程序的入口由测试框架提供，`crate::wasmrun` 照旧加载它（测试专用的入口和页面留在 `navi test` 里，不再对用户输出）。
 - 宏生成的条目都带 `#[cfg(target_os = "js")]`，原生平台上等于什么都没生成，同一份代码可以在原生平台上测试。
 
 ## 阶段②：结构体和 `impl` 导出成 JS class
@@ -214,7 +218,7 @@ const t = await fetch_title("https://example.com");
 
 前提：`docs/macros.md` 的第 1–4 步（属性宏、注册表、自定义段、给 `extern` 声明补函数体）。
 
-1. **阶段①**：`ToJs`/`FromJs` 和 std 的实现、经 serde 的转换器、`EXPORTS` 注册表和运行时登记、胶水的 `callExport`、库模块的 `init` 入口、`navi build` 输出 `.js` 和 `.d.ts`、`#[wasm_export]` 宏；`tests/wasm/export_lib`（各种类型、转换错误、库模式和程序模式、`.d.ts` 比较）。
+1. **阶段①**：`ToJs`/`FromJs` 和 std 的实现、经 serde 的转换器、`EXPORTS` 注册表和运行时登记、胶水的 `callExport`、库模块的 `init` 入口和 `start` 函数、`navi build` 输出 `.js` 和 `.d.ts`、`#[wasm_export]` 宏；程序 crate 以 js-wasm32 为目标时报错，`docs/wasm.md` 里程序模式的部分（入口、参数和环境变量、输出的文件）改掉；`tests/wasm/export_lib`（各种类型、转换错误、`start`、`.d.ts` 比较）。
 2. **阶段②**：句柄表、class 的生成、`FinalizationRegistry` 释放、`free()`；测试：构造、方法、getter/setter、释放后使用报错、同一对象在 JS 和 navi 两侧共享。
 3. **阶段③**：`extern "js"`、`module` 导入、不透明类型、`js::Promise`；测试：调用测试页提供的 ES 模块，异常变成 panic。
 4. **阶段④**：`promise` 导出；测试：导出函数里 `sleep`、channel、`http::Client`（用测试服务器的 fetch 端点），并发的多个调用，拒绝的 Promise。
