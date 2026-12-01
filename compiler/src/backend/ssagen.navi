@@ -71,6 +71,8 @@ struct Builder {
     head: Vec<&mut Value>,
     /// Why the function cannot be built ("" if it can).
     fail: String,
+    /// The defer records made so far.
+    ndefers: i64,
 }
 
 static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -131,6 +133,7 @@ pub fn build(fg: &mut FnGen) -> Result<&mut ssa::Func, String> {
         fwd: Vec::new(),
         head: Vec::new(),
         fail: String::new(),
+        ndefers: 0,
     };
     b.run();
     if b.fail.len() > 0 {
@@ -1355,15 +1358,7 @@ impl Builder {
                 };
                 self.assign_words(&mir::local_place(*local), &c, p, None);
             }
-            Stmt::PushDefer { fn_op, args } => {
-                let d = self.f.new_value(ssa::OP_DEFER, ssa::T_MEM, 0);
-                d.aux = ssa::Aux::Stmt(st);
-                self.args_into(d, fn_op, args);
-                let m = self.mem();
-                d.add_arg(m);
-                self.cur.unwrap().add(d);
-                self.set_var(0, d);
-            }
+            Stmt::PushDefer { fn_op, args } => self.push_defer(st, fn_op, args),
             Stmt::PopDefer => {
                 let d = self.f.new_value(ssa::OP_POPDEFER, ssa::T_MEM, 0);
                 d.args.clear();
@@ -1374,6 +1369,94 @@ impl Builder {
             }
             _ => {}
         }
+    }
+
+    /// A defer (docs/defer.md): its record [next, code, context, argument
+    /// bytes, result bytes, location, arguments...] filled in its frame
+    /// slot, then linked into the frame's defer list (OP_DEFER). A trait
+    /// method through dyn takes its code and context from the vtable and
+    /// only the receiver's data pointer as its first argument.
+    fn push_defer(&mut self, st: &Stmt, fn_op: &Operand, args: &Vec<Operand>) {
+        let (virt, arg_size, ret_size) = match self.fg.defer_shape(fn_op, args, true) {
+            Some(x) => x,
+            None => return,
+        };
+        let k = self.ndefers;
+        self.ndefers += 1;
+        let rec = self.value0(ssa::OP_DEFERREC, ssa::T_PTR, k);
+        rec.aux = ssa::Aux::Stmt(st);
+        let mut off = 48i64;
+        let mut first = 0;
+        let (code, ctx) = if virt {
+            let t = self.fg.g.p.site_target(self.fg.inst, fn_op.constant());
+            let rt = self.op_type(&args[0]);
+            let rc = self.class(rt);
+            let (data, vt) = self.operand(&args[0], &rc);
+            let p = self.off_ptr(rec, off);
+            self.store(p, data);
+            off += 8;
+            first = 1;
+            let vt = vt.unwrap();
+            let cp = self.off_ptr(vt, (16 * t.method) as i64);
+            let c = self.load(ssa::T_I64, cp);
+            let xp = self.off_ptr(vt, (16 * t.method + 8) as i64);
+            (c, self.load(ssa::T_PTR, xp))
+        } else if fn_op.is_copy() {
+            let ft = self.op_type(fn_op);
+            let fc = self.class(ft);
+            if fc.kind != C_TWO {
+                self.failf(`${self.mf.name}: defer of a ${ft}`.to_string());
+                return;
+            }
+            let (w0, w1) = self.operand(fn_op, &fc);
+            (w0, w1.unwrap())
+        } else {
+            // A function: its code, no context.
+            let c = self.value0(ssa::OP_CONSTSYM, ssa::T_I64, 0);
+            c.aux = ssa::Aux::Cnst(fn_op.constant());
+            (c, self.cnst(ssa::T_PTR, 0))
+        };
+        let p = self.off_ptr(rec, 8);
+        self.store(p, code);
+        let p = self.off_ptr(rec, 16);
+        self.store(p, ctx);
+        let p = self.off_ptr(rec, 24);
+        let x = self.cnst(ssa::T_I64, arg_size);
+        self.store(p, x);
+        let p = self.off_ptr(rec, 32);
+        let x = self.cnst(ssa::T_I64, ret_size);
+        self.store(p, x);
+        let loc = self.loc_ptr(self.mf.file, 0);
+        let p = self.off_ptr(rec, 40);
+        self.store(p, loc);
+        let mut i = first;
+        while i < args.len() {
+            let t = self.op_type(&args[i]);
+            let p = self.off_ptr(rec, off);
+            self.store_operand(p, &args[i], t);
+            off += crate::backend::lower::round8(self.fg.size(t));
+            i += 1;
+        }
+        let m = self.mem();
+        let d = self.value2(ssa::OP_DEFER, ssa::T_MEM, k, rec, m);
+        d.aux = ssa::Aux::Stmt(st);
+        self.set_var(0, d);
+    }
+
+    /// The location a call or defer at pos passes: the one received
+    /// (#[track_caller]), else pos's.
+    fn loc_ptr(
+        &mut self,
+        file: Option<&crate::syntax::source::File>,
+        pos: crate::syntax::source::Pos,
+    ) -> &mut Value {
+        if self.fg.inst.track_caller && !self.mf.closure {
+            return self.value0(ssa::OP_CALLERLOC, ssa::T_PTR, 0);
+        }
+        let l = self.fg.g.loc(file, pos);
+        let v = self.value0(ssa::OP_SYMADDR, ssa::T_PTR, 0);
+        v.aux = ssa::Aux::Str(l);
+        v
     }
 
     /// Adds the call arguments to v: the words of register-class ones, the
