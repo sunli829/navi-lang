@@ -257,23 +257,46 @@ fn os_err(code: u32) -> Error {
 // --- Files -------------------------------------------------------------------
 
 pub fn open(path: &str, access: u8, append: bool, creation: u8, mode: u32) -> io::Result<i64> {
+    open_ext(
+        path, access, append, creation, mode, None, SHARE_ALL, 0, 0, 0,
+    )
+}
+
+/// open with what os::windows::fs::OpenOptionsExt sets: the access mode
+/// (instead of access's), the share mode, flags and attributes ORed in, and
+/// the security QoS flags (with SECURITY_SQOS_PRESENT).
+pub fn open_ext(
+    path: &str,
+    access: u8,
+    append: bool,
+    creation: u8,
+    mode: u32,
+    access_mode: Option<u32>,
+    share: u32,
+    flags: u32,
+    attributes: u32,
+    sqos: u32,
+) -> io::Result<i64> {
     let c = wide(path)?;
-    let acc = match access {
-        0 => GENERIC_READ,
-        1 => {
-            if append {
-                APPEND_ACCESS
-            } else {
-                GENERIC_WRITE
+    let acc = match access_mode {
+        Some(a) => a,
+        None => match access {
+            0 => GENERIC_READ,
+            1 => {
+                if append {
+                    APPEND_ACCESS
+                } else {
+                    GENERIC_WRITE
+                }
             }
-        }
-        _ => {
-            if append {
-                GENERIC_READ | APPEND_ACCESS
-            } else {
-                GENERIC_READ | GENERIC_WRITE
+            _ => {
+                if append {
+                    GENERIC_READ | APPEND_ACCESS
+                } else {
+                    GENERIC_READ | GENERIC_WRITE
+                }
             }
-        }
+        },
     };
     let disp = match creation {
         1 => 4, // OPEN_ALWAYS
@@ -287,14 +310,16 @@ pub fn open(path: &str, access: u8, append: bool, creation: u8, mode: u32) -> io
     } else {
         ATTR_NORMAL
     };
+    // (SECURITY_SQOS_PRESENT: the QoS flags count only with it.)
+    let qos = if sqos != 0 { sqos | 0x00100000 } else { 0 };
     let h = unsafe {
         CreateFileW(
             c.as_ptr(),
             acc,
-            SHARE_ALL,
+            share,
             0 as *const u8,
             disp,
-            attrs | FLAG_BACKUP_SEMANTICS,
+            attrs | attributes | flags | qos | FLAG_BACKUP_SEMANTICS,
             0,
         )
     };
@@ -303,6 +328,70 @@ pub fn open(path: &str, access: u8, append: bool, creation: u8, mode: u32) -> io
         return Err(os_err(e));
     }
     Ok(h as i64)
+}
+
+// An OVERLAPPED for offset off (ReadFile and WriteFile on a handle opened
+// for synchronous I/O: at off, the file's position moved after it).
+fn overlapped(off: u64) -> Vec<u8> {
+    let mut ov = zeroed(32);
+    wr_u32(&mut ov, 16, off & 0xffffffff);
+    wr_u32(&mut ov, 20, off >> 32);
+    ov
+}
+
+/// Reads at offset off (os::windows::fs::FileExt::seek_read).
+pub fn pread(fd: i64, buf: &mut [u8], off: u64) -> io::Result<usize> {
+    let p = crate::rt::slice_ptr(buf) as *mut u8;
+    let n = if buf.len() > 0x7fffffff {
+        0x7fffffff
+    } else {
+        buf.len()
+    };
+    let done = zeroed(8);
+    let ov = overlapped(off);
+    let ok = unsafe {
+        ReadFile(
+            fd as usize,
+            p,
+            n as u32,
+            done.as_ptr() as *mut u8,
+            ov.as_ptr() as usize,
+        )
+    };
+    let e = crate::rt::sched::last_error();
+    if ok == 0 {
+        // (ERROR_HANDLE_EOF: at or past the end.)
+        if e == ERROR_BROKEN_PIPE || e == 38 {
+            return Ok(0);
+        }
+        return Err(os_err(e));
+    }
+    Ok(rd_u32(&done, 0) as usize)
+}
+
+/// Writes at offset off (os::windows::fs::FileExt::seek_write).
+pub fn pwrite(fd: i64, buf: &[u8], off: u64) -> io::Result<usize> {
+    let n = if buf.len() > 0x7fffffff {
+        0x7fffffff
+    } else {
+        buf.len()
+    };
+    let done = zeroed(8);
+    let ov = overlapped(off);
+    let ok = unsafe {
+        WriteFile(
+            fd as usize,
+            buf.as_ptr(),
+            n as u32,
+            done.as_ptr() as *mut u8,
+            ov.as_ptr() as usize,
+        )
+    };
+    let e = crate::rt::sched::last_error();
+    if ok == 0 {
+        return Err(os_err(e));
+    }
+    Ok(rd_u32(&done, 0) as usize)
 }
 
 pub fn read(fd: i64, buf: &mut [u8]) -> io::Result<usize> {
@@ -1014,13 +1103,34 @@ pub fn spawn(
     kinds: &[u8],
     fds: &[i64],
 ) -> io::Result<(i64, i64)> {
+    spawn_ext(program, argv, &[], 0, env, cwd, kinds, fds)
+}
+
+/// spawn with what os::windows::process::CommandExt sets: arguments that
+/// go into the command line as they are (raw), and creation flags ORed
+/// into CreateProcessW's.
+pub fn spawn_ext(
+    program: &str,
+    argv: &[String],
+    raw: &[bool],
+    flags: u32,
+    env: &[String],
+    cwd: Option<&str>,
+    kinds: &[u8],
+    fds: &[i64],
+) -> io::Result<(i64, i64)> {
+    let _ = program;
     let mut cmd = String::new();
     let mut i = 0;
     while i < argv.len() {
         if i > 0 {
             cmd.push(' ');
         }
-        append_arg(&mut cmd, argv[i].as_str(), i == 0);
+        if i < raw.len() && raw[i] {
+            cmd.push_str(argv[i].as_str());
+        } else {
+            append_arg(&mut cmd, argv[i].as_str(), i == 0);
+        }
         i += 1;
     }
     let cmdline = wide(cmd.as_str())?;
@@ -1086,7 +1196,7 @@ pub fn spawn(
             0,
             0,
             1,
-            0x400,
+            0x400 | flags,
             block.as_ptr(),
             cwdp,
             si.as_ptr(),

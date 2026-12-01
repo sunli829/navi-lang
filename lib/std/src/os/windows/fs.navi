@@ -1,10 +1,16 @@
 //! Windows-specific extensions to primitives in the [`crate::fs`] module.
 //!
 //! Windows tells symbolic links to files from symbolic links to directories, so
-//! there are two functions to make them, [`symlink_file`] and [`symlink_dir`].
-//! [`MetadataExt`] gives the file attributes.
+//! there are two functions to make them, [`symlink_file`] and [`symlink_dir`],
+//! and [`FileTypeExt`] tells them apart. [`MetadataExt`] gives the file
+//! attributes, times and identity; [`OpenOptionsExt`] the `CreateFileW`
+//! options; [`FileExt`] reads and writes at an offset.
 
-use crate::{fs::Metadata, io, path::Path};
+use crate::{
+    fs::{File, FileType, Metadata, OpenOptions},
+    io,
+    path::Path,
+};
 
 /// Creates a new symlink to a non-directory file on the filesystem.
 ///
@@ -62,10 +68,6 @@ pub fn symlink_dir<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::
 
 /// Windows-specific extensions to [`Metadata`].
 ///
-/// navi has the attributes and the size; Rust's creation/access/write times as
-/// raw `FILETIME`s and the volume and file indexes are not provided (the times
-/// are on [`Metadata`] itself).
-///
 /// # Examples
 ///
 /// ```ignore
@@ -99,24 +101,36 @@ pub trait MetadataExt {
     /// }
     /// ```
     fn file_attributes(&self) -> u32;
+    /// Returns the value of the `ftCreationTime` field of this metadata: the
+    /// 100-nanosecond intervals since January 1, 1601 (UTC) when the file was
+    /// created.
+    fn creation_time(&self) -> u64;
+    /// Returns the value of the `ftLastAccessTime` field of this metadata (as
+    /// [`MetadataExt::creation_time`]).
+    fn last_access_time(&self) -> u64;
+    /// Returns the value of the `ftLastWriteTime` field of this metadata (as
+    /// [`MetadataExt::creation_time`]).
+    fn last_write_time(&self) -> u64;
     /// Returns the value of the `nFileSize` fields of this metadata.
     ///
     /// The returned value does not have meaning for directories. It is the same
     /// as [`Metadata::len`].
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use std::fs;
-    /// use std::os::windows::fs::MetadataExt;
-    ///
-    /// fn main() -> std::io::Result<()> {
-    ///     let metadata = fs::metadata("foo.txt")?;
-    ///     assert_eq(metadata.file_size(), metadata.len());
-    ///     Ok(())
-    /// }
-    /// ```
     fn file_size(&self) -> u64;
+    /// The serial number of the volume holding the file, if the metadata came
+    /// from an open file ([`crate::fs::metadata`], [`File::metadata`]; not
+    /// [`crate::fs::symlink_metadata`] or a directory entry's).
+    fn volume_serial_number(&self) -> Option<u32>;
+    /// The number of links to the file (as
+    /// [`MetadataExt::volume_serial_number`]).
+    fn number_of_links(&self) -> Option<u32>;
+    /// The file's index on its volume, which with the volume's serial number
+    /// identifies it (as [`MetadataExt::volume_serial_number`]).
+    fn file_index(&self) -> Option<u64>;
+}
+
+// A time (Unix nanoseconds) as a FILETIME.
+fn filetime(ns: i128) -> u64 {
+    (ns / 100 + 116444736000000000) as u64
 }
 
 impl MetadataExt for Metadata {
@@ -124,7 +138,183 @@ impl MetadataExt for Metadata {
         self.attr.attrib
     }
 
+    fn creation_time(&self) -> u64 {
+        filetime(self.attr.btime)
+    }
+
+    fn last_access_time(&self) -> u64 {
+        filetime(self.attr.atime)
+    }
+
+    fn last_write_time(&self) -> u64 {
+        filetime(self.attr.mtime)
+    }
+
     fn file_size(&self) -> u64 {
         self.attr.size
+    }
+
+    // (Only GetFileInformationByHandle, an open file's, gives the index.)
+    fn volume_serial_number(&self) -> Option<u32> {
+        if self.attr.ino == 0 {
+            None
+        } else {
+            Some(self.attr.dev as u32)
+        }
+    }
+
+    fn number_of_links(&self) -> Option<u32> {
+        if self.attr.ino == 0 {
+            None
+        } else {
+            Some(self.attr.nlink as u32)
+        }
+    }
+
+    fn file_index(&self) -> Option<u64> {
+        if self.attr.ino == 0 {
+            None
+        } else {
+            Some(self.attr.ino)
+        }
+    }
+}
+
+/// Windows-specific extensions to [`FileType`]: a symbolic link is to a
+/// directory or to a file.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::fs;
+/// use std::os::windows::fs::{FileTypeExt, symlink_dir};
+///
+/// fn main() -> std::io::Result<()> {
+///     symlink_dir("a", "b")?;
+///     assert(fs::symlink_metadata("b")?.file_type().is_symlink_dir());
+///     Ok(())
+/// }
+/// ```
+pub trait FileTypeExt {
+    /// Returns `true` if this file type is a symbolic link that is also a
+    /// directory (made by [`symlink_dir`]).
+    fn is_symlink_dir(&self) -> bool;
+    /// Returns `true` if this file type is a symbolic link that is not also a
+    /// directory (made by [`symlink_file`]).
+    fn is_symlink_file(&self) -> bool;
+}
+
+impl FileTypeExt for FileType {
+    fn is_symlink_dir(&self) -> bool {
+        self.is_symlink() && self.attrib & 0x10 != 0
+    }
+
+    fn is_symlink_file(&self) -> bool {
+        self.is_symlink() && self.attrib & 0x10 == 0
+    }
+}
+
+/// Windows-specific extensions to [`OpenOptions`]: the arguments of
+/// `CreateFileW` the portable options do not set.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::fs::OpenOptions;
+/// use std::os::windows::fs::OpenOptionsExt;
+///
+/// fn main() -> std::io::Result<()> {
+///     // Nobody else may read, write or delete it while it is open.
+///     let file = OpenOptions::new().read(true).share_mode(0).open("foo.txt")?;
+///     Ok(())
+/// }
+/// ```
+pub trait OpenOptionsExt {
+    /// Overrides the `dwDesiredAccess` argument to the call to `CreateFileW`
+    /// with the specified value (`GENERIC_READ`, `GENERIC_WRITE`, `DELETE`...;
+    /// 0 asks for the metadata only). The read, write and append options
+    /// then do not set it.
+    fn access_mode(&mut self, access: u32) -> &mut Self;
+    /// Overrides the `dwShareMode` argument to the call to `CreateFileW` with
+    /// the specified value: what other opens of the file may do while it is
+    /// open (`FILE_SHARE_READ` 1, `FILE_SHARE_WRITE` 2, `FILE_SHARE_DELETE` 4;
+    /// all three by default).
+    fn share_mode(&mut self, val: u32) -> &mut Self;
+    /// Sets extra flags for the `dwFlagsAndAttributes` argument to the call to
+    /// `CreateFileW` (the `FILE_FLAG_*` flags, such as
+    /// `FILE_FLAG_DELETE_ON_CLOSE` 0x04000000 or `FILE_FLAG_WRITE_THROUGH`
+    /// 0x80000000).
+    fn custom_flags(&mut self, flags: u32) -> &mut Self;
+    /// Sets the `dwFileAttributes` part of the `dwFlagsAndAttributes` argument
+    /// (the `FILE_ATTRIBUTE_*` bits of a file it creates, such as
+    /// `FILE_ATTRIBUTE_HIDDEN` 2).
+    fn attributes(&mut self, val: u32) -> &mut Self;
+    /// Sets the `dwSecurityQosFlags` part of the `dwFlagsAndAttributes`
+    /// argument (`SECURITY_SQOS_PRESENT` is added).
+    fn security_qos_flags(&mut self, flags: u32) -> &mut Self;
+}
+
+impl OpenOptionsExt for OpenOptions {
+    fn access_mode(&mut self, access: u32) -> &mut OpenOptions {
+        self.has_access = true;
+        self.access_mode = access;
+        self
+    }
+
+    fn share_mode(&mut self, val: u32) -> &mut OpenOptions {
+        self.share_mode = val;
+        self
+    }
+
+    fn custom_flags(&mut self, flags: u32) -> &mut OpenOptions {
+        self.custom_flags = flags;
+        self
+    }
+
+    fn attributes(&mut self, val: u32) -> &mut OpenOptions {
+        self.attributes = val;
+        self
+    }
+
+    fn security_qos_flags(&mut self, flags: u32) -> &mut OpenOptions {
+        self.security_qos_flags = flags;
+        self
+    }
+}
+
+/// Windows-specific extensions to [`File`]: reads and writes at an offset.
+///
+/// Unlike Unix's `read_at` and `write_at`, these move the file's position
+/// (to the end of what they read or wrote), as Windows does.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::fs::File;
+/// use std::os::windows::fs::FileExt;
+///
+/// fn main() -> std::io::Result<()> {
+///     let file = File::open("foo.txt")?;
+///     let mut buf = [0u8; 8];
+///     let n = file.seek_read(&mut buf, 10)?;
+///     Ok(())
+/// }
+/// ```
+pub trait FileExt {
+    /// Reads at most `buf.len()` bytes at `offset` in the file: how many
+    /// (0 at its end).
+    fn seek_read(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+    /// Writes `buf` (or the start of it) at `offset` in the file: how many
+    /// bytes.
+    fn seek_write(&self, buf: &[u8], offset: u64) -> io::Result<usize>;
+}
+
+impl FileExt for File {
+    fn seek_read(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        crate::sys::pread(self.fd.raw(), buf, offset)
+    }
+
+    fn seek_write(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
+        crate::sys::pwrite(self.fd.raw(), buf, offset)
     }
 }
