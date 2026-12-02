@@ -148,10 +148,15 @@ if [ "$got_out" = "$(cat tests/harness/expected.out)" ] && [ "$code" = 1 ]; then
 else
 	echo "FAIL navi test tests/harness (exit $code)"; echo "$got_out"; fail=1
 fi
-if [ "$("$navi" bench tests/harness 2>&1 | grep -c ' ns/iter ')" = 2 ]; then
+# (With what each iteration allocated, as go test -benchmem: fib nothing,
+# a Vec of 16 u64 at least 128 bytes in one or more objects.)
+bo=$("$navi" bench tests/harness 2>&1)
+if [ "$(echo "$bo" | grep -c ' ns/iter ')" = 3 ] \
+	&& echo "$bo" | grep -Eq 'bench_fib .* 0 B/iter +0 allocs/iter' \
+	&& echo "$bo" | grep 'bench_alloc ' | awk '{ for (i = 1; i < NF; i++) { if ($(i+1) == "B/iter") b = $i; if ($(i+1) == "allocs/iter") a = $i } } END { exit !(b >= 128 && a >= 1) }'; then
 	echo "ok   navi bench tests/harness"
 else
-	echo "FAIL navi bench tests/harness"; fail=1
+	echo "FAIL navi bench tests/harness"; echo "$bo"; fail=1
 fi
 # std and the compiler stay formatted (navi fmt, as nightly rustfmt).
 for d in lib/std compiler; do

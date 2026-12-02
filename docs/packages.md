@@ -65,7 +65,7 @@
 
 ## 分步计划
 
-1. 基准的内存统计（最小，先做）。测试：一个每次迭代分配一个 `Vec` 的基准报出非零的 B/iter 和 allocs/iter，不分配的报 0。
+1. 基准的内存统计（最小，先做）。测试：一个每次迭代分配一个 `Vec` 的基准报出非零的 B/iter 和 allocs/iter，不分配的报 0。（2026-12-02 完成：计数在 `gc::alloc0`，多线程时记在当前 M 上（`sched::count_alloc`，同 Go 的 mcache 统计），只有一个线程时记在全局；`gc::alloc_totals` 加起来，字节数是请求的大小。`tests/harness` 的 `bench_alloc`：128 B/iter、1 allocs/iter；分配的快路径没有可见的变慢（每次 25～26 ns，同原来）。）
 2. `include_str` / `include_bytes`。测试：内容正确；改了被包含的文件，程序重编（缓存键变）；路径错误、非 UTF-8 的报错位置。
 3. 多个目标（lib + main、`src/bin`）和 `--bin`。测试：`tools/test.sh` 的 projects 加一个有库、两个程序、`tests/` 的包；`navi run --bin`；`NAVI_BIN_EXE_*`；文档测试。
 4. `[dev-dependencies]`。测试：开发依赖只在测试里可用，普通构建不拉取；开发依赖反过来依赖本包。
