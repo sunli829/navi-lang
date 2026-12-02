@@ -6,11 +6,13 @@
 //! A map (the compiler's backend::frame stack_meta and finish_meta) is
 //! [frame size, flags, any, nbits, the bitmap (nbits words), nsaved, for
 //! each saved register its index k (x19 + k; x64: rbx, r12 ...) << 32 | its
-//! slot's FP offset, ncalls, the calls (4 bytes each, by return offset:
-//! (return offset / code unit) << 9 | the mask of the saved registers
-//! holding pointers there), then with flag 4: argw, argmask, retw,
-//! retmask]. The bitmap covers the frame's words from `any` (counted from
-//! its SP) up; the words below are the outgoing area and the call buffers.
+//! slot's FP offset, ncalls, the calls (a word each, by return offset:
+//! return offset / code unit, the mask of the saved registers holding
+//! pointers there << 32, the index of its bitmap << 41), nlive, the
+//! bitmaps of the words live at the calls (nbits words each; the first is
+//! the function's), then with flag 4: argw, argmask, retw, retmask]. The
+//! bitmaps cover the frame's words from `any` (counted from its SP) up;
+//! the words below are the outgoing area and the call buffers.
 //! Flags: 1, the runtime's frame (scanned whole); 2, an older std's
 //! (scanned whole); 4, the parameter and result maps are there.
 
@@ -31,6 +33,12 @@ pub const MAP_RUNTIME: usize = 1;
 pub const MAP_OLD_STD: usize = 2;
 /// The parameter and result maps follow the calls.
 pub const MAP_EXT: usize = 4;
+/// The calls are a word each with the index of their bitmap, and the
+/// bitmaps follow (docs/stackmaps.md). Without it (a map v0.0.12 made, read
+/// while bootstrapping): 4 bytes each, (return offset / code unit) << 9 |
+/// mask, two in a word, and the function's bitmap at every call. (The old
+/// form goes once a release makes the new.)
+pub const MAP_LIVE: usize = 8;
 
 /// The parameters' words of a function without a parameter map: its
 /// caller's outgoing area is taken whole.
@@ -146,20 +154,52 @@ impl StackMap {
         self.saved_at() + 8 + 8 * self.nsaved()
     }
 
-    /// The saved registers holding pointers at the call returning to pc
-    /// (all of them if the call is not listed).
-    pub fn call_mask(&self, pc: usize) -> usize {
+    /// What the map says of the call returning to pc: the saved registers
+    /// holding pointers there and the frame's words live there (every
+    /// register and the function's bitmap if the call is not listed).
+    pub fn call(&self, pc: usize) -> CallSite {
+        let all = CallSite {
+            mask: 0x1ff,
+            bits: self.bits_at(),
+            any: self.any(),
+        };
         let calls = self.calls_at();
         let n = rd(calls);
         let want = (pc - self.start) / CODE_UNIT;
         let mut lo = 0;
         let mut hi = n;
+        if self.flags() & MAP_LIVE == 0 {
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let c = unsafe { *((calls + 8 + 4 * mid) as *const u32) } as usize;
+                let r = c >> 9;
+                if r == want {
+                    return CallSite {
+                        mask: c & 0x1ff,
+                        bits: all.bits,
+                        any: all.any,
+                    };
+                }
+                if r < want {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return all;
+        }
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let c = unsafe { *((calls + 8 + 4 * mid) as *const u32) } as usize;
-            let r = c >> 9;
+            let c = rd(calls + 8 + 8 * mid);
+            let r = c & 0xffffffff;
             if r == want {
-                return c & 0x1ff;
+                let tab = calls + 8 + 8 * n;
+                let nb = self.head().nbits;
+                return CallSite {
+                    mask: (c >> 32) & 0x1ff,
+                    bits: tab + 8 + 8 * nb * (c >> 41),
+                    any: all.any,
+                };
             }
             if r < want {
                 lo = mid + 1;
@@ -167,10 +207,15 @@ impl StackMap {
                 hi = mid;
             }
         }
-        0x1ff
+        all
     }
 
-    // Where the words past the calls are (flag 4): the parameters' words
+    /// The saved registers holding pointers at the call returning to pc.
+    pub fn call_mask(&self, pc: usize) -> usize {
+        self.call(pc).mask
+    }
+
+    // Where the words past the bitmaps are (flag 4): the parameters' words
     // and mask, then the result's (0: none).
     fn ext(&self) -> usize {
         if !self.exact() {
@@ -178,7 +223,11 @@ impl StackMap {
         }
         let calls = self.calls_at();
         let n = rd(calls);
-        calls + 8 + 8 * ((n + 1) / 2)
+        if self.flags() & MAP_LIVE == 0 {
+            return calls + 8 + 8 * ((n + 1) / 2);
+        }
+        let tab = calls + 8 + 8 * n;
+        tab + 8 + 8 * self.head().nbits * rd(tab)
     }
 
     /// How many words of its caller's outgoing area the function takes its
@@ -247,6 +296,24 @@ fn find_map(pc: usize) -> (usize, usize) {
         return (0, 0);
     }
     (maps + mo, text + start)
+}
+
+/// A call of a frame (StackMap::call): the saved registers holding
+/// pointers there, and its bitmap of the frame's words live there.
+pub struct CallSite {
+    pub mask: usize,
+    bits: usize,
+    any: usize,
+}
+
+impl CallSite {
+    /// Whether word w of the frame (from its SP; w >= any) holds a live
+    /// pointer at the call.
+    pub fn live(&self, w: usize) -> bool {
+        let i = w - self.any;
+        let b = rd(self.bits + 8 * (i / 64));
+        (b >> (i % 64) as u32) & 1 != 0
+    }
 }
 
 /// A frame of a walk: its frame pointer, the lowest address that is its

@@ -1,0 +1,145 @@
+//! Which spill slots are live at each call (docs/stackmaps.md, as Go's
+//! stack maps by safepoint): after register allocation, a backward
+//! analysis of the slots' reads and writes (StoreReg, LoadReg, the values
+//! living in a slot, the edges' moves). A slot is live across a call when
+//! it is read after the call before it is written again; the allocation
+//! makes sure such a slot was written on every path to the call (-d
+//! racheck), so it never holds what an earlier frame left there.
+
+use crate::ssa::{
+    regalloc::{Alloc, is_call},
+    *,
+};
+
+// The slot v is in (-1: a register, or none).
+fn slot_of(a: &Alloc, v: &Value) -> i32 {
+    let i = v.id as usize;
+    if i < a.reg.len() && a.reg[i] >= 0 {
+        return -1;
+    }
+    if i < a.slot.len() { a.slot[i] } else { -1 }
+}
+
+fn set(bits: &mut Vec<u64>, s: i32) {
+    if s >= 0 {
+        let s = s as usize;
+        bits[s / 64] = bits[s / 64] | 1u64 << (s % 64) as u32;
+    }
+}
+
+fn clear(bits: &mut Vec<u64>, s: i32) {
+    if s >= 0 {
+        let s = s as usize;
+        bits[s / 64] = bits[s / 64] & !(1u64 << (s % 64) as u32);
+    }
+}
+
+// What v reads and writes: before v, live loses the slot it writes and
+// gains those it reads.
+fn step(a: &Alloc, v: &Value, live: &mut Vec<u64>) {
+    clear(live, slot_of(a, v));
+    if v.op == OP_PHI {
+        // (Its inputs are the predecessors' edge moves.)
+        return;
+    }
+    for x in v.args.iter() {
+        set(live, slot_of(a, *x));
+    }
+}
+
+// Block b's slots live at its entry, from those live at its end; with
+// out, records each call's live slots (by value id).
+fn block(a: &Alloc, b: &Block, end: &Vec<u64>, out: Option<&mut Vec<Vec<u64>>>) -> Vec<u64> {
+    let mut live = end.clone();
+    if b.kind == B_PLAIN && (b.id as usize) < a.edge_moves.len() {
+        // A parallel copy: every source read before any destination is
+        // written.
+        let ms = a.edge_moves[b.id as usize];
+        for m in ms.iter() {
+            if m.dst_slot >= 0 {
+                clear(&mut live, m.dst_slot);
+            }
+        }
+        for m in ms.iter() {
+            if m.src_slot >= 0 {
+                set(&mut live, m.src_slot);
+            }
+        }
+    }
+    if let Some(c) = b.control {
+        set(&mut live, slot_of(a, c));
+    }
+    let mut i = b.values.len();
+    while i > 0 {
+        i -= 1;
+        let v = b.values[i];
+        if is_call(v) {
+            if let Some(o) = out {
+                // (During the call: what it writes, its result, is not in
+                // the slot yet.)
+                let mut during = live.clone();
+                clear(&mut during, slot_of(a, v));
+                o[v.id as usize] = during;
+            }
+        }
+        step(a, v, &mut live);
+    }
+    live
+}
+
+/// By call value id: the bits of the spill slots live across it (one per
+/// slot of a.slot_ptr; empty for other values).
+pub fn live_at_calls(f: &Func, a: &Alloc) -> Vec<Vec<u64>> {
+    let nw = (a.slot_ptr.len() + 63) / 64;
+    let mut empty: Vec<u64> = Vec::new();
+    empty.resize(nw, 0);
+    let nb = f.blocks.len();
+    let mut ins: Vec<Vec<u64>> = Vec::new();
+    let mut i = 0;
+    while i < nb {
+        ins.push(empty.clone());
+        i += 1;
+    }
+    let mut out: Vec<Vec<u64>> = Vec::new();
+    out.resize(f.values.len(), Vec::new());
+    if nw == 0 {
+        return out;
+    }
+    // To a fixed point, blocks in reverse order (a backward problem).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut k = nb;
+        while k > 0 {
+            k -= 1;
+            let b = f.blocks[k];
+            let mut end = empty.clone();
+            for s in b.succs.iter() {
+                let si = ins[s.id as usize];
+                let mut w = 0;
+                while w < nw {
+                    end[w] = end[w] | si[w];
+                    w += 1;
+                }
+            }
+            let inb = block(a, b, &end, None);
+            if inb != ins[b.id as usize] {
+                ins[b.id as usize] = inb;
+                changed = true;
+            }
+        }
+    }
+    for b in f.blocks.iter() {
+        let mut end = empty.clone();
+        for s in b.succs.iter() {
+            let si = ins[s.id as usize];
+            let mut w = 0;
+            while w < nw {
+                end[w] = end[w] | si[w];
+                w += 1;
+            }
+        }
+        block(a, *b, &end, Some(&mut out));
+    }
+    out
+}

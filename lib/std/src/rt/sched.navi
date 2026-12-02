@@ -135,6 +135,9 @@ pub struct G {
     poisoned: bool,
     is_g0: bool,
     regs: [usize; 10],
+    // While blocked outside navi code: the return address into the
+    // function that called enter_blocked (its frame is fp).
+    blk_pc: usize,
     // The object locks (addresses of lock words) its M's scheduler record
     // releases once the G has switched away (see park_on).
     release: usize,
@@ -582,10 +585,96 @@ fn scan_stack_into(sp: usize, fp0: usize, hi: usize, dst: usize) {
         return;
     }
     let mut regs = SavedRegs::new();
-    let mut it = FrameIter::new(sp, fp0, 0, hi, 0, StackMap::none());
+    scan_frames(
+        &mut regs,
+        FrameIter::new(sp, fp0, 0, hi, 0, StackMap::none()),
+        hi,
+        dst,
+    );
+}
+
+// The switch's area (swap_context, systemstack): the callee-saved
+// registers, x19 + k (x64: rbx, r12) at 8 * k, the G at 72.
+const SWITCH_AREA: usize = 80;
+#[cfg(target_arch = "aarch64")]
+const NSAVED: usize = 9;
+#[cfg(not(target_arch = "aarch64"))]
+const NSAVED: usize = 2;
+
+// Scans the stack of a G its switch left: its registers in the switch's
+// area at sp, each as the frame out that uses it says (a dead pointer one
+// still holds is no root), then the frames from the function that switched
+// (its frame pointer fp, its return address pc) out, by their maps.
+fn scan_switched(sp: usize, fp: usize, pc: usize, hi: usize, dst: usize) {
+    stack_mode();
+    if STACKMAP != 1 || fp < sp + SWITCH_AREA || fp >= hi || pc == 0 {
+        scan_stack_into(sp, fp, hi, dst);
+        return;
+    }
+    let mut regs = SavedRegs::new();
+    let mut k = 0;
+    while k < NSAVED {
+        regs.set(k, sp + 8 * k);
+        k += 1;
+    }
+    // (The G's slot: its record, a root anyway.)
+    crate::rt::gc::scan_into(sp + 72, sp + 80, dst);
+    scan_frames(
+        &mut regs,
+        FrameIter::new(sp + SWITCH_AREA, fp, pc, hi, 0, StackMap::none()),
+        hi,
+        dst,
+    );
+}
+
+/// The return address into the function calling this one: a pc in it.
+#[inline(never)]
+pub fn caller_pc() -> usize {
+    unsafe { *((crate::rt::frame_address() as usize + 8) as *const usize) }
+}
+
+/// The running G's own stack (the collector scanning it): its frames from
+/// the one at fp (of the function at pc) out, its callee-saved registers as
+/// spilled at regs (x19 + k, x64 rbx and r12, at 8 * k), each a pointer or
+/// not as the frame out that uses it says.
+pub fn scan_own(sp: usize, fp: usize, pc: usize, hi: usize, regs_at: usize, dst: usize) {
+    stack_mode();
+    if STACKMAP != 1 || fp < sp || fp >= hi {
+        scan_stack_into(sp, fp, hi, dst);
+        crate::rt::gc::scan_into(regs_at, regs_at + 8 * NSAVED, dst);
+        return;
+    }
+    let mut regs = SavedRegs::new();
+    let mut k = 0;
+    while k < NSAVED {
+        regs.set(k, regs_at + 8 * k);
+        k += 1;
+    }
+    scan_frames(
+        &mut regs,
+        FrameIter::new(sp, fp, pc, hi, 0, StackMap::none()),
+        hi,
+        dst,
+    );
+}
+
+// The frames of a walk (as Go's scanframe): the runtime's and code without
+// a map whole, the others by the words their map says are live at the call
+// in progress; then the rest of the stack, and the registers still waiting
+// for their frame.
+fn scan_frames(regs: &mut SavedRegs, it0: FrameIter, hi: usize, dst: usize) {
+    let mut it = it0;
     while let Some(fr) = it.next() {
         let m = &fr.map;
-        if m.whole() {
+        if m.whole() && m.exists() {
+            // The runtime's frame: whole (its integers may hold the only
+            // address of an object), but for the slots its prologue saved
+            // its caller's registers in: those values are the caller's, a
+            // pointer or not as the caller's call mask says (as at any
+            // frame). The registers saved inside are its own: all taken.
+            scan_but_saved(fr.top, fr.fp, m, dst);
+            scan_regs(&regs.frame(m, fr.fp, 0x1ff), dst);
+        } else if m.whole() {
             crate::rt::gc::scan_into(fr.top, fr.fp, dst);
             scan_regs(&regs.flush(), dst);
         } else {
@@ -596,18 +685,42 @@ fn scan_stack_into(sp: usize, fp0: usize, hi: usize, dst: usize) {
                 crate::rt::gc::scan_into(fr.top, fsp, dst);
             }
             crate::rt::gc::scan_into(fsp, fsp + 8 * any, dst);
+            // The words live at the call in progress (docs/stackmaps.md).
+            let cs = m.call(fr.pc);
             let mut w = any;
             while w < frame / 8 {
-                if m.ptr_word(w) {
+                if cs.live(w) {
                     crate::rt::gc::scan_into(fsp + 8 * w, fsp + 8 * w + 8, dst);
                 }
                 w += 1;
             }
-            scan_regs(&regs.frame(m, fr.fp, m.call_mask(fr.pc)), dst);
+            scan_regs(&regs.frame(m, fr.fp, cs.mask), dst);
         }
     }
     crate::rt::gc::scan_into(it.top(), hi, dst);
     scan_regs(&regs.flush(), dst);
+}
+
+// [lo, fp) of the frame at fp but the slots its map's saved registers are
+// in.
+fn scan_but_saved(lo: usize, fp: usize, m: &StackMap, dst: usize) {
+    let ns = m.nsaved();
+    let mut a = lo;
+    while a < fp {
+        let mut saved = false;
+        let mut j = 0;
+        while j < ns {
+            let (_, off) = m.saved(j);
+            if fp.wrapping_add(off) == a {
+                saved = true;
+            }
+            j += 1;
+        }
+        if !saved {
+            crate::rt::gc::scan_into(a, a + 8, dst);
+        }
+        a += 8;
+    }
 }
 
 // The saved registers at the addresses in rs (0: none).
@@ -625,13 +738,27 @@ fn scan_regs(rs: &[usize; 9], dst: usize) {
 // one stopped).
 fn scan_saved(g: *mut G, dst: usize) {
     unsafe {
+        let sys = (*g).sys;
+        if (*g).ms_fp == 0 && sys != SYS_BLOCKED && sys != SYS_SCANNING {
+            // Switched away: its registers are in the switch's area (the
+            // ones in regs are from a blocking call before, stale).
+            scan_switched((*g).sp, (*g).fp, (*g).pc, (*g).stack_hi, dst);
+            return;
+        }
+        let r = &(*g).regs as *const [usize; 10] as usize;
+        if (*g).ms_fp == 0 && (*g).blk_pc != 0 {
+            // Blocked outside navi code: its registers as enter_blocked
+            // saved them, each as the frame out that uses it says, and the
+            // frames from enter_blocked's caller out.
+            scan_own((*g).sp, (*g).fp, (*g).blk_pc, (*g).stack_hi, r, dst);
+            return;
+        }
         scan_stack_into(
             (*g).sp,
             if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp },
             (*g).stack_hi,
             dst,
         );
-        let r = &(*g).regs as *const [usize; 10] as usize;
         crate::rt::gc::scan_into(r, r + 80, dst);
     }
 }
@@ -2517,8 +2644,10 @@ pub fn enter_blocked() {
     unsafe {
         (*g).blk_seq += 1;
         (*g).sp = crate::rt::stack_pointer() as usize;
-        // The caller's frame (this one is gone while the G blocks).
+        // The caller's frame (this one is gone while the G blocks), and
+        // where in its function it is.
         (*g).fp = *(crate::rt::frame_address() as *const usize);
+        (*g).blk_pc = *((crate::rt::frame_address() as usize + 8) as *const usize);
         crate::rt::spill_registers(&mut (*g).regs as *mut [usize; 10] as *mut usize);
         if MULTI {
             crate::rt::atomic_store(&mut (*g).sys as *mut usize, SYS_BLOCKED);
@@ -3409,6 +3538,7 @@ fn exit_g(g: *mut G) {
             (*g).regs[i] = 0;
             i += 1;
         }
+        (*g).blk_pc = 0;
         (*g).catch = 0 as *mut u8;
         (*g).release = 0;
         (*g).sp = 0;
@@ -4948,9 +5078,12 @@ fn move_frames(sp: usize, lo: usize, hi: usize, delta: usize) {
                     w += 1;
                 }
             }
+            // The words live at the call in progress (as Go's adjustframe:
+            // a dead one is never read again).
+            let cs = m.call(fr.pc);
             w = any;
             while w < frame / 8 {
-                if m.ptr_word(w) {
+                if cs.live(w) {
                     mv_adj(fsp + 8 * w, lo, hi, delta);
                 }
                 w += 1;
@@ -4958,7 +5091,7 @@ fn move_frames(sp: usize, lo: usize, hi: usize, delta: usize) {
             let mask = if !exact && m.runtime() {
                 0x1ff
             } else {
-                m.call_mask(fr.pc)
+                cs.mask
             };
             mv_regs(&regs.frame(m, fr.fp, mask), lo, hi, delta);
         }
@@ -5042,9 +5175,10 @@ fn own_scan(ctx: *mut usize) {
     unsafe {
         let c = ctx as usize;
         let g = *((c + 24) as *mut usize) as *mut G;
-        scan_stack_into(
+        scan_switched(
             *ctx,
             *((c + 8) as *mut usize),
+            *((c + 16) as *mut usize),
             (*g).stack_hi,
             *((c + 32) as *mut usize),
         );
@@ -5409,10 +5543,13 @@ pub fn debug_stack_refs(lo: usize, hi: usize, indent: usize) {
                             "any-word area (conservative)",
                             pc,
                         );
+                        let cs = m.call(pc);
                         let mut w = any;
                         while w < frame / 8 {
-                            let what = if m.ptr_word(w) {
-                                "pointer slot by the map (live for the whole frame)"
+                            let what = if cs.live(w) {
+                                "pointer slot live at the call"
+                            } else if m.ptr_word(w) {
+                                "pointer slot dead at the call (not scanned)"
                             } else {
                                 "slot the map says holds no pointer"
                             };

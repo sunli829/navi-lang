@@ -31,6 +31,16 @@ fn set_ptr_bit(bits: &mut Vec<u64>, frame: i64, any: i64, off: i64) {
 pub const MAP_RUNTIME: u64 = 1;
 pub const MAP_OLD_STD: u64 = 2;
 pub const MAP_EXT: u64 = 4;
+pub const MAP_LIVE: u64 = 8;
+
+// Clears the bit set_ptr_bit sets.
+fn clear_ptr_bit(bits: &mut Vec<u64>, frame: i64, any: i64, off: i64) {
+    let w = frame + off;
+    if w >= 0 && w < frame && w % 8 == 0 && w / 8 >= any {
+        let i = (w / 8 - any) as usize;
+        bits[i / 64] = bits[i / 64] & !(1u64 << (i % 64) as u32);
+    }
+}
 
 impl Gen {
     // The stack map of the function just made: its frame part (stack_meta)
@@ -41,35 +51,42 @@ impl Gen {
         if fm.len() == 0 {
             return fm;
         }
-        // Each call: (return offset / code unit) << 9 | mask, two in a word.
+        // Each call: its return offset / code unit, the mask of the saved
+        // registers holding pointers << 32, and the index of the bitmap of
+        // the words live there << 41 (0: the function's, every word that
+        // may hold a pointer, for a call made without a tag).
         fm.push(calls.len() as u64);
-        let mut half = 0u64;
         let mut ci = 0;
         while ci < calls.len() {
             let c = calls[ci];
             let ret = c >> 32;
             let tag = (c & 0xffffffff) as i64 - 1;
-            let mask = if tag < 0 || tag as usize >= self.cur_masks.len() {
-                self.cur_all
-            } else {
+            let known = tag >= 0 && (tag as usize) < self.cur_masks.len();
+            let mask = if known {
                 self.cur_masks[tag as usize] as u64
-            };
-            let e = (ret / self.ti.code_unit) << 9 | mask;
-            if ci % 2 == 0 {
-                half = e;
             } else {
-                fm.push(half | e << 32);
-            }
+                self.cur_all
+            };
+            let live = if known && (tag as usize) < self.cur_lives.len() {
+                self.cur_lives[tag as usize] as u64
+            } else {
+                0
+            };
+            fm.push((ret / self.ti.code_unit) | mask << 32 | live << 41);
             ci += 1;
         }
-        if calls.len() % 2 == 1 {
-            fm.push(half);
+        // The bitmaps (each as long as the function's).
+        fm.push(self.cur_lives_tab.len() as u64);
+        for b in self.cur_lives_tab.iter() {
+            for w in b.iter() {
+                fm.push(*w);
+            }
         }
         // Flag 4: the four words after the calls say where this function's
         // parameters are in its caller's outgoing area and its result in the
         // caller's buffer, with their pointer words (a map an older compiler
         // made has none).
-        fm[1] = fm[1] | MAP_EXT;
+        fm[1] = fm[1] | MAP_EXT | MAP_LIVE;
         fm.push(self.cur_argw);
         fm.push(self.cur_argmask);
         fm.push(self.cur_retw);
@@ -201,6 +218,51 @@ impl FnGen {
         // outside the runtime keeps no address only in an integer, and its
         // frames go by their maps as user code's do. Maps an older
         // compiler made may still have it.)
+        // The bitmap at each call: the words live for the whole function
+        // (all but the pointer spill slots) and the spill slots live across
+        // it (crate::ssa::stacklive). The first is the function's own, for
+        // calls without a tag.
+        let al = self.ssa_alloc;
+        let mut base = bits.clone();
+        let mut spill: Vec<(usize, i64)> = Vec::new();
+        let mut sl = 0;
+        while sl < al.slot_ptr.len() {
+            if al.slot_ptr[sl] {
+                let off = self.ssa_slot_off(sl as i32);
+                clear_ptr_bit(&mut base, frame, any, off);
+                spill.push((sl, off));
+            }
+            sl += 1;
+        }
+        let mut tab: Vec<Vec<u64>> = Vec::new();
+        let mut seen: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
+        tab.push(bits.clone());
+        seen.insert(bits.clone(), 0);
+        let mut lives: Vec<u32> = Vec::new();
+        lives.push(0);
+        let mut t = 1;
+        while t < self.ssa_lives.len() {
+            let live = self.ssa_lives[t];
+            let mut b = base.clone();
+            for (s, off) in spill.iter() {
+                if *s / 64 < live.len() && (live[*s / 64] >> (*s % 64) as u32) & 1 != 0 {
+                    set_ptr_bit(&mut b, frame, any, *off);
+                }
+            }
+            let ix = match seen.get(&b) {
+                Some(k) => *k,
+                None => {
+                    let k = tab.len() as u32;
+                    tab.push(b.clone());
+                    seen.insert(b, k);
+                    k
+                }
+            };
+            lives.push(ix);
+            t += 1;
+        }
+        self.g.cur_lives = lives;
+        self.g.cur_lives_tab = tab;
         meta.push(frame as u64);
         meta.push(if rt { MAP_RUNTIME } else { 0 });
         meta.push(any as u64);
