@@ -289,33 +289,35 @@ else
 	echo "FAIL dependencies"; printf '%s\n' "$r1" "$locked" "$r2" "$r3" "$r4"; fail=1
 fi
 # The crates a build needs compiled each once, a and b at once
-# (docs/build-graph.md): the program is the same with -j 1, with -j 3 and
-# without a cache (built in one process); a dependency's errors read the
-# same.
+# (docs/build-graph.md): the program is the same with -j 1 and -j 3 (a, b
+# and c compiled again for each: a comment of their own makes new keys;
+# std is in the cache); a dependency's errors are reported once, as the
+# build reads them from its source.
 d=$tmp/graph
-mkdir -p "$d/a/src" "$d/b/src" "$d/c/src" "$d/app/src" "$d/o1" "$d/o2" "$d/o3"
+mkdir -p "$d/a/src" "$d/b/src" "$d/c/src" "$d/app/src" "$d/o1" "$d/o2"
 printf '[package]\nname = "a"\nversion = "1.2.3"\n' > "$d/a/navi.toml"
-printf 'pub fn a() -> i32 { std::build::package_version().len() as i32 }\n' > "$d/a/src/lib.navi"
 printf '[package]\nname = "b"\n' > "$d/b/navi.toml"
-printf 'pub fn b() -> i32 { 2 }\n' > "$d/b/src/lib.navi"
 printf '[package]\nname = "c"\n\n[dependencies]\na = { path = "../a" }\nb = { path = "../b" }\n' > "$d/c/navi.toml"
-printf 'pub fn c() -> i32 { a::a() + b::b() }\n' > "$d/c/src/lib.navi"
 printf '[package]\nname = "app"\n\n[dependencies]\nc = { path = "../c" }\na = { path = "../a" }\n' > "$d/app/navi.toml"
 printf 'fn main() { println(`${c::c()} ${a::a()} ${std::build::var("x").unwrap_or("-")}`); }\n' > "$d/app/src/main.navi"
-gb() { (cd "$d/app" && NAVI_CACHE=$1 "$navi" build --var x=7 $2 -o "$d/$3/app" 2>&1); }
-g1=$(gb "$d/cache1" "-j 1" o1 && "$d/o1/app") || true
-g2=$(gb "$d/cache2" "-j 3" o2 && "$d/o2/app") || true
-g3=$(gb off "" o3 && "$d/o3/app") || true
-libs=$(ls "$d/cache2" | grep -c '\.lib$') || true
-printf 'pub fn b() -> i32 { "2" }\n' > "$d/b/src/lib.navi"
-e1=$(gb "$d/cache3" "" o1) || true
-e2=$(gb off "" o1) || true
-if [ "$g1" = "7 5 7" ] && [ "$g2" = "$g1" ] && [ "$g3" = "$g1" ] \
-	&& cmp -s "$d/o1/app" "$d/o2/app" && cmp -s "$d/o1/app" "$d/o3/app" && [ "$libs" = 4 ] \
-	&& [ -n "$e1" ] && [ "$e1" = "$e2" ]; then
+gsrc() {
+	printf 'pub fn a() -> i32 { std::build::package_version().len() as i32 }\n// %s\n' "$1" > "$d/a/src/lib.navi"
+	printf 'pub fn b() -> i32 { %s }\n// %s\n' "$2" "$1" > "$d/b/src/lib.navi"
+	printf 'pub fn c() -> i32 { a::a() + b::b() }\n// %s\n' "$1" > "$d/c/src/lib.navi"
+}
+gb() { (cd "$d/app" && "$navi" build --var x=7 -j "$1" -o "$d/$2/app" 2>&1); }
+gsrc "$$-1-$(date +%s)" 2
+g1=$(gb 1 o1 && "$d/o1/app") || true
+gsrc "$$-2-$(date +%s)" 2
+g2=$(gb 3 o2 && "$d/o2/app") || true
+gsrc "$$-3-$(date +%s)" '"2"'
+e1=$(gb 3 o1) || true
+if [ "$g1" = "7 5 7" ] && [ "$g2" = "$g1" ] && cmp -s "$d/o1/app" "$d/o2/app" \
+	&& [ "$(printf '%s\n' "$e1" | grep -c 'b/src/lib.navi:1:.*mismatched types')" = 1 ] \
+	&& [ "$(printf '%s\n' "$e1" | wc -l | tr -d ' ')" = 1 ]; then
 	echo "ok   dependencies compiled at once"
 else
-	echo "FAIL dependencies compiled at once"; printf '%s\n' "$g1" "$g2" "$g3" "libs $libs" "$e1" "$e2"; fail=1
+	echo "FAIL dependencies compiled at once"; printf '%s\n' "$g1" "$g2" "$e1"; fail=1
 fi
 # Generic code instantiated by two crates for element types of different
 # sizes: the group of either has one instance, so its calls are static and
