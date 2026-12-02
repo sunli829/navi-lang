@@ -17,6 +17,8 @@
 //! waitable object): a blocked G registers on the wait lists it cares
 //! about and re-checks its condition when woken.
 
+use crate::rt::stackmap::{ARGS_UNKNOWN, FrameIter, SavedRegs, StackMap};
+
 #[cfg(not(any(target_os = "windows", target_os = "js")))]
 #[nonblocking]
 extern "C" {
@@ -579,71 +581,41 @@ fn scan_stack_into(sp: usize, fp0: usize, hi: usize, dst: usize) {
         crate::rt::gc::scan_into(sp, hi, dst);
         return;
     }
-    let mut pend = [0usize; 9];
-    let mut top = sp;
-    let mut fp = fp0;
-    let mut pc = 0usize;
-    while fp >= top && fp < hi {
-        let prev = unsafe { *(fp as *const usize) };
-        let ret = unsafe { *((fp + 8) as *const usize) };
-        let (m, start) = if pc == 0 { (0, 0) } else { find_map(pc) };
-        let flags = if m == 0 {
-            3
+    let mut regs = SavedRegs::new();
+    let mut it = FrameIter::new(sp, fp0, 0, hi, 0, StackMap::none());
+    while let Some(fr) = it.next() {
+        let m = &fr.map;
+        if m.whole() {
+            crate::rt::gc::scan_into(fr.top, fr.fp, dst);
+            scan_regs(&regs.flush(), dst);
         } else {
-            unsafe { *((m + 8) as *const usize) }
-        };
-        if flags & 3 != 0 {
-            crate::rt::gc::scan_into(top, fp, dst);
-            let mut k = 0;
-            while k < 9 {
-                if pend[k] != 0 {
-                    crate::rt::gc::scan_into(pend[k], pend[k] + 8, dst);
-                }
-                pend[k] = 0;
-                k += 1;
-            }
-        } else {
-            let frame = unsafe { *(m as *const usize) };
-            let any = unsafe { *((m + 16) as *const usize) };
-            let nb = unsafe { *((m + 24) as *const usize) };
-            let fsp = fp - frame;
-            if top < fsp {
-                crate::rt::gc::scan_into(top, fsp, dst);
+            let frame = m.frame();
+            let any = m.any();
+            let fsp = fr.sp();
+            if fr.top < fsp {
+                crate::rt::gc::scan_into(fr.top, fsp, dst);
             }
             crate::rt::gc::scan_into(fsp, fsp + 8 * any, dst);
             let mut w = any;
             while w < frame / 8 {
-                let i = w - any;
-                let bits = unsafe { *((m + 32 + 8 * (i / 64)) as *const usize) };
-                if (bits >> (i % 64) as u32) & 1 != 0 {
+                if m.ptr_word(w) {
                     crate::rt::gc::scan_into(fsp + 8 * w, fsp + 8 * w + 8, dst);
                 }
                 w += 1;
             }
-            let sv = m + 32 + 8 * nb;
-            let ns = unsafe { *(sv as *const usize) };
-            let mask = call_mask(sv + 8 + 8 * ns, pc - start);
-            let mut j = 0;
-            while j < ns {
-                let e = unsafe { *((sv + 8 + 8 * j) as *const usize) };
-                let r = e >> 32;
-                let off = (e & 0xffffffff) as u32 as i32 as i64 as usize;
-                if pend[r] != 0 && (mask >> r as u32) & 1 != 0 {
-                    crate::rt::gc::scan_into(pend[r], pend[r] + 8, dst);
-                }
-                pend[r] = fp.wrapping_add(off);
-                j += 1;
-            }
+            scan_regs(&regs.frame(m, fr.fp, m.call_mask(fr.pc)), dst);
         }
-        top = fp + 16;
-        fp = prev;
-        pc = ret;
     }
-    crate::rt::gc::scan_into(top, hi, dst);
+    crate::rt::gc::scan_into(it.top(), hi, dst);
+    scan_regs(&regs.flush(), dst);
+}
+
+// The saved registers at the addresses in rs (0: none).
+fn scan_regs(rs: &[usize; 9], dst: usize) {
     let mut k = 0;
     while k < 9 {
-        if pend[k] != 0 {
-            crate::rt::gc::scan_into(pend[k], pend[k] + 8, dst);
+        if rs[k] != 0 {
+            crate::rt::gc::scan_into(rs[k], rs[k] + 8, dst);
         }
         k += 1;
     }
@@ -4709,8 +4681,8 @@ fn preemptible(poll: bool, entry_sp: usize) -> bool {
     } else {
         unsafe { *((entry_sp + 256 + 8) as *const usize) }
     };
-    let (m, _) = find_map(ret);
-    m != 0 && unsafe { *((m + 8) as *const usize) } & 3 == 0
+    let m = StackMap::of(ret);
+    m.exists() && !m.whole()
 }
 
 /// Moves the running G's stack (from its stub's SP up) to a new one with
@@ -4870,47 +4842,13 @@ fn mv_rd(a: usize, delta: usize) -> usize {
     unsafe { *(a.wrapping_add(delta) as *const usize) }
 }
 
-// How many words of its caller's outgoing area the function containing
-// return address pc takes its parameters in, and which of them hold
-// pointers (all of them past 64 words; ARGS_UNKNOWN: code without such a
-// map, and the caller's area is taken conservatively).
-fn arg_map(pc: usize) -> (usize, usize) {
-    let a = ext_map(find_map(pc).0);
-    if a == 0 {
-        return (ARGS_UNKNOWN, 0);
-    }
-    unsafe { (*(a as *const usize), *((a + 8) as *const usize)) }
-}
-
-const ARGS_UNKNOWN: usize = 18446744073709551615;
-
-// Where map m's words past its calls are (flag 4): the parameters' words and
-// mask, then the result's (0: an older compiler's map, or none).
-fn ext_map(m: usize) -> usize {
-    if m == 0 {
-        return 0;
-    }
-    unsafe {
-        if *((m + 8) as *const usize) & 4 == 0 {
-            return 0;
-        }
-        let nb = *((m + 24) as *const usize);
-        let sv = m + 32 + 8 * nb;
-        let ns = *(sv as *const usize);
-        let calls = sv + 8 + 8 * ns;
-        let n = *(calls as *const usize);
-        calls + 8 + 8 * ((n + 1) / 2)
-    }
-}
-
 // Moves the pointer words of a result being made at old address ret (in the
 // old stack) by map m's result mask.
-fn mv_result(m: usize, ret: usize, sp: usize, lo: usize, hi: usize, delta: usize) {
-    let a = ext_map(m);
-    if a == 0 || ret < sp || ret >= hi {
+fn mv_result(m: &StackMap, ret: usize, sp: usize, lo: usize, hi: usize, delta: usize) {
+    let (rw, rm) = m.result();
+    if rw == 0 || ret < sp || ret >= hi {
         return;
     }
-    let (rw, rm) = unsafe { (*((a + 16) as *const usize), *((a + 24) as *const usize)) };
     let mut k = 0;
     while k < rw && ret + 8 * k < hi {
         if rw > 64 || (rm >> k as u32) & 1 != 0 {
@@ -4932,85 +4870,6 @@ fn mv_adj(a: usize, lo: usize, hi: usize, delta: usize) {
     }
 }
 
-// The stack map of the function containing return address pc and the
-// function's start (0, 0 for code without one).
-fn find_map(pc: usize) -> (usize, usize) {
-    let tab = crate::rt::func_table();
-    let (n, text, maps) = unsafe {
-        // (The count is the first word's low half: the high half locates
-        // the names part, crate::rt::traceback.)
-        (
-            *(tab as *const u32) as usize,
-            *((tab + 8) as *const usize),
-            tab + *((tab + 16) as *const usize),
-        )
-    };
-    if pc <= text {
-        return (0, 0);
-    }
-    let at = pc - 1 - text;
-    let mut lo = 0;
-    let mut hi = n;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let start = unsafe { *((tab + 24 + 12 * mid) as *const u32) } as usize;
-        if start <= at {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if lo == 0 {
-        return (0, 0);
-    }
-    let e = tab + 24 + 12 * (lo - 1);
-    let (start, size, mo) = unsafe {
-        (
-            *(e as *const u32) as usize,
-            *((e + 4) as *const u32) as usize,
-            *((e + 8) as *const u32) as usize,
-        )
-    };
-    if at >= start + size {
-        return (0, 0);
-    }
-    (maps + mo, text + start)
-}
-
-// Stack maps give return offsets in instruction units.
-#[cfg(target_arch = "aarch64")]
-const CODE_UNIT: usize = 4;
-#[cfg(target_arch = "x86_64")]
-const CODE_UNIT: usize = 1;
-// (wasm: the offsets are block numbers.)
-#[cfg(target_arch = "wasm32")]
-const CODE_UNIT: usize = 1;
-
-// The saved-register pointer mask of the call returning to offset ret in
-// a function's map (all registers if the call is not listed).
-
-fn call_mask(calls: usize, ret: usize) -> usize {
-    // Entries of 4 bytes: (return offset / code unit) << 9 | mask.
-    let n = unsafe { *(calls as *const usize) };
-    let want = ret / CODE_UNIT;
-    let mut lo = 0;
-    let mut hi = n;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let c = unsafe { *((calls + 8 + 4 * mid) as *const u32) } as usize;
-        let r = c >> 9;
-        if r == want {
-            return c & 0x1ff;
-        }
-        if r < want {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    0x1ff
-}
-
 // Moves the pointers into the old stack [lo, hi) of the copy of [sp, hi)
 // (delta away), frame by frame from the morestack stub's (sp) outward: the
 // words each function's map marks, its saved registers as the caller's
@@ -5024,67 +4883,47 @@ fn call_mask(calls: usize, ret: usize) -> usize {
 fn move_frames(sp: usize, lo: usize, hi: usize, delta: usize) {
     // The function that entered morestack: its result buffer (RET, saved by
     // the stub at sp + 64, before it is moved itself).
-    mv_result(
-        find_map(mv_rd(sp + 256 + 8, delta)).0,
-        mv_rd(sp + 64, delta),
-        sp,
-        lo,
-        hi,
-        delta,
-    );
+    let entered = StackMap::of(mv_rd(sp + 256 + 8, delta));
+    mv_result(&entered, mv_rd(sp + 64, delta), sp, lo, hi, delta);
     // The stub saved x0-x15 at sp, x19-x28 at sp + 128, x16-x17 at sp + 208;
     // at a function's entry only CTX (x0), RET (x8), LOC (x9) and the
     // saved registers hold values.
     mv_adj(sp, lo, hi, delta);
     mv_adj(sp + 64, lo, hi, delta);
     mv_adj(sp + 72, lo, hi, delta);
-    let mut pend = [0usize; 9];
+    let mut regs = SavedRegs::new();
     let mut k = 0;
     while k < 9 {
-        pend[k] = sp + 128 + 8 * k;
+        regs.set(k, sp + 128 + 8 * k);
         k += 1;
     }
     // The stub's frame record, then the one the function entering it
-    // pushed: its caller's frame pointer and return address.
+    // pushed: its caller's frame pointer and return address. That function
+    // (the stub returns into it) is the first frame's callee: its map says
+    // which words of its caller's outgoing area hold pointers.
     let s = sp + 256;
     mv_adj(s, lo, hi, delta);
-    // The function that entered morestack (the stub returns into it): its
-    // map says which words of its caller's outgoing area hold pointers.
-    let (mut argw, mut argmask) = arg_map(mv_rd(s + 8, delta));
     let t = s + 16;
-    let mut fp = mv_rd(t, delta);
-    let mut pc = mv_rd(t + 8, delta);
+    let fp0 = mv_rd(t, delta);
+    let pc0 = mv_rd(t + 8, delta);
     mv_adj(t, lo, hi, delta);
-    let mut top = t + 16;
-    while fp >= sp && fp < hi {
-        let prev = mv_rd(fp, delta);
-        let ret = mv_rd(fp + 8, delta);
-        let (m, start) = find_map(pc);
-        if m == 0 {
-            let mut a = top;
-            while a < fp {
+    let mut it = FrameIter::new(t + 16, fp0, pc0, hi, delta, entered);
+    while let Some(fr) = it.next() {
+        let m = &fr.map;
+        if !m.exists() {
+            let mut a = fr.top;
+            while a < fr.fp {
                 mv_adj(a, lo, hi, delta);
                 a += 8;
             }
-            argw = ARGS_UNKNOWN;
-            argmask = 0;
-            k = 0;
-            while k < 9 {
-                if pend[k] != 0 {
-                    mv_adj(pend[k], lo, hi, delta);
-                }
-                pend[k] = 0;
-                k += 1;
-            }
+            mv_regs(&regs.flush(), lo, hi, delta);
         } else {
-            let frame = unsafe { *(m as *const usize) };
-            let flags = unsafe { *((m + 8) as *const usize) };
+            let frame = m.frame();
             // Its result buffer, by the RET its prologue saved (read before
             // the slot itself moves).
-            mv_result(m, mv_rd(fp - 16, delta), sp, lo, hi, delta);
-            let any = unsafe { *((m + 16) as *const usize) };
-            let nb = unsafe { *((m + 24) as *const usize) };
-            let fsp = fp - frame;
+            mv_result(m, mv_rd(fr.fp - 16, delta), sp, lo, hi, delta);
+            let any = m.any();
+            let fsp = fr.sp();
             // The bottom of the frame (the outgoing area and the buffers):
             // the arguments of the call in progress by the called function's
             // map. The rest holds nothing live across the call that the maps
@@ -5093,7 +4932,8 @@ fn move_frames(sp: usize, lo: usize, hi: usize, delta: usize) {
             // compiler made (no flag 4; the runtime's frames all bottom), or
             // a call into code without such a map: every word there that
             // looks like an address, as before.
-            let exact = flags & 4 != 0;
+            let exact = m.exact();
+            let (argw, argmask) = fr.callee.args();
             let mut w = 0;
             if exact && argw != ARGS_UNKNOWN {
                 while w < argw && w < any {
@@ -5110,46 +4950,30 @@ fn move_frames(sp: usize, lo: usize, hi: usize, delta: usize) {
             }
             w = any;
             while w < frame / 8 {
-                let i = w - any;
-                let bits = unsafe { *((m + 32 + 8 * (i / 64)) as *const usize) };
-                if (bits >> (i % 64) as u32) & 1 != 0 {
+                if m.ptr_word(w) {
                     mv_adj(fsp + 8 * w, lo, hi, delta);
                 }
                 w += 1;
             }
-            // This frame is the next one out's callee.
-            let (naw, nam) = arg_map(pc);
-            argw = naw;
-            argmask = nam;
-            let sv = m + 32 + 8 * nb;
-            let ns = unsafe { *(sv as *const usize) };
-            let mask = if !exact && flags & 1 != 0 {
+            let mask = if !exact && m.runtime() {
                 0x1ff
             } else {
-                call_mask(sv + 8 + 8 * ns, pc - start)
+                m.call_mask(fr.pc)
             };
-            let mut j = 0;
-            while j < ns {
-                let e = unsafe { *((sv + 8 + 8 * j) as *const usize) };
-                let r = e >> 32;
-                let off = (e & 0xffffffff) as u32 as i32 as i64 as usize;
-                if pend[r] != 0 && (mask >> r as u32) & 1 != 0 {
-                    mv_adj(pend[r], lo, hi, delta);
-                }
-                pend[r] = fp.wrapping_add(off);
-                j += 1;
-            }
+            mv_regs(&regs.frame(m, fr.fp, mask), lo, hi, delta);
         }
-        mv_adj(fp, lo, hi, delta);
-        top = fp + 16;
-        fp = prev;
-        pc = ret;
+        mv_adj(fr.fp, lo, hi, delta);
     }
     // Registers saved for frames outside the walk.
-    k = 0;
+    mv_regs(&regs.flush(), lo, hi, delta);
+}
+
+// mv_adj of the saved registers at the addresses in rs (0: none).
+fn mv_regs(rs: &[usize; 9], lo: usize, hi: usize, delta: usize) {
+    let mut k = 0;
     while k < 9 {
-        if pend[k] != 0 {
-            mv_adj(pend[k], lo, hi, delta);
+        if rs[k] != 0 {
+            mv_adj(rs[k], lo, hi, delta);
         }
         k += 1;
     }
@@ -5544,29 +5368,30 @@ pub fn debug_stack_refs(lo: usize, hi: usize, indent: usize) {
                         (*g).stack_hi,
                     )
                 };
-                let mut top = sp;
-                let mut fp = fp0;
-                let mut pc = 0usize;
-                while fp >= top && fp < top_hi {
-                    let prev = *(fp as *const usize);
-                    let ret = *((fp + 8) as *const usize);
-                    let (m, _) = if pc == 0 { (0, 0) } else { find_map(pc) };
-                    let flags = if m == 0 {
-                        3
+                let mut it = FrameIter::new(sp, fp0, 0, top_hi, 0, StackMap::none());
+                while let Some(fr) = it.next() {
+                    let m = &fr.map;
+                    let pc = fr.pc;
+                    if m.whole() {
+                        dref_range(
+                            indent,
+                            g,
+                            fr.top,
+                            fr.fp,
+                            lo,
+                            hi,
+                            "whole frame (conservative)",
+                            pc,
+                        );
                     } else {
-                        *((m + 8) as *const usize)
-                    };
-                    if flags & 3 != 0 {
-                        dref_range(indent, g, top, fp, lo, hi, "whole frame (conservative)", pc);
-                    } else {
-                        let frame = *(m as *const usize);
-                        let any = *((m + 16) as *const usize);
-                        let fsp = fp - frame;
-                        if top < fsp {
+                        let frame = m.frame();
+                        let any = m.any();
+                        let fsp = fr.sp();
+                        if fr.top < fsp {
                             dref_range(
                                 indent,
                                 g,
-                                top,
+                                fr.top,
                                 fsp,
                                 lo,
                                 hi,
@@ -5586,9 +5411,7 @@ pub fn debug_stack_refs(lo: usize, hi: usize, indent: usize) {
                         );
                         let mut w = any;
                         while w < frame / 8 {
-                            let i = w - any;
-                            let bits = *((m + 32 + 8 * (i / 64)) as *const usize);
-                            let what = if (bits >> (i % 64) as u32) & 1 != 0 {
+                            let what = if m.ptr_word(w) {
                                 "pointer slot by the map (live for the whole frame)"
                             } else {
                                 "slot the map says holds no pointer"
@@ -5597,10 +5420,8 @@ pub fn debug_stack_refs(lo: usize, hi: usize, indent: usize) {
                             w += 1;
                         }
                     }
-                    top = fp + 16;
-                    fp = prev;
-                    pc = ret;
                 }
+                let top = it.top();
                 dref_range(
                     indent,
                     g,

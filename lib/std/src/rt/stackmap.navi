@@ -1,0 +1,376 @@
+//! Stack maps and the walk of a stack's frames (as Go's unwinder; docs/
+//! stackmaps.md): what the compiler says of each function's frame, read
+//! here alone by the collector's scan (sched::scan_stack_into), stack moves
+//! (sched::move_frames), sched::debug_stack_refs and preemption.
+//!
+//! A map (the compiler's backend::frame stack_meta and finish_meta) is
+//! [frame size, flags, any, nbits, the bitmap (nbits words), nsaved, for
+//! each saved register its index k (x19 + k; x64: rbx, r12 ...) << 32 | its
+//! slot's FP offset, ncalls, the calls (4 bytes each, by return offset:
+//! (return offset / code unit) << 9 | the mask of the saved registers
+//! holding pointers there), then with flag 4: argw, argmask, retw,
+//! retmask]. The bitmap covers the frame's words from `any` (counted from
+//! its SP) up; the words below are the outgoing area and the call buffers.
+//! Flags: 1, the runtime's frame (scanned whole); 2, an older std's
+//! (scanned whole); 4, the parameter and result maps are there.
+
+/// The words a map starts with, in the order the compiler writes them: it
+/// takes the order from these fields, and checks the flags below
+/// (codegen::find_rt_abi), so the format is said here alone.
+struct MapHead {
+    frame: usize,
+    flags: usize,
+    any: usize,
+    nbits: usize,
+}
+
+/// Flags: the runtime's frame (scanned whole: its integers may hold the
+/// only address of an object).
+pub const MAP_RUNTIME: usize = 1;
+/// An older std's frame (scanned whole; no longer made).
+pub const MAP_OLD_STD: usize = 2;
+/// The parameter and result maps follow the calls.
+pub const MAP_EXT: usize = 4;
+
+/// The parameters' words of a function without a parameter map: its
+/// caller's outgoing area is taken whole.
+pub const ARGS_UNKNOWN: usize = 18446744073709551615;
+
+// Maps give return offsets in instruction units.
+#[cfg(target_arch = "aarch64")]
+const CODE_UNIT: usize = 4;
+#[cfg(target_arch = "x86_64")]
+const CODE_UNIT: usize = 1;
+// (wasm: the offsets are block numbers.)
+#[cfg(target_arch = "wasm32")]
+const CODE_UNIT: usize = 1;
+
+fn rd(a: usize) -> usize {
+    unsafe { *(a as *const usize) }
+}
+
+/// A function's stack map (none: code without one, as the runtime's
+/// hand-written routines, or a frame whose function is not known).
+#[derive(Clone)]
+pub struct StackMap {
+    m: usize,
+    start: usize,
+}
+
+impl StackMap {
+    pub fn none() -> StackMap {
+        StackMap { m: 0, start: 0 }
+    }
+
+    /// The map of the function containing return address pc (none for 0).
+    pub fn of(pc: usize) -> StackMap {
+        if pc == 0 {
+            return StackMap::none();
+        }
+        let (m, start) = find_map(pc);
+        StackMap { m, start }
+    }
+
+    pub fn exists(&self) -> bool {
+        self.m != 0
+    }
+
+    fn head(&self) -> &MapHead {
+        unsafe { &*(self.m as *const MapHead) }
+    }
+
+    fn flags(&self) -> usize {
+        if self.m == 0 {
+            MAP_RUNTIME | MAP_OLD_STD
+        } else {
+            self.head().flags
+        }
+    }
+
+    /// Whether the frame is scanned whole, with every saved register taken
+    /// as a pointer: the runtime's (its integers may hold the only address
+    /// of an object), an older std's, code without a map.
+    pub fn whole(&self) -> bool {
+        self.flags() & (MAP_RUNTIME | MAP_OLD_STD) != 0
+    }
+
+    /// The runtime's frame (flag 1).
+    pub fn runtime(&self) -> bool {
+        self.flags() & MAP_RUNTIME != 0
+    }
+
+    /// Whether the map has the parameter and result maps (flag 4).
+    pub fn exact(&self) -> bool {
+        self.m != 0 && self.flags() & MAP_EXT != 0
+    }
+
+    /// The frame's size in bytes (a map's only).
+    pub fn frame(&self) -> usize {
+        self.head().frame
+    }
+
+    /// The words from SP below the bitmap: the outgoing area and the call
+    /// buffers.
+    pub fn any(&self) -> usize {
+        self.head().any
+    }
+
+    /// Whether word w of the frame (from its SP; w >= any) may hold a
+    /// pointer.
+    pub fn ptr_word(&self, w: usize) -> bool {
+        let i = w - self.any();
+        let bits = rd(self.bits_at() + 8 * (i / 64));
+        (bits >> (i % 64) as u32) & 1 != 0
+    }
+
+    fn bits_at(&self) -> usize {
+        self.m + crate::intrinsics::size_of::<MapHead>()
+    }
+
+    fn saved_at(&self) -> usize {
+        self.bits_at() + 8 * self.head().nbits
+    }
+
+    /// How many callee-saved registers the function saves.
+    pub fn nsaved(&self) -> usize {
+        if self.m == 0 { 0 } else { rd(self.saved_at()) }
+    }
+
+    /// Saved register j: its index (x19 + k) and its slot's FP offset.
+    pub fn saved(&self, j: usize) -> (usize, usize) {
+        let e = rd(self.saved_at() + 8 + 8 * j);
+        (e >> 32, (e & 0xffffffff) as u32 as i32 as i64 as usize)
+    }
+
+    fn calls_at(&self) -> usize {
+        self.saved_at() + 8 + 8 * self.nsaved()
+    }
+
+    /// The saved registers holding pointers at the call returning to pc
+    /// (all of them if the call is not listed).
+    pub fn call_mask(&self, pc: usize) -> usize {
+        let calls = self.calls_at();
+        let n = rd(calls);
+        let want = (pc - self.start) / CODE_UNIT;
+        let mut lo = 0;
+        let mut hi = n;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let c = unsafe { *((calls + 8 + 4 * mid) as *const u32) } as usize;
+            let r = c >> 9;
+            if r == want {
+                return c & 0x1ff;
+            }
+            if r < want {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        0x1ff
+    }
+
+    // Where the words past the calls are (flag 4): the parameters' words
+    // and mask, then the result's (0: none).
+    fn ext(&self) -> usize {
+        if !self.exact() {
+            return 0;
+        }
+        let calls = self.calls_at();
+        let n = rd(calls);
+        calls + 8 + 8 * ((n + 1) / 2)
+    }
+
+    /// How many words of its caller's outgoing area the function takes its
+    /// parameters in, and which hold pointers (all of them past 64 words;
+    /// ARGS_UNKNOWN without a map: the caller's area is taken whole).
+    pub fn args(&self) -> (usize, usize) {
+        let a = self.ext();
+        if a == 0 {
+            return (ARGS_UNKNOWN, 0);
+        }
+        (rd(a), rd(a + 8))
+    }
+
+    /// The words of the result the function makes in its caller's buffer
+    /// (0 when it returns it in registers, or without a map) and which hold
+    /// pointers (all of them past 64 words).
+    pub fn result(&self) -> (usize, usize) {
+        let a = self.ext();
+        if a == 0 {
+            return (0, 0);
+        }
+        (rd(a + 16), rd(a + 24))
+    }
+}
+
+// The stack map of the function containing return address pc and the
+// function's start (0, 0 for code without one).
+fn find_map(pc: usize) -> (usize, usize) {
+    let tab = crate::rt::func_table();
+    let (n, text, maps) = unsafe {
+        // (The count is the first word's low half: the high half locates
+        // the names part, crate::rt::traceback.)
+        (
+            *(tab as *const u32) as usize,
+            *((tab + 8) as *const usize),
+            tab + *((tab + 16) as *const usize),
+        )
+    };
+    if pc <= text {
+        return (0, 0);
+    }
+    let at = pc - 1 - text;
+    let mut lo = 0;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let start = unsafe { *((tab + 24 + 12 * mid) as *const u32) } as usize;
+        if start <= at {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return (0, 0);
+    }
+    let e = tab + 24 + 12 * (lo - 1);
+    let (start, size, mo) = unsafe {
+        (
+            *(e as *const u32) as usize,
+            *((e + 4) as *const u32) as usize,
+            *((e + 8) as *const u32) as usize,
+        )
+    };
+    if at >= start + size {
+        return (0, 0);
+    }
+    (maps + mo, text + start)
+}
+
+/// A frame of a walk: its frame pointer, the lowest address that is its
+/// (the frame inside's record end, or the stack's SP), the return address
+/// into its function (0 for the innermost frame, whose function is not
+/// known), its map, and the map of the frame inside (its callee, whose
+/// parameters are in this frame's outgoing area).
+pub struct Frame {
+    pub fp: usize,
+    pub top: usize,
+    pub pc: usize,
+    pub map: StackMap,
+    pub callee: StackMap,
+}
+
+impl Frame {
+    /// The frame's SP (a map's frame only).
+    pub fn sp(&self) -> usize {
+        self.fp - self.map.frame()
+    }
+}
+
+/// Walks a stack's frames from the innermost out, while frame pointers stay
+/// in [top, hi) (each above the last), reading the frame records delta
+/// bytes away (a stack being moved is read in its copy).
+pub struct FrameIter {
+    top: usize,
+    fp: usize,
+    pc: usize,
+    hi: usize,
+    delta: usize,
+    callee: StackMap,
+}
+
+impl FrameIter {
+    /// The walk from the frame at fp (its function's return address pc, 0
+    /// if not known) out, above top and below hi; callee: the map of the
+    /// function whose parameters are in that frame's outgoing area.
+    pub fn new(
+        top: usize,
+        fp: usize,
+        pc: usize,
+        hi: usize,
+        delta: usize,
+        callee: StackMap,
+    ) -> FrameIter {
+        FrameIter {
+            top,
+            fp,
+            pc,
+            hi,
+            delta,
+            callee,
+        }
+    }
+
+    pub fn next(&mut self) -> Option<Frame> {
+        let fp = self.fp;
+        if fp < self.top || fp >= self.hi {
+            return None;
+        }
+        let map = StackMap::of(self.pc);
+        let fr = Frame {
+            fp,
+            top: self.top,
+            pc: self.pc,
+            map: map.clone(),
+            callee: self.callee.clone(),
+        };
+        self.fp = rd(fp.wrapping_add(self.delta));
+        self.pc = rd((fp + 8).wrapping_add(self.delta));
+        self.top = fp + 16;
+        self.callee = map;
+        Some(fr)
+    }
+
+    /// The lowest address the walk has not covered (above the last frame).
+    pub fn top(&self) -> usize {
+        self.top
+    }
+}
+
+/// The callee-saved registers frames saved, each waiting for the frame it
+/// belongs to: the value of register k a frame saved in its prologue is the
+/// next frame out's that uses the register (as Go's unwinder), and that
+/// frame's call mask says whether it holds a pointer there.
+pub struct SavedRegs {
+    pend: [usize; 9],
+}
+
+impl SavedRegs {
+    pub fn new() -> SavedRegs {
+        SavedRegs { pend: [0usize; 9] }
+    }
+
+    /// Register k's value is at address a (a stub saved it).
+    pub fn set(&mut self, k: usize, a: usize) {
+        self.pend[k] = a;
+    }
+
+    /// The frame at fp, by its map: the pending values of the registers it
+    /// saved are its own; returns the addresses of those mask says hold
+    /// pointers (0: not one), and keeps where it saved them for the frames
+    /// out.
+    pub fn frame(&mut self, map: &StackMap, fp: usize, mask: usize) -> [usize; 9] {
+        let mut out = [0usize; 9];
+        let ns = map.nsaved();
+        let mut j = 0;
+        while j < ns {
+            let (r, off) = map.saved(j);
+            if self.pend[r] != 0 && (mask >> r as u32) & 1 != 0 {
+                out[r] = self.pend[r];
+            }
+            self.pend[r] = fp.wrapping_add(off);
+            j += 1;
+        }
+        out
+    }
+
+    /// Every pending value's address (0: none), cleared: a frame taken
+    /// whole, or the end of the walk.
+    pub fn flush(&mut self) -> [usize; 9] {
+        let out = self.pend;
+        self.pend = [0usize; 9];
+        out
+    }
+}
