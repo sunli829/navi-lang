@@ -3,9 +3,14 @@
 //! port; an operation (WSARecv, WSASend, AcceptEx, ConnectEx, ...) is
 //! issued with an Op of rt::netpoll and its G parks until the completion
 //! comes. A deadline cancels the operation (CancelIoEx), which then
-//! completes as aborted. The data goes through the Op (the kernel never
-//! writes into a G's stack, which may move): a read or write moves at most
-//! CHUNK bytes. Name resolution (getaddrinfo) is a blocking call.
+//! completes as aborted (the wait goes on until it does: the kernel is done
+//! with the buffers when the call returns). A read or write gives the
+//! kernel the caller's buffer when it is not on the G's stack (heap memory
+//! does not move, and the G's frame keeps it alive while it waits; as
+//! Go's, whose buffers the kernel gets escape); the kernel never writes
+//! into a G's stack, which may move: such a buffer goes through the Op, at
+//! most CHUNK bytes at a time. Name resolution (getaddrinfo) is a blocking
+//! call.
 //!
 //! WSAGetLastError is per OS thread: the error of a failed call is the one
 //! the C call saved for the G on its thread (std::rt::sched::last_error).
@@ -135,8 +140,10 @@ const INVALID_SOCKET: usize = 18446744073709551615;
 const WSA_IO_PENDING: i32 = 997;
 const WSAEMSGSIZE: i32 = 10040;
 const ERROR_OPERATION_ABORTED: i32 = 995;
-// The most bytes one read or write moves (through its Op).
+// The most bytes one read or write moves through its Op (a buffer on the
+// G's stack), and in any one call (WSABUF's length is a u32).
 const CHUNK: usize = 65536;
+const MAX_IO: usize = 0x7fffffff;
 
 static mut STARTED: usize = 0;
 static mut CONNECT_EX: usize = 0;
@@ -374,10 +381,23 @@ fn u32_at(op: usize, off: usize) -> *mut u32 {
 
 // Points op's WSABUF at the first n bytes of its data.
 fn set_buf(op: usize, n: usize) {
+    set_buf_at(op, op + OP_DATA, n);
+}
+
+// op's WSABUF: n bytes at p.
+fn set_buf_at(op: usize, p: usize, n: usize) {
     unsafe {
         *((op + OP_BUF) as *mut u32) = n as u32;
-        *((op + OP_BUF + 8) as *mut usize) = op + OP_DATA;
+        *((op + OP_BUF + 8) as *mut usize) = p;
     }
+}
+
+// Whether address p is on the running G's stack (which may move: such a
+// buffer goes through the Op; the main thread's, of unknown size, too).
+fn on_stack(p: usize) -> bool {
+    let hi = crate::rt::sched::current_stack_hi();
+    let size = crate::rt::sched::current_stack_size();
+    size == 0 || (p >= hi - size && p < hi)
 }
 
 // The address in op (as a 28-byte sockaddr).
@@ -642,9 +662,24 @@ impl Socket {
         if buf.len() == 0 {
             return Ok(0);
         }
-        let want = if buf.len() < CHUNK { buf.len() } else { CHUNK };
+        let direct = !on_stack(crate::rt::slice_ptr(buf) as usize);
+        let want = if direct {
+            if buf.len() < MAX_IO {
+                buf.len()
+            } else {
+                MAX_IO
+            }
+        } else if buf.len() < CHUNK {
+            buf.len()
+        } else {
+            CHUNK
+        };
         let op = self.take_op(true);
-        set_buf(op, want);
+        if direct {
+            set_buf_at(op, crate::rt::slice_ptr(buf) as usize, want);
+        } else {
+            set_buf(op, want);
+        }
         let err = unsafe {
             if WSARecv(
                 h(self.fd),
@@ -662,7 +697,9 @@ impl Socket {
             }
         };
         let n = self.truncated(self.finish(op, err, dl), want)?;
-        copy_out(op, buf, n);
+        if !direct {
+            copy_out(op, buf, n);
+        }
         self.put_op(true, op);
         Ok(n)
     }
@@ -682,7 +719,16 @@ impl Socket {
         }
         let dl = self.op_deadline(true)?;
         let op = self.take_op(false);
-        fill(op, buf);
+        if on_stack(crate::rt::slice_ptr(buf) as usize) {
+            fill(op, buf);
+        } else {
+            let n = if buf.len() < MAX_IO {
+                buf.len()
+            } else {
+                MAX_IO
+            };
+            set_buf_at(op, crate::rt::slice_ptr(buf) as usize, n);
+        }
         let err = unsafe {
             if WSASend(
                 h(self.fd),
