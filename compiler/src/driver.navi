@@ -470,10 +470,10 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
     let mut effs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for c in split_order(info).iter() {
         let loaded = match split_key(c.name.as_str()) {
-            Some(k) => crate::libcache::load(k.as_str()),
+            Some(k) => crate::libcache::load_summaries(k.as_str()),
             None => None,
         };
-        let (_, s, ef) = match loaded {
+        let (s, ef) = match loaded {
             Some(x) => x,
             None => {
                 eprintln(`internal error: navi compile-crate: crate ${c.name} is not in the cache`);
@@ -2200,6 +2200,9 @@ pub fn test_command(a: &crate::cli::TestArgs, bench: bool) -> i32 {
     if a.doc {
         DOC_ONLY = true;
     }
+    if let Some(k) = a.part {
+        PART = k as i64;
+    }
     for x in a.harness_args.iter() {
         HARNESS_ARGS.push(x.clone());
     }
@@ -2281,6 +2284,7 @@ pub fn test_command(a: &crate::cli::TestArgs, bench: bool) -> i32 {
             filter.as_str(),
             bench,
             no_run,
+            &pass,
         );
         if c != 0 {
             code = c;
@@ -2330,9 +2334,46 @@ fn parse_duration(s: &str) -> Option<u64> {
 }
 
 // Tests each of paths with "navi test path pass..." in a process of its
-// own, jobs at a time; prints each one's output (stdout and stderr in one
-// file, in the order written) when it and those before it have ended.
+// own, jobs at a time; prints each one's output when it and those before it
+// have ended, as go test: "ok" and its summary, or all of it and "FAIL".
 fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
+    let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+    for p in paths.iter() {
+        runs.push((p.clone(), pass.clone()));
+    }
+    test_children(
+        &runs,
+        jobs,
+        false,
+        |i: usize, c: i32, text: &str, _: &str, how: &str, secs: f64| {
+            let t = text.trim_end();
+            if c == 0 {
+                let last = match t.rfind('\n') {
+                    Some(k) => &t[k + 1..],
+                    None => t,
+                };
+                println(`ok   ${paths[i]} (${last}; ${secs:.2}s)`);
+            } else {
+                if t.len() > 0 {
+                    println(t);
+                }
+                println(`FAIL ${paths[i]} (${how}; ${secs:.2}s)`);
+            }
+        },
+    )
+}
+
+// Runs "navi test path args..." for each of runs in a process of its own,
+// jobs at a time, and shows each one's output (stdout and stderr in one
+// file, in the order written; with apart, its stderr apart, else ""), its
+// exit code, how it ended ("exit N" or the signal) and its seconds, when
+// it and those before it have ended; 1 if one failed.
+fn test_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
+    runs: &Vec<(String, Vec<String>)>,
+    jobs: usize,
+    apart: bool,
+    mut show: F,
+) -> i32 {
     let me = match exe_path() {
         Some(p) => p,
         None => {
@@ -2349,37 +2390,43 @@ fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
         return 1;
     }
     let (work_tx, work_rx) = std::sync::mpmc::channel::<usize>();
-    for i in 0..paths.len() {
+    for i in 0..runs.len() {
         let _ = work_tx.send(i);
     }
     work_tx.close();
     // (Each one's exit code and how it ended: "exit N", or the signal.)
-    let (done_tx, done_rx) = std::sync::mpmc::channel::<(usize, i32, String, String, f64)>();
-    let n = if jobs < paths.len() {
-        jobs
-    } else {
-        paths.len()
-    };
+    let (done_tx, done_rx) =
+        std::sync::mpmc::channel::<(usize, i32, String, String, String, f64)>();
+    let n = if jobs < runs.len() { jobs } else { runs.len() };
     for _ in 0..n {
         std::thread::spawn(|| {
             for i in work_rx.iter() {
                 let out = util::path_join(dir.as_str(), `${i}.out`.to_string().as_str());
+                let err = util::path_join(dir.as_str(), `${i}.err`.to_string().as_str());
                 let start = std::time::Instant::now();
                 let mut how = String::new();
                 let code = match std::fs::File::create(out.as_str()) {
                     Ok(f) => {
+                        let fe = if apart {
+                            match std::fs::File::create(err.as_str()) {
+                                Ok(e) => e,
+                                Err(_) => f,
+                            }
+                        } else {
+                            f
+                        };
                         let mut cmd = std::process::Command::new(me.as_str());
-                        cmd.arg("test").arg(paths[i].as_str());
+                        cmd.arg("test").arg(runs[i].0.as_str());
                         // (The -d switches main took out.)
                         for a in crate::dflags::args().iter() {
                             cmd.arg(a.as_str());
                         }
-                        for a in pass.iter() {
+                        for a in runs[i].1.iter() {
                             cmd.arg(a.as_str());
                         }
                         cmd.stdin(std::process::Stdio::null());
                         cmd.stdout(f);
-                        cmd.stderr(f);
+                        cmd.stderr(fe);
                         // (--timeout bounds the test programs; navi itself,
                         // building them, is killed after twice that and a
                         // minute: a hung build must not hang every path.)
@@ -2407,6 +2454,10 @@ fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
                         };
                         let mut f2 = f;
                         f2.close();
+                        if apart {
+                            let mut e2 = fe;
+                            e2.close();
+                        }
                         c
                     }
                     Err(e) => {
@@ -2418,40 +2469,36 @@ fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
                     Ok(t) => t,
                     Err(_) => String::new(),
                 };
+                let etext = if apart {
+                    std::fs::read_to_string(err.as_str()).unwrap_or(String::new())
+                } else {
+                    String::new()
+                };
                 let _ = std::fs::remove_file(out.as_str());
-                let _ = done_tx.send((i, code, text, how, start.elapsed().as_secs_f64()));
+                let _ = std::fs::remove_file(err.as_str());
+                let _ = done_tx.send((i, code, text, etext, how, start.elapsed().as_secs_f64()));
             }
         });
     }
-    let mut results: Vec<Option<(i32, String, String, f64)>> = Vec::new();
-    for _ in 0..paths.len() {
+    let mut results: Vec<Option<(i32, String, String, String, f64)>> = Vec::new();
+    for _ in 0..runs.len() {
         results.push(None);
     }
     let mut shown = 0;
     let mut code = 0;
-    for _ in 0..paths.len() {
-        let (i, c, text, how, secs) = match done_rx.recv() {
+    for _ in 0..runs.len() {
+        let (i, c, text, etext, how, secs) = match done_rx.recv() {
             Ok(r) => r,
             Err(_) => break,
         };
-        results[i] = Some((c, text, how, secs));
-        while shown < paths.len() {
-            let (c, text, how, secs) = match &results[shown] {
+        results[i] = Some((c, text, etext, how, secs));
+        while shown < runs.len() {
+            let (c, text, etext, how, secs) = match &results[shown] {
                 Some(r) => r.clone(),
                 None => break,
             };
-            let t = text.trim_end();
-            if c == 0 {
-                let last = match t.rfind('\n') {
-                    Some(k) => &t[k + 1..],
-                    None => t,
-                };
-                println(`ok   ${paths[shown]} (${last}; ${secs:.2}s)`);
-            } else {
-                if t.len() > 0 {
-                    println(t);
-                }
-                println(`FAIL ${paths[shown]} (${how}; ${secs:.2}s)`);
+            show(shown, c, text.as_str(), etext.as_str(), how.as_str(), secs);
+            if c != 0 {
                 code = 1;
             }
             shown += 1;
@@ -2465,7 +2512,14 @@ fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
 // navi test --doc: only the doctests.
 static mut DOC_ONLY: bool = false;
 
-fn test_path(path_s: &str, package: &str, filter_s: &str, bench: bool, no_run: bool) -> i32 {
+fn test_path(
+    path_s: &str,
+    package: &str,
+    filter_s: &str,
+    bench: bool,
+    no_run: bool,
+    pass: &Vec<String>,
+) -> i32 {
     let path = path_s.to_string();
     let filter = filter_s.to_string();
     let us = match units(path.as_str(), package) {
@@ -2475,7 +2529,17 @@ fn test_path(path_s: &str, package: &str, filter_s: &str, bench: bool, no_run: b
             return 1;
         }
     };
+    // A project's test programs at once (docs/build-graph.md), each in a
+    // process of its own (--part).
+    if PART < 0 && !bench && crate::graph::jobs() > 1 {
+        let n = test_parts(&us);
+        if n > 1 {
+            return test_parts_parallel(path.as_str(), &us, n, pass);
+        }
+    }
     let mut code = 0;
+    // (Each test program's number, in order: --part runs one.)
+    let mut part: i64 = 0;
     let read = crate::cache::READ.clone();
     for u in us.iter() {
         next_unit(&read);
@@ -2487,7 +2551,7 @@ fn test_path(path_s: &str, package: &str, filter_s: &str, bench: bool, no_run: b
             Some(m) => `unit tests ${util::path_join(u.rel.as_str(), m.root.as_str())}`.to_string(),
             None => u.root.clone(),
         };
-        if !DOC_ONLY {
+        if !DOC_ONLY && mine(part) {
             let c = run_harness(
                 u.specs.clone(),
                 u.name.as_str(),
@@ -2501,6 +2565,9 @@ fn test_path(path_s: &str, package: &str, filter_s: &str, bench: bool, no_run: b
             if c != 0 {
                 code = c;
             }
+        }
+        if !DOC_ONLY {
+            part += 1;
         }
         if bench {
             continue;
@@ -2517,15 +2584,21 @@ fn test_path(path_s: &str, package: &str, filter_s: &str, bench: bool, no_run: b
         // (A library's doctests, after its other tests.)
         if files.len() == 0 {
             if !m.is_bin() {
-                let c = run_doctests(*u, m, filter.as_str(), &env, no_run);
-                if c != 0 {
-                    code = c;
+                if mine(part) {
+                    let c = run_doctests(*u, m, filter.as_str(), &env, no_run);
+                    if c != 0 {
+                        code = c;
+                    }
                 }
+                part += 1;
             }
             continue;
         }
-        // The program for NAVI_BIN_EXE_name.
-        if m.is_bin() {
+        // The program for NAVI_BIN_EXE_name (cached: built once).
+        let first = part;
+        part += files.len() as i64;
+        let mine_any = PART < 0 || PART >= first && PART < part;
+        if m.is_bin() && mine_any {
             let f = &BuildFlags {
                 out: String::new(),
                 package: String::new(),
@@ -2544,7 +2617,10 @@ fn test_path(path_s: &str, package: &str, filter_s: &str, bench: bool, no_run: b
                 }
             }
         }
-        for file in files.iter() {
+        for (k, file) in files.iter().enumerate() {
+            if !mine(first + k as i64) {
+                continue;
+            }
             let stem = util::path_base(file.as_str());
             let name = crate_name(&stem[0..stem.len() - 5]);
             let mut specs: Vec<&CrateSpec> = Vec::new();
@@ -2589,13 +2665,114 @@ fn test_path(path_s: &str, package: &str, filter_s: &str, bench: bool, no_run: b
             }
         }
         if !m.is_bin() {
-            let c = run_doctests(*u, m, filter.as_str(), &env, no_run);
-            if c != 0 {
-                code = c;
+            if mine(part) {
+                let c = run_doctests(*u, m, filter.as_str(), &env, no_run);
+                if c != 0 {
+                    code = c;
+                }
             }
+            part += 1;
         }
     }
     code
+}
+
+// navi test --part N: only a path's Nth test program (-1: all).
+static mut PART: i64 = -1;
+
+// Whether test program k of a path is to be run here (--part).
+fn mine(k: i64) -> bool {
+    PART < 0 || PART == k
+}
+
+// How many test programs the units have (as test_path numbers them).
+fn test_parts(us: &Vec<&Unit>) -> i64 {
+    let mut n: i64 = 0;
+    for u in us.iter() {
+        if !DOC_ONLY {
+            n += 1;
+        }
+        let m = match u.member {
+            Some(m) => m,
+            None => continue,
+        };
+        if !DOC_ONLY {
+            n += test_files(m.dir.as_str()).len() as i64;
+        }
+        if !m.is_bin() {
+            n += 1;
+        }
+    }
+    n
+}
+
+// A path's n test programs at once (navi test path --part k), their outputs
+// shown in order as test_path's would be. First, once: the programs
+// integration tests run (NAVI_BIN_EXE_name) and the crates the programs
+// depend on (the crate tested, as a library, too).
+fn test_parts_parallel(path: &str, us: &Vec<&Unit>, n: i64, pass: &Vec<String>) -> i32 {
+    let mut jobs: Vec<&crate::graph::Job> = Vec::new();
+    let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let read = crate::cache::READ.clone();
+    for u in us.iter() {
+        next_unit(&read);
+        let mut specs = u.specs.clone();
+        if let Some(m) = u.member {
+            if !m.is_bin() {
+                // (A crate depending on it: it is planned too.)
+                let mut deps: Vec<String> = Vec::new();
+                deps.push(`${u.name}=${u.name}`.to_string());
+                specs.push(&CrateSpec {
+                    name: "navi_test_parts".to_string(),
+                    fs_root: m.dir.clone(),
+                    root: String::new(),
+                    deps,
+                    dir: m.dir.clone(),
+                });
+            }
+        }
+        split_keys(&specs);
+        crate::graph::plan(&specs, &mut jobs, &mut seen);
+    }
+    crate::graph::run(&jobs);
+    for u in us.iter() {
+        next_unit(&read);
+        if let Some(m) = u.member {
+            if m.is_bin() && !DOC_ONLY && test_files(m.dir.as_str()).len() > 0 {
+                let f = &BuildFlags {
+                    out: String::new(),
+                    package: String::new(),
+                    strip: false,
+                    obj_only: false,
+                    force: false,
+                };
+                // (Its errors are reported by the programs that need it.)
+                let _ = build_unit(*u, f);
+            }
+        }
+    }
+    let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+    for k in 0..n {
+        let mut args: Vec<String> = Vec::new();
+        args.push("--part".to_string());
+        args.push(`${k}`.to_string());
+        for a in pass.iter() {
+            args.push(a.clone());
+        }
+        runs.push((path.to_string(), args));
+    }
+    // (Each stream as it was, stdout and stderr apart: what a test program
+    // writes to stderr, its "Running" line and its build's diagnostics,
+    // comes before its results.)
+    test_children(
+        &runs,
+        crate::graph::jobs(),
+        true,
+        |_: usize, _: i32, text: &str, etext: &str, _: &str, _: f64| {
+            eprint(etext);
+            print(text);
+        },
+    )
 }
 
 // A library's doctests (docs/doc.md): one program depending on it, built

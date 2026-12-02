@@ -1,11 +1,12 @@
 //! The compiled crates in the build cache (docs/crates.md): a crate compiled
-//! alone (its object, its functions' escape summaries and how they may
-//! block) is stored under
+//! alone (its functions' escape summaries and how they may block, first,
+//! which a compile of a crate depending on it reads alone, docs/navih2.md;
+//! then its object) is stored in <key>.lib under
 //! a key made of the compiler, the target, the options and the contents of
 //! the crate's source files, and taken from there by any later build, of
 //! any program, that has the same key.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Read};
 
 use crate::{
     cache,
@@ -15,7 +16,7 @@ use crate::{
 };
 
 // The format of an entry (a different one is a miss).
-const MAGIC: &str = "navilib3";
+const MAGIC: &str = "navilib4";
 
 /// The key of crate name, whose files are under root, compiled for target
 /// on dependencies with the given keys ("name key" each, sorted): known
@@ -135,7 +136,48 @@ pub fn load(
         at: 0,
         bad: false,
     };
-    let out = decode(r)?;
+    if r.str() != MAGIC {
+        return None;
+    }
+    let n = r.u64();
+    let (sums, effects) = decode_sums(r)?;
+    if r.bad || r.at != MAGIC.len() + 16 + n as usize {
+        return None;
+    }
+    let o = decode(r)?;
+    if r.bad || r.at != r.b.len() {
+        return None;
+    }
+    cache::mark_used(p.as_str());
+    Some((o, sums, effects))
+}
+
+/// The escape summaries and how the functions may block of the crate
+/// stored under key, read without its object (the start of the file).
+pub fn load_summaries(key: &str) -> Option<(HashMap<String, Summary>, HashMap<String, String>)> {
+    let p = path(key)?;
+    let mut f = std::fs::File::open(p.as_str()).ok()?;
+    let mut head = [0u8; 32];
+    let hn = MAGIC.len() + 16;
+    f.read_exact(&mut head[..hn]).ok()?;
+    let h = &mut Reader {
+        b: head[..hn].to_vec(),
+        at: 0,
+        bad: false,
+    };
+    if h.str() != MAGIC {
+        return None;
+    }
+    let n = h.u64() as usize;
+    let mut data: Vec<u8> = Vec::new();
+    data.resize(n, 0);
+    f.read_exact(data.as_mut_slice()).ok()?;
+    let r = &mut Reader {
+        b: data,
+        at: 0,
+        bad: false,
+    };
+    let out = decode_sums(r)?;
     if r.bad || r.at != r.b.len() {
         return None;
     }
@@ -154,19 +196,34 @@ pub fn store(
         Some(p) => p,
         None => return,
     };
+    // The magic, the summaries' length and them, then the object.
+    let mut ws: Vec<u8> = Vec::new();
+    encode_sums(&mut ws, sums, effects);
     let mut w: Vec<u8> = Vec::new();
-    encode(&mut w, o, sums, effects);
-    // Written whole, then renamed: a reader sees the old entry or the new.
-    let tmp = `${p}.${std::process::id()}`.to_string();
-    if std::fs::write(tmp.as_str(), w.as_slice()).is_err() {
+    strw(&mut w, MAGIC);
+    u64w(&mut w, ws.len() as u64);
+    w.extend_from_slice(ws.as_slice());
+    encode(&mut w, o);
+    if !write_whole(p.as_str(), &w) {
         return;
-    }
-    if std::fs::rename(tmp.as_str(), p.as_str()).is_err() {
-        let _ = std::fs::remove_file(tmp.as_str());
     }
     if let Some(d) = cache::dir() {
         cache::trim(d.as_str());
     }
+}
+
+// Writes data to p whole, then renames it there: a reader sees the old
+// entry or the new.
+fn write_whole(p: &str, data: &Vec<u8>) -> bool {
+    let tmp = `${p}.${std::process::id()}`.to_string();
+    if std::fs::write(tmp.as_str(), data.as_slice()).is_err() {
+        return false;
+    }
+    if std::fs::rename(tmp.as_str(), p).is_err() {
+        let _ = std::fs::remove_file(tmp.as_str());
+        return false;
+    }
+    true
 }
 
 fn u32w(w: &mut Vec<u8>, v: u32) {
@@ -191,13 +248,7 @@ fn strw(w: &mut Vec<u8>, s: &str) {
     bytesw(w, s.as_bytes());
 }
 
-fn encode(
-    w: &mut Vec<u8>,
-    o: &Object,
-    sums: &HashMap<String, Summary>,
-    effects: &HashMap<String, String>,
-) {
-    strw(w, MAGIC);
+fn encode(w: &mut Vec<u8>, o: &Object) {
     strw(w, o.arch.as_str());
     let mut s = 0;
     while s < obj::NUM_SECTIONS {
@@ -273,6 +324,13 @@ fn encode(
         u64w(w, *size);
         u64w(w, *push);
     }
+}
+
+fn encode_sums(
+    w: &mut Vec<u8>,
+    sums: &HashMap<String, Summary>,
+    effects: &HashMap<String, String>,
+) {
     let mut ids: Vec<String> = Vec::new();
     for (d, _) in sums.iter() {
         ids.push(d.clone());
@@ -376,16 +434,7 @@ impl Reader {
     }
 }
 
-fn decode(
-    r: &mut Reader,
-) -> Option<(
-    &mut Object,
-    HashMap<String, Summary>,
-    HashMap<String, String>,
-)> {
-    if r.str() != MAGIC {
-        return None;
-    }
+fn decode(r: &mut Reader) -> Option<&mut Object> {
     let arch = r.str();
     let o = obj::new_object(arch.as_str());
     let mut s = 0;
@@ -520,9 +569,16 @@ fn decode(
         o.frames.push((off, size, push));
         i += 1;
     }
+    if r.bad {
+        return None;
+    }
+    Some(o)
+}
+
+fn decode_sums(r: &mut Reader) -> Option<(HashMap<String, Summary>, HashMap<String, String>)> {
     let mut sums: HashMap<String, Summary> = HashMap::new();
     let nsum = r.count(24);
-    i = 0;
+    let mut i = 0;
     while i < nsum {
         let d = r.str();
         let esc = r.bytes();
@@ -549,5 +605,5 @@ fn decode(
     if r.bad {
         return None;
     }
-    Some((o, sums, effects))
+    Some((sums, effects))
 }

@@ -486,6 +486,8 @@ pr ws build > /dev/null || p_fail "build the workspace"
 r=$(pr ws test)
 [ "$(echo "$r" | grep -c '1 passed, 0 failed')" = 3 ] || p_fail "test the workspace: $r"
 [ "$(echo "$r" | grep -c 'Running')" = 4 ] || p_fail "test the workspace: $r"
+# (Its test programs run at once, shown in order: docs/build-graph.md.)
+[ "$(echo "$r" | grep 'Running' | tr -s ' ' | tr '\n' '|')" = " Running unit tests app/src/main.navi| Running app/tests/cli.navi| Running unit tests crates/util/src/lib.navi| Running crates/util/tests/api.navi|" ] || p_fail "test the workspace's order: $r"
 case "$(pr ws build -p nope)" in *"no crate called nope"*) ;; *) p_fail "-p nope" ;; esac
 pr ws/crates/old build > /dev/null || p_fail "an excluded crate builds alone"
 [ -f "$pj/ws/crates/old/target/old" ] || [ -f "$pj/ws/crates/old/target/old.exe" ] || p_fail "no target of the excluded crate"
