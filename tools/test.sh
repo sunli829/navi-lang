@@ -58,7 +58,11 @@ match_diags() {
 }
 # tests/run: files of #[test] functions; navi test runs them (in parallel,
 # each file's output printed when it ends), all must pass. A hung test
-# fails after 5 minutes.
+# fails after 5 minutes. (js-wasm32's std first: tests build for it
+# themselves, several processes at once, which navi test does not see;
+# docs/build-graph.md.)
+printf 'pub fn f() {}\n' > "$tmp/wasm_std.navi"
+"$navi" build --target js-wasm32 -o "$tmp/wasm_std.wasm" "$tmp/wasm_std.navi" > /dev/null 2>&1 || true
 "$navi" test --timeout 5m tests/run/*.navi || fail=1
 # tests/ui: navi build reports exactly the annotated errors and warnings;
 # a file without ERROR annotations builds.
@@ -318,6 +322,23 @@ if [ "$g1" = "7 5 7" ] && [ "$g2" = "$g1" ] && cmp -s "$d/o1/app" "$d/o2/app" \
 	echo "ok   dependencies compiled at once"
 else
 	echo "FAIL dependencies compiled at once"; printf '%s\n' "$g1" "$g2" "$e1"; fail=1
+fi
+# navi test of two projects needing the same crate compiles it once,
+# before testing them (docs/build-graph.md step 2): its warning is printed
+# once (each project's process finds it in the cache).
+d=$tmp/graph2
+mkdir -p "$d/shared/src" "$d/p1/src" "$d/p2/src"
+printf '[package]\nname = "shared"\n' > "$d/shared/navi.toml"
+printf 'pub fn s(x: i32) -> i32 {\n    match x {\n        _ => 1,\n        0 => 2,\n    }\n}\n// %s\n' "$$-$(date +%s)" > "$d/shared/src/lib.navi"
+for p in p1 p2; do
+	printf '[package]\nname = "%s"\n\n[dependencies]\nshared = { path = "../shared" }\n' $p > "$d/$p/navi.toml"
+	printf 'pub fn f() -> i32 { shared::s(0) }\n#[test]\nfn t() { assert_eq(f(), 1); }\n' > "$d/$p/src/lib.navi"
+done
+t2=$("$navi" test -j 2 "$d/p1" "$d/p2" 2>&1)
+if [ "$(printf '%s\n' "$t2" | grep -c 'unreachable pattern')" = 1 ] && [ "$(printf '%s\n' "$t2" | grep -c '^ok')" = 2 ]; then
+	echo "ok   navi test compiles a crate two paths need once"
+else
+	echo "FAIL navi test compiles a crate two paths need once"; printf '%s\n' "$t2"; fail=1
 fi
 # Generic code instantiated by two crates for element types of different
 # sizes: the group of either has one instance, so its calls are static and
