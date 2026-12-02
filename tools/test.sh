@@ -288,6 +288,35 @@ if [ "$r1" = "42 110 100" ] && [ "$locked" = 2 ] && [ "$r2" = "42 110 100" ] && 
 else
 	echo "FAIL dependencies"; printf '%s\n' "$r1" "$locked" "$r2" "$r3" "$r4"; fail=1
 fi
+# The crates a build needs compiled each once, a and b at once
+# (docs/build-graph.md): the program is the same with -j 1, with -j 3 and
+# without a cache (built in one process); a dependency's errors read the
+# same.
+d=$tmp/graph
+mkdir -p "$d/a/src" "$d/b/src" "$d/c/src" "$d/app/src" "$d/o1" "$d/o2" "$d/o3"
+printf '[package]\nname = "a"\nversion = "1.2.3"\n' > "$d/a/navi.toml"
+printf 'pub fn a() -> i32 { std::build::package_version().len() as i32 }\n' > "$d/a/src/lib.navi"
+printf '[package]\nname = "b"\n' > "$d/b/navi.toml"
+printf 'pub fn b() -> i32 { 2 }\n' > "$d/b/src/lib.navi"
+printf '[package]\nname = "c"\n\n[dependencies]\na = { path = "../a" }\nb = { path = "../b" }\n' > "$d/c/navi.toml"
+printf 'pub fn c() -> i32 { a::a() + b::b() }\n' > "$d/c/src/lib.navi"
+printf '[package]\nname = "app"\n\n[dependencies]\nc = { path = "../c" }\na = { path = "../a" }\n' > "$d/app/navi.toml"
+printf 'fn main() { println(`${c::c()} ${a::a()} ${std::build::var("x").unwrap_or("-")}`); }\n' > "$d/app/src/main.navi"
+gb() { (cd "$d/app" && NAVI_CACHE=$1 "$navi" build --var x=7 $2 -o "$d/$3/app" 2>&1); }
+g1=$(gb "$d/cache1" "-j 1" o1 && "$d/o1/app") || true
+g2=$(gb "$d/cache2" "-j 3" o2 && "$d/o2/app") || true
+g3=$(gb off "" o3 && "$d/o3/app") || true
+libs=$(ls "$d/cache2" | grep -c '\.lib$') || true
+printf 'pub fn b() -> i32 { "2" }\n' > "$d/b/src/lib.navi"
+e1=$(gb "$d/cache3" "" o1) || true
+e2=$(gb off "" o1) || true
+if [ "$g1" = "7 5 7" ] && [ "$g2" = "$g1" ] && [ "$g3" = "$g1" ] \
+	&& cmp -s "$d/o1/app" "$d/o2/app" && cmp -s "$d/o1/app" "$d/o3/app" && [ "$libs" = 4 ] \
+	&& [ -n "$e1" ] && [ "$e1" = "$e2" ]; then
+	echo "ok   dependencies compiled at once"
+else
+	echo "FAIL dependencies compiled at once"; printf '%s\n' "$g1" "$g2" "$g3" "libs $libs" "$e1" "$e2"; fail=1
+fi
 # Generic code instantiated by two crates for element types of different
 # sizes: the group of either has one instance, so its calls are static and
 # differ; each crate's copy must keep its own symbol (it shared one, and

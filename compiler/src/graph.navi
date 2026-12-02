@@ -1,0 +1,203 @@
+//! Building as Go's go command (docs/build-graph.md): the crates a build
+//! needs that the cache has not are compiled each once, in a process of its
+//! own (navi compile-crate, as Go's compile: the compiler's state is one
+//! build's), -j at a time, each after those it depends on.
+
+use crate::{driver, resolve::CrateSpec, util};
+
+/// -j: how many things a build does at once (0: the default, what
+/// std::thread::available_parallelism says: NAVI_MAXPROCS or the CPUs).
+pub static mut JOBS: usize = 0;
+
+pub fn jobs() -> usize {
+    if JOBS > 0 {
+        return JOBS;
+    }
+    match std::thread::available_parallelism() {
+        Ok(n) => n,
+        Err(_) => 1,
+    }
+}
+
+// The threads of a compile's process (its NAVI_MAXPROCS) when k compile
+// at once: this process's shared among them (all with -j 1). (Not Go's
+// compile -c of at most 4: std is large, and compiled alone first.)
+fn compile_threads(k: usize) -> usize {
+    let p = match std::thread::available_parallelism() {
+        Ok(n) => n,
+        Err(_) => 1,
+    };
+    if k <= 1 {
+        p
+    } else if p / k > 0 {
+        p / k
+    } else {
+        1
+    }
+}
+
+/// Compiles the crates specs' last depends on whose object or export data
+/// the cache has not (split_prepare's keys), and whether it compiled any.
+/// One that fails is left for the build to compile from its source, which
+/// reports its errors as always (those depending on it are left too).
+pub fn build_deps(specs: &Vec<&CrateSpec>) -> bool {
+    if specs.len() < 2 || crate::dflags::on("checkstd") {
+        return false;
+    }
+    let mut by_name: std::collections::HashMap<String, &CrateSpec> =
+        std::collections::HashMap::new();
+    for s in specs.iter() {
+        by_name.insert(s.name.clone(), *s);
+    }
+    let top = specs[specs.len() - 1];
+    let deps_of = |n: &str| -> Vec<String> {
+        match by_name.get(&n.to_string()) {
+            Some(c) => driver::spec_deps(*c),
+            None => Vec::new(),
+        }
+    };
+    // The missing ones, each after its dependencies.
+    let mut todo: Vec<(String, String)> = Vec::new();
+    for name in driver::deps_first(top.name.as_str(), deps_of).iter() {
+        if let Some(k) = driver::split_key(name.as_str()) {
+            if !crate::libcache::exists(k.as_str()) || !crate::navih::exists(k.as_str()) {
+                todo.push((name.clone(), k));
+            }
+        }
+    }
+    if todo.len() == 0 {
+        return false;
+    }
+    let me = match driver::exe_path() {
+        Some(p) => p,
+        None => return false,
+    };
+    let dir = util::path_join(
+        std::env::temp_dir().to_str().unwrap_or("."),
+        `navi-crates-${std::process::id()}`.to_string().as_str(),
+    );
+    if std::fs::create_dir_all(dir.as_str()).is_err() {
+        return false;
+    }
+    // (0 waiting, 1 compiling, 2 done, 3 failed or left.)
+    let mut state: Vec<u8> = Vec::new();
+    let mut needs: Vec<Vec<usize>> = Vec::new();
+    for (name, _) in todo.iter() {
+        state.push(0);
+        let mut ns: Vec<usize> = Vec::new();
+        for d in deps_of(name.as_str()).iter() {
+            for (j, (m, _)) in todo.iter().enumerate() {
+                if m == d {
+                    ns.push(j);
+                }
+            }
+        }
+        needs.push(ns);
+    }
+    let (tx, rx) = std::sync::mpmc::channel::<(usize, bool, String)>();
+    let mut running = 0;
+    let mut built = false;
+    let limit = jobs();
+    loop {
+        // Those that may start (their dependencies compiled): how many
+        // compile at once now.
+        let mut ready: Vec<usize> = Vec::new();
+        for i in 0..todo.len() {
+            if state[i] != 0 {
+                continue;
+            }
+            let mut ok = true;
+            for j in needs[i].iter() {
+                if state[*j] == 3 {
+                    state[i] = 3;
+                }
+                if state[*j] != 2 {
+                    ok = false;
+                }
+            }
+            if ok && state[i] == 0 {
+                ready.push(i);
+            }
+        }
+        let at_once = if running + ready.len() < limit {
+            running + ready.len()
+        } else {
+            limit
+        };
+        for i in ready.iter() {
+            let i = *i;
+            if running >= limit {
+                break;
+            }
+            // Its specs: what it depends on (each after its own), then it.
+            let name = todo[i].0.clone();
+            let mut cs: Vec<&CrateSpec> = Vec::new();
+            for n in driver::deps_first(name.as_str(), deps_of).iter() {
+                cs.push(by_name[n]);
+            }
+            cs.push(by_name[&name]);
+            let file = util::path_join(dir.as_str(), `${i}.specs`.to_string().as_str());
+            let out = util::path_join(dir.as_str(), `${i}.out`.to_string().as_str());
+            if std::fs::write(
+                file.as_str(),
+                driver::crate_specs_text(&cs, todo[i].1.as_str()).as_bytes(),
+            )
+            .is_err()
+            {
+                state[i] = 3;
+                continue;
+            }
+            state[i] = 1;
+            running += 1;
+            let me = me.clone();
+            let threads = compile_threads(at_once);
+            std::thread::spawn(|| {
+                let (ok, text) = compile(me.as_str(), file.as_str(), out.as_str(), threads);
+                let _ = tx.send((i, ok, text));
+            });
+        }
+        if running == 0 {
+            break;
+        }
+        let (i, ok, text) = match rx.recv() {
+            Ok(x) => x,
+            Err(_) => break,
+        };
+        running -= 1;
+        if ok {
+            state[i] = 2;
+            built = true;
+            // (Its warnings.)
+            if text.len() > 0 {
+                eprint(text);
+            }
+        } else {
+            state[i] = 3;
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir.as_str());
+    built
+}
+
+// navi compile-crate file, its output (stdout and stderr) in out; whether
+// it compiled, and the output.
+fn compile(me: &str, file: &str, out: &str, threads: usize) -> (bool, String) {
+    let f = match std::fs::File::create(out) {
+        Ok(f) => f,
+        Err(_) => return (false, String::new()),
+    };
+    let mut cmd = std::process::Command::new(me);
+    cmd.arg("compile-crate").arg(file);
+    for a in crate::dflags::args().iter() {
+        cmd.arg(a.as_str());
+    }
+    cmd.env("NAVI_MAXPROCS", `${threads}`.to_string().as_str());
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(f);
+    cmd.stderr(f);
+    let ok = match cmd.status() {
+        Ok(s) => s.success(),
+        Err(_) => false,
+    };
+    (ok, std::fs::read_to_string(out).unwrap_or(String::new()))
+}
