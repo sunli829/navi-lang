@@ -147,3 +147,7 @@ thread 1 [running]:
 ## 源文件的路径（2026-12-01，用户选了 Rust 的做法）
 
 程序里出现的源文件路径（panic 的位置、`#[track_caller]` 的位置、调用栈、行号表）照 Cargo：项目里的文件写成相对项目（workspace）根目录的路径（`src/main.navi`、`member/src/lib.navi`），项目外的依赖写成 `crate名/...`，std 照旧是 `std/src/...`；二进制里不带构建机器的目录。只改写进程序的路径（`util::display_path`，在 `units` 里按项目根目录和各 crate 的目录设置），编译期报错、LSP、fmt 仍用文件的实际路径。DWARF 的编译目录（comp_dir）是项目根目录，调试器据此找到源文件（同 Rust：不加 `-s` 时这是二进制里唯一的本机目录）；单独编译的一个文件照旧用命令行给的路径。测试：`tests/run/traceback.navi` 的 `project_paths_relative`（panic 位置是 `src/main.navi`，`-s` 的二进制里没有项目目录）。
+
+## 段错误（2026-12-02，照 Go）
+
+访问不该访问的内存（SIGSEGV、SIGBUS）、x86 的 `INT_MIN / -1`（SIGFPE），Windows 上 navi 代码里的访问违例、非法指令、整数除零或溢出异常（向量化异常处理，只管程序自己代码里的，C 代码的留给它自己的处理），都打印 `fatal error: unexpected signal (...)`、出错地址和 pc、出错线程的调用栈（从出错的函数起；`NAVI_TRACEBACK=all` 时还有其他线程），然后以 2 退出（同 Go）。原来进程被信号杀掉，什么也看不到（如 CI 上 `c_callback` 那次 SIGSEGV）。处理函数是 `extern "C" fn`（`rt::signal`），经 C 回调的入口跑在出错线程的回调 G 上；Unix 的处理函数在每个 M 自己的信号栈上（`sigaltstack`），每个 M 启动时就建好回调 G。各系统的 `sigaction`、`stack_t`、`siginfo`、`ucontext` 布局分别写出（Android 的 bionic 的 `sigaction` 在运行时由 `dlsym` 认出）。已知的限制：回调入口要拿运行时的锁，运行时持锁时出错会卡住而不是打印（Go 的处理函数和调度器无关）。测试：`tests/run/fatal.navi` 的 `fault`、`fault_on_thread`。

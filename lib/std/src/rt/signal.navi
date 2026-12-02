@@ -1,0 +1,244 @@
+//! Faults (as Go's): a program that touches memory it may not (SIGSEGV,
+//! SIGBUS), or divides wrongly (SIGFPE: x86's INT_MIN / -1), or on Windows
+//! raises such an exception in navi code, prints where and the call stacks
+//! (docs/traceback.md) and exits with status 2.
+//!
+//! The handler is an `extern "C" fn`: C's callback entry runs it on its
+//! thread's callback G (whose stack navi code may use), set up for every M
+//! when it starts. Unix handlers run on a signal stack of the M's own
+//! (sigaltstack), a fault from a bad stack too. (The entry takes the
+//! runtime's lock: a fault while it is held would wait; Go's handler runs
+//! apart from its scheduler.)
+
+use crate::rt::{native, sched, traceback};
+
+#[cfg(not(target_os = "windows"))]
+extern "C" {
+    fn sigaction(sig: i32, act: *const u8, old: *mut u8) -> i32;
+    fn sigaltstack(ss: *const u8, old: *mut u8) -> i32;
+    #[link_name = "calloc"]
+    fn c_calloc(n: usize, size: usize) -> *mut u8;
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    #[link_name = "dlsym"]
+    fn c_dlsym(handle: *const u8, name: *const u8) -> *const u8;
+}
+
+#[cfg(target_os = "windows")]
+extern "C" {
+    fn AddVectoredExceptionHandler(first: u32, handler: extern "C" fn(*const u8) -> i32) -> usize;
+}
+
+// Set once a fault is being reported: a fault while reporting exits.
+static mut REPORTING: usize = 0;
+
+#[cfg(not(target_os = "windows"))]
+const SIGFPE: i32 = 8;
+#[cfg(not(target_os = "windows"))]
+const SIGSEGV: i32 = 11;
+#[cfg(target_os = "macos")]
+const SIGBUS: i32 = 10;
+#[cfg(target_os = "linux")]
+const SIGBUS: i32 = 7;
+#[cfg(target_os = "macos")]
+const SA_SIGINFO: u32 = 0x40;
+#[cfg(target_os = "macos")]
+const SA_ONSTACK: u32 = 1;
+#[cfg(target_os = "linux")]
+const SA_SIGINFO: u32 = 4;
+#[cfg(target_os = "linux")]
+const SA_ONSTACK: u32 = 0x08000000;
+// The signal stack of each M.
+#[cfg(not(target_os = "windows"))]
+const SIG_STACK: usize = 65536;
+
+/// The handlers, once (at start, on the main thread).
+#[cfg(not(target_os = "windows"))]
+pub fn install() {
+    let h: extern "C" fn(i32, *const u8, *const u8) = on_signal;
+    let act = unsafe { c_calloc(1, 256) } as usize;
+    sigaction_struct(act, h as usize);
+    for s in [SIGSEGV, SIGBUS, SIGFPE].iter() {
+        unsafe {
+            sigaction(*s, act as *const u8, 0 as *mut u8);
+        }
+    }
+}
+
+// struct sigaction: macOS's handler, then the mask (4 bytes) and the flags.
+#[cfg(target_os = "macos")]
+fn sigaction_struct(act: usize, h: usize) {
+    unsafe {
+        *(act as *mut usize) = h;
+        *((act + 12) as *mut u32) = SA_SIGINFO | SA_ONSTACK;
+    }
+}
+
+// Linux: glibc's (and musl's) handler, the mask (128 bytes), the flags;
+// bionic's (Android) the flags first, then the handler.
+#[cfg(target_os = "linux")]
+fn sigaction_struct(act: usize, h: usize) {
+    let bionic =
+        unsafe { c_dlsym(0 as *const u8, b"__system_property_get\0".as_ptr()) } as usize != 0;
+    unsafe {
+        if bionic {
+            *(act as *mut u32) = SA_SIGINFO | SA_ONSTACK;
+            *((act + 8) as *mut usize) = h;
+        } else {
+            *(act as *mut usize) = h;
+            *((act + 136) as *mut u32) = SA_SIGINFO | SA_ONSTACK;
+        }
+    }
+}
+
+/// The running M's signal stack and its callback G (the handler's), when
+/// it starts.
+#[cfg(not(target_os = "windows"))]
+pub fn thread_start() {
+    sched::ensure_cb();
+    let ss = unsafe { c_calloc(1, 32) } as usize;
+    let base = unsafe { c_calloc(1, SIG_STACK) } as usize;
+    stack_t(ss, base);
+    unsafe {
+        sigaltstack(ss as *const u8, 0 as *mut u8);
+    }
+}
+
+// stack_t: macOS's base, size, flags; Linux's base, flags, size.
+#[cfg(target_os = "macos")]
+fn stack_t(ss: usize, base: usize) {
+    unsafe {
+        *(ss as *mut usize) = base;
+        *((ss + 8) as *mut usize) = SIG_STACK;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stack_t(ss: usize, base: usize) {
+    unsafe {
+        *(ss as *mut usize) = base;
+        *((ss + 16) as *mut usize) = SIG_STACK;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+extern "C" fn on_signal(sig: i32, info: *const u8, ctx: *const u8) {
+    let (pc, fp) = context(ctx as usize);
+    let addr = fault_address(info as usize);
+    let what = if sig == SIGSEGV {
+        "SIGSEGV: segmentation violation"
+    } else if sig == SIGBUS {
+        "SIGBUS: bus error"
+    } else {
+        "SIGFPE: floating-point exception"
+    };
+    report(what, addr, pc, fp);
+}
+
+// siginfo_t's si_addr: at 24 on macOS, at 16 on Linux.
+#[cfg(target_os = "macos")]
+fn fault_address(info: usize) -> usize {
+    unsafe { *((info + 24) as *const usize) }
+}
+
+#[cfg(target_os = "linux")]
+fn fault_address(info: usize) -> usize {
+    unsafe { *((info + 16) as *const usize) }
+}
+
+// The interrupted pc and frame pointer, from the ucontext (macOS: its
+// mcontext pointer at 48; there the thread state after the exception
+// state, 16 bytes).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn context(ctx: usize) -> (usize, usize) {
+    let mc = unsafe { *((ctx + 48) as *const usize) };
+    unsafe { (*((mc + 272) as *const usize), *((mc + 248) as *const usize)) }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn context(ctx: usize) -> (usize, usize) {
+    let mc = unsafe { *((ctx + 48) as *const usize) };
+    unsafe { (*((mc + 144) as *const usize), *((mc + 64) as *const usize)) }
+}
+
+// Linux x86-64: gregs at 40 (REG_RBP 10, REG_RIP 16).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn context(ctx: usize) -> (usize, usize) {
+    unsafe {
+        (
+            *((ctx + 168) as *const usize),
+            *((ctx + 120) as *const usize),
+        )
+    }
+}
+
+// Linux arm64: the mcontext at 176 (fault_address, regs[31], sp, pc).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn context(ctx: usize) -> (usize, usize) {
+    unsafe {
+        (
+            *((ctx + 440) as *const usize),
+            *((ctx + 416) as *const usize),
+        )
+    }
+}
+
+/// The handler, once (at start).
+#[cfg(target_os = "windows")]
+pub fn install() {
+    unsafe {
+        AddVectoredExceptionHandler(1, on_exception);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn thread_start() {
+    sched::ensure_cb();
+}
+
+// An exception in navi code (as Go's: others are left to their handlers,
+// C code's own): EXCEPTION_POINTERS' record (the code at 0, the address of
+// an access at 40) and context (Rbp at 0xa0, Rip at 0xf8).
+#[cfg(target_os = "windows")]
+extern "C" fn on_exception(ptrs: *const u8) -> i32 {
+    let rec = unsafe { *(ptrs as *const usize) };
+    let ctx = unsafe { *((ptrs as usize + 8) as *const usize) };
+    let code = unsafe { *(rec as *const u32) };
+    let what = match code {
+        0xc0000005 => "EXCEPTION_ACCESS_VIOLATION",
+        0xc000001d => "EXCEPTION_ILLEGAL_INSTRUCTION",
+        0xc0000094 => "EXCEPTION_INT_DIVIDE_BY_ZERO",
+        0xc0000095 => "EXCEPTION_INT_OVERFLOW",
+        _ => return 0,
+    };
+    let pc = unsafe { *((ctx + 0xf8) as *const usize) };
+    if traceback::func_of(pc + 1).is_none() {
+        return 0;
+    }
+    let addr = if code == 0xc0000005 {
+        unsafe { *((rec + 40) as *const usize) }
+    } else {
+        0
+    };
+    report(what, addr, pc, unsafe { *((ctx + 0xa0) as *const usize) });
+    0
+}
+
+// The report, then exit 2 (C's: a flush of the standard output could wait
+// for what the fault stopped).
+fn report(what: &str, addr: usize, pc: usize, fp: usize) {
+    if !crate::rt::atomic_cas(unsafe { &mut REPORTING as *mut usize }, 0, 1) {
+        native::c_exit_now(2);
+    }
+    native::err_put("fatal error: unexpected signal (", false);
+    native::err_put(what, false);
+    native::err_put(")\n[address ", false);
+    native::err_num(addr as u64, true, false);
+    native::err_put(", pc ", false);
+    native::err_num(pc as u64, true, false);
+    native::err_put("]\n", false);
+    traceback::at_fault(pc, fp, sched::faulting_g());
+    native::c_exit_now(2);
+}
