@@ -5351,3 +5351,160 @@ pub fn start_the_world() {
     }
     crate::rt::atomic_store(&mut STW as *mut usize, 0);
 }
+
+// --- Debugging: stack words referring to an object (gc::debug_retainers) ---
+
+fn dref(indent: usize, g: *mut G, a: usize, what: &str, pc: usize) {
+    // (Not the diagnosis's own frames.)
+    if pc != 0 {
+        if let Some((f, _)) = crate::rt::traceback::func_of(pc) {
+            let name = crate::rt::traceback::func_name(f);
+            if name.starts_with("std::rt::gc::retainers")
+                || name.starts_with("std::rt::gc::debug_retainers")
+                || name.starts_with("std::gc::debug_retainers")
+                || name.starts_with("std::rt::sched::debug_stack_refs")
+                || name.starts_with("std::rt::sched::dref")
+            {
+                return;
+            }
+        }
+    }
+    let mut i = 0;
+    while i < indent {
+        crate::rt::native::err_put("  ", true);
+        i += 1;
+    }
+    crate::rt::native::err_put("thread ", true);
+    unsafe {
+        crate::rt::native::err_num((*g).tid, false, true);
+    }
+    crate::rt::native::err_put(" stack word ", true);
+    crate::rt::native::err_num(a as u64, true, true);
+    crate::rt::native::err_put(": ", true);
+    crate::rt::native::err_put(what, true);
+    if pc != 0 {
+        crate::rt::native::err_put(" of ", true);
+        match crate::rt::traceback::func_of(pc) {
+            Some((f, _)) => crate::rt::native::err_put(crate::rt::traceback::func_name(f), true),
+            None => crate::rt::native::err_num(pc as u64, true, true),
+        }
+    }
+    crate::rt::native::err_put("\n", true);
+}
+
+// Words of [from, to) in [lo, hi), each reported as what.
+fn dref_range(
+    indent: usize,
+    g: *mut G,
+    from: usize,
+    to: usize,
+    lo: usize,
+    hi: usize,
+    what: &str,
+    pc: usize,
+) {
+    let mut a = from;
+    while a + 8 <= to {
+        let w = unsafe { *(a as *const usize) };
+        if w >= lo && w < hi {
+            dref(indent, g, a, what, pc);
+        }
+        a += 8;
+    }
+}
+
+/// The words of the threads' stacks in [lo, hi), with how the collector
+/// takes each (as scan_stack_into walks a stack): a frame scanned whole
+/// (the runtime's, or one without a map), a map's pointer slot, a slot the
+/// map says is no pointer, the outgoing area or the area every word of
+/// which counts (both scanned conservatively), or the rest of the stack.
+pub fn debug_stack_refs(lo: usize, hi: usize, indent: usize) {
+    let me = current();
+    let mut g = ALL as *mut G;
+    while g as usize != 0 {
+        unsafe {
+            if (*g).status != DEAD && !(*g).is_g0 {
+                let (sp, fp0, top_hi) = if g as usize == me as usize {
+                    let f = crate::rt::frame_address() as usize;
+                    (f, f, (*g).stack_hi)
+                } else {
+                    (
+                        (*g).sp,
+                        if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp },
+                        (*g).stack_hi,
+                    )
+                };
+                let mut top = sp;
+                let mut fp = fp0;
+                let mut pc = 0usize;
+                while fp >= top && fp < top_hi {
+                    let prev = *(fp as *const usize);
+                    let ret = *((fp + 8) as *const usize);
+                    let (m, _) = if pc == 0 { (0, 0) } else { find_map(pc) };
+                    let flags = if m == 0 {
+                        3
+                    } else {
+                        *((m + 8) as *const usize)
+                    };
+                    if flags & 3 != 0 {
+                        dref_range(indent, g, top, fp, lo, hi, "whole frame (conservative)", pc);
+                    } else {
+                        let frame = *(m as *const usize);
+                        let any = *((m + 16) as *const usize);
+                        let fsp = fp - frame;
+                        if top < fsp {
+                            dref_range(
+                                indent,
+                                g,
+                                top,
+                                fsp,
+                                lo,
+                                hi,
+                                "outgoing area below the frame (conservative)",
+                                pc,
+                            );
+                        }
+                        dref_range(
+                            indent,
+                            g,
+                            fsp,
+                            fsp + 8 * any,
+                            lo,
+                            hi,
+                            "any-word area (conservative)",
+                            pc,
+                        );
+                        let mut w = any;
+                        while w < frame / 8 {
+                            let i = w - any;
+                            let bits = *((m + 32 + 8 * (i / 64)) as *const usize);
+                            let what = if (bits >> (i % 64) as u32) & 1 != 0 {
+                                "pointer slot by the map (live for the whole frame)"
+                            } else {
+                                "slot the map says holds no pointer"
+                            };
+                            dref_range(indent, g, fsp + 8 * w, fsp + 8 * w + 8, lo, hi, what, pc);
+                            w += 1;
+                        }
+                    }
+                    top = fp + 16;
+                    fp = prev;
+                    pc = ret;
+                }
+                dref_range(
+                    indent,
+                    g,
+                    top,
+                    top_hi,
+                    lo,
+                    hi,
+                    "rest of the stack (conservative)",
+                    0,
+                );
+                let r = &(*g).regs as *const [usize; 10] as usize;
+                dref_range(indent, g, r, r + 80, lo, hi, "saved register", 0);
+            }
+            g = (*g).all_next;
+        }
+    }
+}
