@@ -1149,8 +1149,6 @@ fn force_gc(now: u64) {
 
 /// The first function of every spawned G (called by the start routine).
 pub fn gmain() -> ! {
-    // (The M's callback G, for a fault's report: crate::rt::signal.)
-    ensure_cb();
     let g = current();
     let f = unsafe { (*g).entry };
     f();
@@ -2268,6 +2266,12 @@ struct M {
     // The G that runs the next callback from C on this OS thread.
     cb: *mut G,
     next: *mut M,
+    // The G a fault's handler runs as (crate::rt::signal; as Go's
+    // gsignal): a record and a stack in C memory (the collector knows
+    // neither; the handler allocates nothing and exits), the stack the
+    // M's signal stack too (sigaltstack). The C entry of the handler
+    // switches to it (backend c_callback).
+    gsignal: usize,
     // A span per size class and noscan for allocation without the runtime
     // lock (see gc::alloc_mt).
     cache: [usize; 64],
@@ -2420,6 +2424,7 @@ fn init_ms(main: *mut G) {
         (*main).c_stack = ((*g0).sp - 256) & !15;
     }
     new_note(m);
+    new_gsignal(m);
     tls_init();
     tls_set(m);
     MS = m as usize;
@@ -3769,6 +3774,7 @@ fn start_m() {
     let m = unsafe { calloc(1, crate::intrinsics::size_of::<M>()) } as *mut M;
     let g0 = unsafe { calloc(1, crate::intrinsics::size_of::<G>()) } as *mut G;
     new_note(m);
+    new_gsignal(m);
     unsafe {
         (*g0).is_g0 = true;
         (*g0).status = RUNNING;
@@ -3807,28 +3813,32 @@ fn fault_handling() {
 #[cfg(target_os = "js")]
 fn fault_handling() {}
 
-/// The running M's callback G, made now if it has none (the fault
-/// handler's: crate::rt::signal).
-pub fn ensure_cb() {
-    // (js-wasm32 has no callbacks from C.)
-    if cfg_js() {
-        return;
+/// The size of the stack a fault's handler runs on (above the red zone
+/// prologues keep: what it calls needs a few kilobytes).
+pub const SIG_STACK: usize = 131072;
+
+// m's gsignal: in C memory (scheduler records may not allocate).
+fn new_gsignal(m: *mut M) {
+    let g = unsafe { calloc(1, crate::intrinsics::size_of::<G>()) } as *mut G;
+    let lo = unsafe { calloc(1, SIG_STACK) } as usize;
+    unsafe {
+        (*g).stack_lo = lo;
+        (*g).stack_hi = lo + SIG_STACK;
+        (*g).guard = lo + RED_ZONE;
+        (*g).cb_stack = (lo + SIG_STACK - 64) & !15;
+        (*g).status = RUNNING;
+        (*g).m = m as usize;
+        (*m).gsignal = g as usize;
     }
+}
+
+/// The running M's signal stack (its base and size), for sigaltstack.
+pub fn signal_stack() -> (usize, usize) {
     let g = current();
     unsafe {
-        // (Not on a scheduler record, whose start runs gmain too: it may
-        // not allocate.)
-        if (*g).is_g0 {
-            return;
-        }
         let m = (*g).m as *mut M;
-        if m as usize != 0 && (*m).cb as usize == 0 {
-            lock();
-            if (*m).cb as usize == 0 {
-                (*m).cb = new_cb_g();
-            }
-            unlock();
-        }
+        let s = (*m).gsignal as *mut G;
+        ((*s).stack_lo, SIG_STACK)
     }
 }
 
@@ -3852,9 +3862,13 @@ fn cfg_js() -> bool {
     false
 }
 
-/// In a fault's handler (on the callback G): the G the fault interrupted.
+/// In a fault's handler (as the M's gsignal): the G the fault
+/// interrupted, the M's.
 pub fn faulting_g() -> usize {
-    unsafe { (*current()).cb_prev as usize }
+    unsafe {
+        let m = (*current()).m as *mut M;
+        (*m).cur as usize
+    }
 }
 
 /// Starts the network poller's thread: an M outside the list of Ms (it
@@ -3872,6 +3886,7 @@ pub fn start_poller() {
     let m = unsafe { calloc(1, crate::intrinsics::size_of::<M>()) } as *mut M;
     let g0 = unsafe { calloc(1, crate::intrinsics::size_of::<G>()) } as *mut G;
     new_note(m);
+    new_gsignal(m);
     unsafe {
         (*g0).is_g0 = true;
         (*g0).status = RUNNING;
@@ -3968,6 +3983,7 @@ fn start_sysmon() {
     let m = unsafe { calloc(1, crate::intrinsics::size_of::<M>()) } as *mut M;
     let g0 = unsafe { calloc(1, crate::intrinsics::size_of::<G>()) } as *mut G;
     new_note(m);
+    new_gsignal(m);
     unsafe {
         (*g0).is_g0 = true;
         (*g0).status = RUNNING;
