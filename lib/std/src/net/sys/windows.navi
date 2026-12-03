@@ -371,24 +371,24 @@ pub fn earliest(a: u64, b: u64) -> u64 {
 
 // --- Ops ---------------------------------------------------------------------
 
-fn ov(op: usize) -> *mut u8 {
-    op as *mut u8
+fn ov(op: *mut u8) -> *mut u8 {
+    op
 }
 
-fn u32_at(op: usize, off: usize) -> *mut u32 {
-    (op + off) as *mut u32
+fn u32_at(op: *mut u8, off: usize) -> *mut u32 {
+    unsafe { op.byte_add(off) as *mut u32 }
 }
 
 // Points op's WSABUF at the first n bytes of its data.
-fn set_buf(op: usize, n: usize) {
-    set_buf_at(op, op + OP_DATA, n);
+fn set_buf(op: *mut u8, n: usize) {
+    set_buf_at(op, crate::ptr::untraced(op) + OP_DATA, n);
 }
 
 // op's WSABUF: n bytes at p.
-fn set_buf_at(op: usize, p: usize, n: usize) {
+fn set_buf_at(op: *mut u8, p: usize, n: usize) {
     unsafe {
-        *((op + OP_BUF) as *mut u32) = n as u32;
-        *((op + OP_BUF + 8) as *mut usize) = p;
+        *(op.byte_add(OP_BUF) as *mut u32) = n as u32;
+        *(op.byte_add(OP_BUF + 8) as *mut usize) = p;
     }
 }
 
@@ -401,22 +401,22 @@ fn on_stack(p: usize) -> bool {
 }
 
 // The address in op (as a 28-byte sockaddr).
-fn op_addr(op: usize) -> SocketAddr {
+fn op_addr(op: *mut u8) -> SocketAddr {
     let mut b = [0u8; 28];
     let mut i = 0;
     while i < 28 {
-        b[i] = unsafe { *((op + OP_ADDR + i) as *const u8) };
+        b[i] = unsafe { *(op.byte_add(OP_ADDR + i) as *const u8) };
         i += 1;
     }
     decode(&b)
 }
 
-fn op_set_addr(op: usize, a: &SocketAddr) -> i32 {
+fn op_set_addr(op: *mut u8, a: &SocketAddr) -> i32 {
     let (b, n) = encode(a);
     let mut i = 0;
     while i < 28 {
         unsafe {
-            *((op + OP_ADDR + i) as *mut u8) = b[i];
+            *(op.byte_add(OP_ADDR + i) as *mut u8) = b[i];
         }
         i += 1;
     }
@@ -443,7 +443,7 @@ impl Socket {
     // (a completion comes either way, as the socket does not skip it), else
     // its WSAGetLastError (saved for the G by the issuing call): pending
     // (a completion comes) or failed (none). The bytes moved.
-    fn finish(&self, op: usize, err: i32, dl: u64) -> io::Result<usize> {
+    fn finish(&self, op: *mut u8, err: i32, dl: u64) -> io::Result<usize> {
         if err != 0 {
             let e = err;
             if e != WSA_IO_PENDING {
@@ -460,7 +460,7 @@ impl Socket {
         // a success stands even if the socket was closed since.
         let status = unsafe { *(op as *const u64) } as u32;
         if status == 0 {
-            return Ok(unsafe { *((op + 8) as *const u64) } as usize);
+            return Ok(unsafe { *(op.byte_add(8) as *const u64) } as usize);
         }
         if self.is_closed() {
             return Err(closed());
@@ -520,7 +520,7 @@ impl Socket {
             if AcceptEx(
                 h(self.fd),
                 h(s.fd),
-                (op + OP_DATA) as *mut u8,
+                op.byte_add(OP_DATA) as *mut u8,
                 0,
                 44,
                 44,
@@ -583,7 +583,7 @@ impl Socket {
         let len = op_set_addr(op, a);
         let err = if cx(
             h(self.fd),
-            (op + OP_ADDR) as *const u8,
+            unsafe { op.byte_add(OP_ADDR) as *const u8 },
             len,
             0 as *const u8,
             0,
@@ -662,7 +662,7 @@ impl Socket {
         if buf.len() == 0 {
             return Ok(0);
         }
-        let direct = !on_stack(crate::rt::slice_ptr(buf) as usize);
+        let direct = !on_stack(crate::ptr::untraced(crate::rt::slice_ptr(buf)));
         let want = if direct {
             if buf.len() < MAX_IO {
                 buf.len()
@@ -676,14 +676,14 @@ impl Socket {
         };
         let op = self.take_op(true);
         if direct {
-            set_buf_at(op, crate::rt::slice_ptr(buf) as usize, want);
+            set_buf_at(op, crate::ptr::untraced(crate::rt::slice_ptr(buf)), want);
         } else {
             set_buf(op, want);
         }
         let err = unsafe {
             if WSARecv(
                 h(self.fd),
-                (op + OP_BUF) as *mut u8,
+                op.byte_add(OP_BUF) as *mut u8,
                 1,
                 u32_at(op, OP_BYTES),
                 u32_at(op, OP_FLAGS),
@@ -696,7 +696,11 @@ impl Socket {
                 crate::rt::sched::last_error() as i32
             }
         };
-        let n = self.truncated(self.finish(op, err, dl), want)?;
+        let r = self.finish(op, err, dl);
+        // (The Op has buf's address as an integer: buf is kept alive until
+        // the operation is over, as Go's runtime.KeepAlive.)
+        crate::hint::black_box(&*buf);
+        let n = self.truncated(r, want)?;
         if !direct {
             copy_out(op, buf, n);
         }
@@ -719,7 +723,7 @@ impl Socket {
         }
         let dl = self.op_deadline(true)?;
         let op = self.take_op(false);
-        if on_stack(crate::rt::slice_ptr(buf) as usize) {
+        if on_stack(crate::ptr::untraced(crate::rt::slice_ptr(buf))) {
             fill(op, buf);
         } else {
             let n = if buf.len() < MAX_IO {
@@ -727,12 +731,12 @@ impl Socket {
             } else {
                 MAX_IO
             };
-            set_buf_at(op, crate::rt::slice_ptr(buf) as usize, n);
+            set_buf_at(op, crate::ptr::untraced(crate::rt::slice_ptr(buf)), n);
         }
         let err = unsafe {
             if WSASend(
                 h(self.fd),
-                (op + OP_BUF) as *mut u8,
+                op.byte_add(OP_BUF) as *mut u8,
                 1,
                 u32_at(op, OP_BYTES),
                 0,
@@ -745,7 +749,10 @@ impl Socket {
                 crate::rt::sched::last_error() as i32
             }
         };
-        let n = self.finish(op, err, dl)?;
+        let r = self.finish(op, err, dl);
+        // (As read's: buf kept alive until the operation is over.)
+        crate::hint::black_box(buf);
+        let n = r?;
         self.put_op(false, op);
         Ok(n)
     }
@@ -759,17 +766,17 @@ impl Socket {
         let op = self.take_op(true);
         set_buf(op, want);
         unsafe {
-            *((op + OP_ADDRLEN) as *mut i32) = 28;
+            *(op.byte_add(OP_ADDRLEN) as *mut i32) = 28;
         }
         let err = unsafe {
             if WSARecvFrom(
                 h(self.fd),
-                (op + OP_BUF) as *mut u8,
+                op.byte_add(OP_BUF) as *mut u8,
                 1,
                 u32_at(op, OP_BYTES),
                 u32_at(op, OP_FLAGS),
-                (op + OP_ADDR) as *mut u8,
-                (op + OP_ADDRLEN) as *mut i32,
+                op.byte_add(OP_ADDR) as *mut u8,
+                op.byte_add(OP_ADDRLEN) as *mut i32,
                 ov(op),
                 0 as *const u8,
             ) == 0
@@ -797,11 +804,11 @@ impl Socket {
         let err = unsafe {
             if WSASendTo(
                 h(self.fd),
-                (op + OP_BUF) as *mut u8,
+                op.byte_add(OP_BUF) as *mut u8,
                 1,
                 u32_at(op, OP_BYTES),
                 0,
-                (op + OP_ADDR) as *const u8,
+                op.byte_add(OP_ADDR) as *const u8,
                 len,
                 ov(op),
                 0 as *const u8,
@@ -905,16 +912,16 @@ impl Socket {
 
     // The kept Op for reads (or writes), or a new one. One whose operation
     // failed is not put back (the next takes a new one).
-    fn take_op(&self, read: bool) -> usize {
+    fn take_op(&self, read: bool) -> *mut u8 {
         let lk = &self.oplk as *const usize as *mut usize;
         let slot = (if read { &self.rop } else { &self.wop }) as *const *mut u8 as *mut *mut u8;
         crate::rt::sched::obj_lock(lk);
-        let op = unsafe { *slot } as usize;
+        let op = unsafe { *slot };
         unsafe {
             *slot = 0 as *mut u8;
         }
         crate::rt::sched::obj_unlock(lk);
-        if op == 0 {
+        if op.is_null() {
             netpoll::op_new(CHUNK)
         } else {
             netpoll::op_reuse(op)
@@ -923,13 +930,13 @@ impl Socket {
 
     // Keeps op (finished) for the next read (or write), if none is kept.
     // The store is through a pointer to a pointer: with the write barrier.
-    fn put_op(&self, read: bool, op: usize) {
+    fn put_op(&self, read: bool, op: *mut u8) {
         let lk = &self.oplk as *const usize as *mut usize;
         let slot = (if read { &self.rop } else { &self.wop }) as *const *mut u8 as *mut *mut u8;
         crate::rt::sched::obj_lock(lk);
         unsafe {
-            if (*slot) as usize == 0 {
-                *slot = op as *mut u8;
+            if crate::ptr::untraced((*slot)) == 0 {
+                *slot = op;
             }
         }
         crate::rt::sched::obj_unlock(lk);
@@ -949,18 +956,22 @@ impl Socket {
 }
 
 // Copies the first n bytes of op's data into buf.
-fn copy_out(op: usize, buf: &mut [u8], n: usize) {
+fn copy_out(op: *mut u8, buf: &mut [u8], n: usize) {
     crate::rt::copy::<u8>(
-        (op + OP_DATA) as *const u8,
+        unsafe { op.byte_add(OP_DATA) as *const u8 },
         crate::rt::slice_ptr(buf) as *mut u8,
         n,
     );
 }
 
 // Puts the first CHUNK bytes (at most) of buf into op, to send.
-fn fill(op: usize, buf: &[u8]) {
+fn fill(op: *mut u8, buf: &[u8]) {
     let n = if buf.len() < CHUNK { buf.len() } else { CHUNK };
-    crate::rt::copy::<u8>(crate::rt::slice_ptr(buf), (op + OP_DATA) as *mut u8, n);
+    crate::rt::copy::<u8>(
+        crate::rt::slice_ptr(buf),
+        unsafe { op.byte_add(OP_DATA) as *mut u8 },
+        n,
+    );
     set_buf(op, n);
 }
 
