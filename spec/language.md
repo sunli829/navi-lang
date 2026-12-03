@@ -563,6 +563,7 @@ let s: String = p.to_string();
 | `#[derive_macro(Name, attrs = [ns, ...])]` | 把库 crate 里的一个 `pub fn(&std::macros::TypeInfo) -> Result<Code, Error>` 定义成派生宏 `Name`，`attrs` 是它接受的字段和类型属性（docs/derive.md）；结构体、枚举、变体、字段上编译器不认识的属性必须有某个派生接受，否则报错 |
 | `#[test]`、`#[bench]` | 只有 `navi test` / `navi bench` 才会编译；`navi test` 运行测试时设置环境变量 `NAVI` 为 navi 自身的路径（同 Cargo 的 `CARGO`），测试可以用它编译程序 |
 | `#[should_panic]`、`#[should_panic(expected = "...")]` | 测试必须 panic（同 Rust），给了 `expected` 时 panic 信息必须包含它 |
+| `#[ignore]`、`#[ignore = "原因"]` | 测试默认不运行，打印 `ignored 名字`（有原因时跟在后面），汇总里计数（同 Rust）；`navi test -- --ignored` 只运行被忽略的，`-- --include-ignored` 全部运行 |
 | `#[cfg(...)]`、`#![cfg(...)]` | 条件编译 |
 | `#[inline]`、`#[inline(never)]`、`#[cold]` | 内联提示 |
 | `#[track_caller]` | 隐式传入调用位置 |

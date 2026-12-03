@@ -396,14 +396,18 @@ printf 'mod net;\nuse std::log::{self, LevelFilter, Log, Metadata, Record};\nstr
 printf 'pub fn go() { std::log::info("b"); }\n' > "$d/src/net/mod.navi"
 o=$(cd "$d" && "$navi" run 2>&1 | tr '\n' ' ')
 if [ "$o" = "app app::net " ]; then echo "ok   log targets are module paths"; else echo "FAIL log targets are module paths: $o"; fail=1; fi
-# Test functions' signatures and #[should_panic] are checked with the
-# crate: every one wrong reported at its position (the driver printed the
-# first, without one).
+# Test functions' signatures, #[should_panic] and #[ignore] are checked
+# with the crate: every one wrong reported at its position (the driver
+# printed the first, without one).
 d=$tmp/badtests
 mkdir -p "$d"
-printf '#[test]\nfn takes_arg(x: i32) {}\n#[test]\nfn returns() -> i32 { 1 }\n#[test]\n#[should_panic(wrong)]\nfn bad_panic() {}\n' > "$d/t.navi"
-o=$(cd "$d" && "$navi" test --no-run t.navi 2>&1 | grep -c '^t.navi:[247]:4: ') || true
-if [ "$o" = 3 ]; then echo "ok   test signatures checked with the crate"; else echo "FAIL test signatures checked with the crate ($o of 3 reported)"; fail=1; fi
+printf '#[test]\nfn takes_arg(x: i32) {}\n#[test]\nfn returns() -> i32 { 1 }\n#[test]\n#[should_panic(wrong)]\nfn bad_panic() {}\n#[test]\n#[ignore(why)]\nfn bad_ignore() {}\n' > "$d/t.navi"
+o=$(cd "$d" && "$navi" test --no-run t.navi 2>&1 | grep -c '^t.navi:\([247]\|10\):4: ') || true
+if [ "$o" = 4 ]; then echo "ok   test signatures checked with the crate"; else echo "FAIL test signatures checked with the crate ($o of 4 reported)"; fail=1; fi
+# #[ignore]d tests run with --ignored (only them) or --include-ignored.
+o=$(NAVI_TRACEBACK=none "$navi" test tests/harness -- --ignored 2>/dev/null | grep -c '^--- FAIL: tests::\(slow\|online\)') || true
+o2=$(NAVI_TRACEBACK=none "$navi" test tests/harness -- --include-ignored 2>/dev/null | grep -c '^--- FAIL: tests::') || true
+if [ "$o" = 2 ] && [ "$o2" = 4 ]; then echo "ok   ignored tests run when asked"; else echo "FAIL ignored tests run when asked ($o of 2, $o2 of 4)"; fail=1; fi
 # A function longer than an arm64 conditional branch reaches (1 MiB): it
 # is made again with long branches (it failed to build).
 d=$tmp/longfn
