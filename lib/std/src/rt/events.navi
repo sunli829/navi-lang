@@ -1,0 +1,168 @@
+//! NAVI_DEBUG=gcevents (debugging): a record of the collector's and the
+//! scheduler's last events, written by every thread into one ring (C memory,
+//! made when the switch is on) and printed by a fatal error, a fault or
+//! dump(): which G was scanned, how (its state and the path the scan took),
+//! where a G stopped for the world, stack moves, cycles. As Go's execution
+//! tracer kept in memory (a flight recorder). Off, a record costs a test of
+//! a flag on the paths that record (none on the allocation or call paths).
+
+/// An event's kinds: its words (g, a, b) say
+/// a cycle's start (cycle number) and its mark's end (cycle number);
+pub const CYCLE: usize = 1;
+pub const MARKED: usize = 2;
+/// a G's stack scanned (g, the scan's path, its state: sys << 8 | status);
+pub const SCAN: usize = 3;
+/// a G stopped for a stop-the-world in morestack (g, the record above the
+/// stub, the return address into the entering function's caller);
+pub const STOP: usize = 4;
+/// a G's stack moved (g, the old top, the new top).
+pub const MOVE: usize = 5;
+
+/// The paths a scan takes (SCAN's a): a G switched away (its switch's
+/// area), blocked in C (its saved registers and blk_pc), stopped in
+/// morestack or else (conservatively to its record), the collector's own
+/// stack on the system stack (an assist), a G scanning itself at a check
+/// the collector asked for, the running G's at a cycle's start, a stack
+/// scanned whole from sp (a stop-the-world collection).
+pub const SWITCHED: usize = 1;
+pub const BLOCKED: usize = 2;
+pub const STOPPED: usize = 3;
+pub const OWN: usize = 4;
+pub const ASKED: usize = 5;
+pub const RUNNING: usize = 6;
+pub const WHOLE: usize = 7;
+
+// The ring: N events of 5 words (sequence, kind, g, a, b).
+const N: usize = 8192;
+const W: usize = 5;
+static mut STATE: u8 = 0; // 0 unknown, 1 off, 2 on
+static mut RING: usize = 0;
+static mut NEXT: usize = 0;
+
+/// Whether the record is on (NAVI_DEBUG=gcevents).
+pub fn on() -> bool {
+    unsafe {
+        if STATE == 0 {
+            if crate::rt::native::debug_on("gcevents") {
+                RING = crate::rt::native::calloc_c(N * W, 8) as usize;
+            }
+            STATE = if RING != 0 { 2 } else { 1 };
+        }
+        STATE == 2
+    }
+}
+
+/// Records an event (nothing if the record is off).
+pub fn record(kind: usize, g: usize, a: usize, b: usize) {
+    if !on() {
+        return;
+    }
+    unsafe {
+        let mut i = crate::rt::atomic_load(&mut NEXT as *mut usize);
+        while !crate::rt::atomic_cas(&mut NEXT as *mut usize, i, i + 1) {
+            i = crate::rt::atomic_load(&mut NEXT as *mut usize);
+        }
+        let e = RING + 8 * W * (i % N);
+        *((e + 8) as *mut usize) = kind;
+        *((e + 16) as *mut usize) = g;
+        *((e + 24) as *mut usize) = a;
+        *((e + 32) as *mut usize) = b;
+        // (The sequence last: a reader skips an entry being written.)
+        crate::rt::atomic_store(e as *mut usize, i + 1);
+    }
+}
+
+/// Prints the last events (if the record is on), oldest first.
+pub fn dump() {
+    if unsafe { STATE } != 2 {
+        return;
+    }
+    unsafe {
+        let end = crate::rt::atomic_load(&mut NEXT as *mut usize);
+        let start = if end > N { end - N } else { 0 };
+        put("\nthe collector's last events (NAVI_DEBUG=gcevents):\n");
+        let mut i = start;
+        while i < end {
+            let e = RING + 8 * W * (i % N);
+            if *(e as *const usize) == i + 1 {
+                let kind = *((e + 8) as *const usize);
+                let g = *((e + 16) as *const usize);
+                let a = *((e + 24) as *const usize);
+                let b = *((e + 32) as *const usize);
+                num(i);
+                match kind {
+                    CYCLE => {
+                        put(" cycle ");
+                        num(a);
+                        put(" starts");
+                    }
+                    MARKED => {
+                        put(" cycle ");
+                        num(a);
+                        put(" marked");
+                    }
+                    SCAN => {
+                        put(" scan G ");
+                        hex(g);
+                        put(match a {
+                            SWITCHED => " switched",
+                            BLOCKED => " blocked in C",
+                            STOPPED => " stopped",
+                            OWN => " own (system stack)",
+                            ASKED => " by itself, asked",
+                            RUNNING => " running",
+                            WHOLE => " whole",
+                            _ => " ?",
+                        });
+                        put(" sys ");
+                        num(b >> 8);
+                        put(" status ");
+                        num(b & 0xff);
+                    }
+                    STOP => {
+                        put(" G ");
+                        hex(g);
+                        put(" stops in morestack, record ");
+                        hex(a);
+                        put(" into ");
+                        func(b);
+                    }
+                    MOVE => {
+                        put(" G ");
+                        hex(g);
+                        put(" stack moves, top ");
+                        hex(a);
+                        put(" -> ");
+                        hex(b);
+                    }
+                    _ => {
+                        put(" ?");
+                    }
+                }
+                put("\n");
+            }
+            i += 1;
+        }
+    }
+}
+
+fn put(s: &str) {
+    crate::rt::native::put(2, s);
+}
+
+fn num(v: usize) {
+    crate::rt::native::put_u64(2, v as u64);
+}
+
+fn hex(v: usize) {
+    crate::rt::native::put_hex(2, v as u64);
+}
+
+// The function pc is in, and pc.
+fn func(pc: usize) {
+    if let Some((i, _)) = crate::rt::traceback::func_of(pc) {
+        put(crate::rt::traceback::func_name(i));
+        put(" ");
+    }
+    hex(pc);
+}

@@ -778,12 +778,19 @@ fn scan_regs(rs: &[usize; 9], dst: usize) {
 fn scan_saved(g: *mut G, dst: usize) {
     unsafe {
         let sys = (*g).sys;
+        let state = sys << 8 | (*g).status as usize;
         if (*g).ms_fp == 0 && sys == SYS_RUNNING {
             // Switched away: its registers are in the switch's area (the
             // ones in regs are from a blocking call before, stale). Not one
             // blocked in C and claimed or being scanned (its registers in
             // regs, blk_pc its return address), nor one stopped in
             // morestack (ms_fp): their sp, fp and pc are not a switch's.
+            crate::rt::events::record(
+                crate::rt::events::SCAN,
+                g as usize,
+                crate::rt::events::SWITCHED,
+                state,
+            );
             scan_switched((*g).sp, (*g).fp, (*g).pc, (*g).stack_hi, dst);
             return;
         }
@@ -792,9 +799,21 @@ fn scan_saved(g: *mut G, dst: usize) {
             // Blocked outside navi code: its registers as enter_blocked
             // saved them, each as the frame out that uses it says, and the
             // frames from enter_blocked's caller out.
+            crate::rt::events::record(
+                crate::rt::events::SCAN,
+                g as usize,
+                crate::rt::events::BLOCKED,
+                state,
+            );
             scan_own((*g).sp, (*g).fp, (*g).blk_pc, (*g).stack_hi, r, dst);
             return;
         }
+        crate::rt::events::record(
+            crate::rt::events::SCAN,
+            g as usize,
+            crate::rt::events::STOPPED,
+            state,
+        );
         scan_stack_into(
             (*g).sp,
             if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp },
@@ -892,11 +911,124 @@ pub fn scan_unscanned(cyc: usize) {
 }
 
 /// Scans the saved stack of every other live G.
+/// NAVI_DEBUG=gcroot (debugging): at the end of a concurrent mark, the world
+/// stopped, reports each word and saved register the maps say is live at
+/// a G's call (scanned as scan_saved does) that points to an object the
+/// mark left unmarked: a root it missed. (Not the call area's words, whose
+/// register arguments' slots may hold old values, nor a call's without a
+/// bitmap of its own, as a poll's: the function's bitmap is all its words.)
+pub fn check_roots() {
+    let mut g = ALL as *mut G;
+    while g as usize != 0 {
+        unsafe {
+            if (*g).status != DEAD && !(*g).is_g0 && g as usize != current() as usize {
+                let sys = (*g).sys;
+                let hi = (*g).stack_hi;
+                let mut regs = SavedRegs::new();
+                let it = if (*g).ms_fp == 0 && sys == SYS_RUNNING {
+                    let mut k = 0;
+                    while k < NSAVED {
+                        regs.set(k, (*g).sp + 8 * k);
+                        k += 1;
+                    }
+                    FrameIter::new(
+                        (*g).sp + SWITCH_AREA,
+                        (*g).fp,
+                        (*g).pc,
+                        hi,
+                        0,
+                        StackMap::none(),
+                    )
+                } else if (*g).ms_fp == 0 && (*g).blk_pc != 0 {
+                    let r = &(*g).regs as *const [usize; 10] as usize;
+                    let mut k = 0;
+                    while k < NSAVED {
+                        regs.set(k, r + 8 * k);
+                        k += 1;
+                    }
+                    FrameIter::new((*g).sp, (*g).fp, (*g).blk_pc, hi, 0, StackMap::none())
+                } else {
+                    let fp = if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp };
+                    FrameIter::new((*g).sp, fp, 0, hi, 0, StackMap::none())
+                };
+                check_frames(g, it, &mut regs);
+            }
+            g = (*g).all_next;
+        }
+    }
+}
+
+fn check_frames(g: *mut G, it0: FrameIter, regs: &mut SavedRegs) {
+    let mut it = it0;
+    while let Some(fr) = it.next() {
+        let m = &fr.map;
+        if !m.exists() {
+            regs.flush();
+            continue;
+        }
+        if m.whole() || !m.live() || fr.pc == 0 {
+            regs.frame(m, fr.fp, 0x1ff);
+            continue;
+        }
+        let cs = m.call(fr.pc);
+        let rr = regs.frame(m, fr.fp, cs.mask);
+        let mut r = 0;
+        while r < 9 {
+            if rr[r] != 0 {
+                root_check(g, fr.pc, "saved register ", r, unsafe {
+                    *(rr[r] as *const usize)
+                });
+            }
+            r += 1;
+        }
+        if cs.own() {
+            let area = m.area();
+            let fsp = fr.sp();
+            let mut words = m.live_words(&cs);
+            while let Some((w, live)) = words.next() {
+                if live && w >= area {
+                    root_check(g, fr.pc, "word ", w, unsafe {
+                        *((fsp + 8 * w) as *const usize)
+                    });
+                }
+            }
+        }
+    }
+}
+
+// Reports v if it points to an object not marked.
+fn root_check(g: *mut G, pc: usize, what: &str, k: usize, v: usize) {
+    if !crate::rt::gc::unmarked_object(v) {
+        return;
+    }
+    crate::rt::native::put(2, "gcroot: G ");
+    crate::rt::native::put_hex(2, g as u64);
+    crate::rt::native::put(2, ": ");
+    crate::rt::native::put(2, what);
+    crate::rt::native::put_u64(2, k as u64);
+    crate::rt::native::put(2, " of ");
+    match crate::rt::traceback::func_of(pc) {
+        Some((i, _)) => crate::rt::native::put(2, crate::rt::traceback::func_name(i)),
+        None => crate::rt::native::put(2, "?"),
+    }
+    crate::rt::native::put(2, " at ");
+    crate::rt::native::put_hex(2, pc as u64);
+    crate::rt::native::put(2, " points to an object the mark missed: ");
+    crate::rt::native::put_hex(2, v as u64);
+    crate::rt::native::put(2, "\n");
+}
+
 pub fn scan_other_stacks() {
     let mut g = ALL as *mut G;
     while g as usize != 0 {
         unsafe {
             if (*g).status != DEAD && !(*g).is_g0 && g as usize != current() as usize {
+                crate::rt::events::record(
+                    crate::rt::events::SCAN,
+                    g as usize,
+                    crate::rt::events::WHOLE,
+                    (*g).sys << 8 | (*g).status as usize,
+                );
                 scan_stack(
                     (*g).sp,
                     if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp },
@@ -4701,6 +4833,12 @@ pub fn morestack() -> usize {
             (*g).fp = (*g).entry_sp + 256 + 16;
             let ms_fp0 = (*g).ms_fp;
             (*g).ms_fp = (*g).fp;
+            crate::rt::events::record(
+                crate::rt::events::STOP,
+                g as usize,
+                (*g).fp,
+                *(((*g).fp + 8) as *const usize),
+            );
             crate::rt::atomic_store(&mut (*g).sys as *mut usize, SYS_STOPPED);
             while crate::rt::atomic_load(&mut STW as *mut usize) != 0 {
                 os_yield();
@@ -4718,6 +4856,12 @@ pub fn morestack() -> usize {
             (*g).scan_req = 0;
             if crate::rt::gc::marking() && cyc == crate::rt::gc::cycle_no() && (*g).scan_cyc != cyc
             {
+                crate::rt::events::record(
+                    crate::rt::events::SCAN,
+                    g as usize,
+                    crate::rt::events::ASKED,
+                    0,
+                );
                 scan_stack_into(
                     crate::rt::stack_pointer() as usize,
                     (*g).entry_sp + 256 + 16,
@@ -4963,6 +5107,7 @@ fn move_stack(g: *mut G, size: usize) -> usize {
         let nhi = nlo + size;
         let delta = nhi.wrapping_sub(hi);
         let nsp = sp.wrapping_add(delta);
+        crate::rt::events::record(crate::rt::events::MOVE, g as usize, hi, nhi);
         crate::rt::copy::<u8>(sp as *const u8, nsp as *mut u8, used);
         stack_mode();
         if STACKMAP == 1 {
@@ -5225,6 +5370,12 @@ fn own_scan(ctx: *mut usize) {
     unsafe {
         let c = ctx as usize;
         let g = *((c + 24) as *mut usize) as *mut G;
+        crate::rt::events::record(
+            crate::rt::events::SCAN,
+            g as usize,
+            crate::rt::events::OWN,
+            0,
+        );
         scan_switched(
             *ctx,
             *((c + 8) as *mut usize),
