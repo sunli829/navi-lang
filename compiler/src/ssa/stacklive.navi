@@ -354,9 +354,12 @@ pub fn share_slots(f: &Func, a: &mut Alloc) {
 // stack variables: at a call, one is live when it may have been written
 // before and may be read after. One whose address goes anywhere but a load
 // or a store of its own (a call's argument, stored into memory, a phi) is
-// ambiguous (Go's address-taken variables): live at every call after it
-// may have been written or its address given. Writes are not taken as
-// killing what was there (conservative: more live, never less). A local
+// a stack object (Go's, docs/stackobjects.md): live by these rules at the
+// calls this function reads it after (an address given to a later call, or
+// stored, counts as a read) or gives its address to, and else when a live
+// pointer reaches it (the collector follows those). A write of all of it
+// from its start ends what was there (not read after); others do not. A
+// local
 // live at a call where not every path wrote it is zeroed in the prologue
 // (Go's needzero): its words held what an earlier frame left there.
 
@@ -365,6 +368,10 @@ pub fn share_slots(f: &Func, a: &mut Alloc) {
 pub struct LocalsLive {
     pub at: Vec<Vec<u64>>,
     pub zero: Vec<bool>,
+    // The stack objects (docs/stackobjects.md): the locals whose address
+    // goes elsewhere (a call's argument, stored, a phi), scanned when a
+    // live pointer reaches them.
+    pub objs: Vec<bool>,
 }
 
 const USE_NONE: u8 = 0;
@@ -442,6 +449,10 @@ fn setb(bits: &mut Vec<u64>, i: usize) {
     bits[i / 64] = bits[i / 64] | 1u64 << (i % 64) as u32;
 }
 
+fn clearb(bits: &mut Vec<u64>, i: usize) {
+    bits[i / 64] = bits[i / 64] & !(1u64 << (i % 64) as u32);
+}
+
 /// mem: by MIR local, kept in the frame with pointer words; size: its
 /// bytes; entry: written on entry (a closure's environment); read0: local 0
 /// read by the returns (a result kept in the frame).
@@ -458,9 +469,11 @@ pub fn locals_at_calls(
     let mut out = LocalsLive {
         at: Vec::new(),
         zero: Vec::new(),
+        objs: Vec::new(),
     };
     out.at.resize(nv, Vec::new());
     out.zero.resize(nl, false);
+    out.objs.resize(nl, false);
     if nw == 0 {
         return out;
     }
@@ -529,7 +542,12 @@ pub fn locals_at_calls(
         }
     }
     // Each value's reads, writes (before it: its own; a call's result
-    // written to a local after it) and escapes.
+    // written to a local after it) and escapes. A local whose address
+    // escapes is a stack object (Go's, docs/stackobjects.md): what may hold
+    // its address is not known here, so the collector scans it when a live
+    // pointer reaches it; the calls it is live at are those after which
+    // this function reads it itself (by its address made again: no pointer
+    // to it is live meanwhile), or given its address.
     let mut amb = empty.clone();
     for b in f.blocks.iter() {
         for v in b.values.iter() {
@@ -541,23 +559,35 @@ pub fn locals_at_calls(
             }
         }
     }
+    let mut ol = 0;
+    while ol < nl {
+        out.objs[ol] = mem[ol] && bit(&amb, ol);
+        ol += 1;
+    }
     // gen sets by block: reads (backward), writes (forward; escapes count
     // as writes that may have been: what the address reaches may write the
     // local). A write of part of a local (a field, its tag) may have
     // written it, not must: the rest may still hold what an earlier frame
     // left there, which a live local must not (Go's needzero).
+    // (An address going elsewhere is a read too: the call it is given to,
+    // or whatever it is stored for, may read the local: a stack object the
+    // function uses on so is live, as Go keeps a live reference to one.)
     let step_reads = |v: &Value, bits: &mut Vec<u64>| {
         for (p, x) in v.args.iter().enumerate() {
             let l = of[x.id as usize];
-            if l >= 0 && use_of(v, p) == USE_READ {
-                setb(bits, l as usize);
+            if l >= 0 {
+                let u = use_of(v, p);
+                if u == USE_READ || u == USE_ESCAPE {
+                    setb(bits, l as usize);
+                }
             }
         }
         if v.op == OP_RETURN && read0 && nl > 0 && mem[0] {
             setb(bits, 0);
         }
     };
-    let step_writes = |v: &Value, bits: &mut Vec<u64>, whole: bool| {
+    // (kill: what v writes whole cleared from bits instead of set.)
+    let step_writes_k = |v: &Value, bits: &mut Vec<u64>, whole: bool, kill: bool| {
         for (p, x) in v.args.iter().enumerate() {
             let l = of[x.id as usize];
             if l >= 0 {
@@ -578,16 +608,33 @@ pub fn locals_at_calls(
                         _ => 0,
                     };
                     if !whole || base[x.id as usize] && n >= size[l as usize] {
-                        setb(bits, l as usize);
+                        if kill {
+                            clearb(bits, l as usize);
+                        } else {
+                            setb(bits, l as usize);
+                        }
                     }
                 }
             }
         }
         if v.op == OP_CALL && v.aux_int > 0 && ((v.aux_int - 1) as usize) < nl {
             if mem[(v.aux_int - 1) as usize] {
-                setb(bits, (v.aux_int - 1) as usize);
+                if kill {
+                    clearb(bits, (v.aux_int - 1) as usize);
+                } else {
+                    setb(bits, (v.aux_int - 1) as usize);
+                }
             }
         }
+    };
+    let step_writes = |v: &Value, bits: &mut Vec<u64>, whole: bool| {
+        step_writes_k(v, bits, whole, false);
+    };
+    // Backward over v: what it writes whole is not read before (what was
+    // there is gone), then what it reads.
+    let step_back = |v: &Value, bits: &mut Vec<u64>| {
+        step_writes_k(v, bits, true, true);
+        step_reads(v, bits);
     };
     let nb = f.blocks.len();
     let mut entry_bits = empty.clone();
@@ -670,8 +717,10 @@ pub fn locals_at_calls(
             let mut r = empty.clone();
             for s in b.succs.iter() {
                 let mut rs = read_out[s.id as usize].clone();
-                for v in s.values.iter() {
-                    step_reads(*v, &mut rs);
+                let mut j = s.values.len();
+                while j > 0 {
+                    j -= 1;
+                    step_back(s.values[j], &mut rs);
                 }
                 let mut w = 0;
                 while w < nw {
@@ -697,7 +746,7 @@ pub fn locals_at_calls(
         while i > 0 {
             i -= 1;
             let mut r = after[i + 1].clone();
-            step_reads(b.values[i], &mut r);
+            step_back(b.values[i], &mut r);
             after[i] = r;
         }
         let mut may = may_in[bi].clone();
@@ -726,11 +775,18 @@ pub fn locals_at_calls(
                 let mut live = empty.clone();
                 let mut l = 0;
                 while l < nl {
-                    if mem[l] && (bit(&given, l) || bit(&may, l) && (bit(&amb, l) || bit(&r, l))) {
+                    if mem[l] && (bit(&given, l) || bit(&may, l) && bit(&r, l)) {
                         setb(&mut live, l);
                         if !bit(&must, l) {
                             out.zero[l] = true;
                         }
+                    }
+                    // (A stack object a live pointer may reach while the
+                    // function has not written all of it: zeroed first, as
+                    // Go's needzero, so that no word of it holds what an
+                    // earlier frame left there.)
+                    if out.objs[l] && bit(&may, l) && !bit(&must, l) {
+                        out.zero[l] = true;
                     }
                     l += 1;
                 }

@@ -17,7 +17,7 @@
 //! waitable object): a blocked G registers on the wait lists it cares
 //! about and re-checks its condition when woken.
 
-use crate::rt::stackmap::{ARGS_UNKNOWN, FrameIter, SavedRegs, StackMap};
+use crate::rt::stackmap::{ARGS_UNKNOWN, FrameIter, ObjBits, SavedRegs, StackMap, obj_ptr};
 
 #[cfg(not(any(target_os = "windows", target_os = "js")))]
 #[nonblocking]
@@ -581,16 +581,28 @@ pub fn scan_stack(sp: usize, fp0: usize, hi: usize) {
 // scan_stack, the objects found queued on mark stack dst (0: the M's
 // write barrier buffer).
 fn scan_stack_into(sp: usize, fp0: usize, hi: usize, dst: usize) {
+    scan_stack_regs(sp, fp0, hi, 0, 0, dst);
+}
+
+// scan_stack_into with the registers the G saved at [r, r_hi), taken
+// conservatively (a stop in morestack, a collection stopping the world):
+// in the same scan, as an address in the stack they hold reaches a stack
+// object.
+fn scan_stack_regs(sp: usize, fp0: usize, hi: usize, r: usize, r_hi: usize, dst: usize) {
     stack_mode();
     if STACKMAP != 1 || fp0 < sp || fp0 >= hi {
         crate::rt::gc::scan_into(sp, hi, dst);
+        crate::rt::gc::scan_into(r, r_hi, dst);
         return;
     }
     let mut regs = SavedRegs::new();
     scan_frames(
         &mut regs,
         FrameIter::new(sp, fp0, 0, hi, 0, StackMap::none()),
+        sp,
         hi,
+        r,
+        r_hi,
         dst,
     );
 }
@@ -624,7 +636,10 @@ fn scan_switched(sp: usize, fp: usize, pc: usize, hi: usize, dst: usize) {
     scan_frames(
         &mut regs,
         FrameIter::new(sp + SWITCH_AREA, fp, pc, hi, 0, StackMap::none()),
+        sp,
         hi,
+        0,
+        0,
         dst,
     );
 }
@@ -655,7 +670,10 @@ pub fn scan_own(sp: usize, fp: usize, pc: usize, hi: usize, regs_at: usize, dst:
     scan_frames(
         &mut regs,
         FrameIter::new(sp, fp, pc, hi, 0, StackMap::none()),
+        sp,
         hi,
+        0,
+        0,
         dst,
     );
 }
@@ -664,30 +682,44 @@ pub fn scan_own(sp: usize, fp: usize, pc: usize, hi: usize, regs_at: usize, dst:
 // to scan whole (StackMap::whole) whole, the others, the runtime's too
 // (docs/rtframes.md), by the words their map says are live at the call in
 // progress; then the rest of the stack, and the registers still waiting
-// for their frame.
-fn scan_frames(regs: &mut SavedRegs, it0: FrameIter, hi: usize, dst: usize) {
+// for their frame; then the stack objects the pointers into the stack
+// [lo, hi) found reach (docs/stackobjects.md).
+fn scan_frames(
+    regs: &mut SavedRegs,
+    it0: FrameIter,
+    lo: usize,
+    hi: usize,
+    r: usize,
+    r_hi: usize,
+    dst: usize,
+) {
+    let mut ss = StackScan::new(lo, hi);
+    if r < r_hi {
+        ss.range(r, r_hi, dst);
+    }
     let mut it = it0;
     while let Some(fr) = it.next() {
         let m = &fr.map;
+        ss.add_objects(m, fr.fp, fr.pc);
         if m.whole() && m.exists() {
             // A frame scanned whole (its integers may hold the only address
             // of an object), but for the slots its prologue saved its
             // caller's registers in: those values are the caller's, a
             // pointer or not as the caller's call mask says (as at any
             // frame). The registers saved inside are its own: all taken.
-            scan_but_saved(fr.top, fr.fp, m, dst);
-            scan_regs(&regs.frame(m, fr.fp, 0x1ff), dst);
+            scan_but_saved(&mut ss, fr.top, fr.fp, m, dst);
+            ss.regs(&regs.frame(m, fr.fp, 0x1ff), dst);
         } else if m.whole() {
-            crate::rt::gc::scan_into(fr.top, fr.fp, dst);
-            scan_regs(&regs.flush(), dst);
+            ss.range(fr.top, fr.fp, dst);
+            ss.regs(&regs.flush(), dst);
         } else {
             let frame = m.frame();
             let any = m.any();
             let fsp = fr.sp();
             if fr.top < fsp {
-                crate::rt::gc::scan_into(fr.top, fsp, dst);
+                ss.range(fr.top, fsp, dst);
             }
-            crate::rt::gc::scan_into(fsp, fsp + 8 * any, dst);
+            ss.range(fsp, fsp + 8 * any, dst);
             // The words live at the call in progress (docs/stackmaps.md).
             let cs = m.call(fr.pc);
             let clobber = clobber_dead();
@@ -695,18 +727,302 @@ fn scan_frames(regs: &mut SavedRegs, it0: FrameIter, hi: usize, dst: usize) {
             let mut words = m.live_words(&cs);
             while let Some((w, live)) = words.next() {
                 if live {
-                    crate::rt::gc::scan_into(fsp + 8 * w, fsp + 8 * w + 8, dst);
-                } else if clobber && w >= area && !is_saved(m, fr.fp, fsp + 8 * w) {
+                    ss.word(fsp + 8 * w, dst);
+                    // (A stack object the map says is live is not dead for
+                    // clobberdead, reached by a pointer or not.)
+                    if clobber && in_object(m, fr.fp, fsp + 8 * w) {
+                        ss.push_ptr(fsp + 8 * w);
+                    }
+                } else if clobber
+                    && w >= area
+                    && !is_saved(m, fr.fp, fsp + 8 * w)
+                    && !in_object(m, fr.fp, fsp + 8 * w)
+                {
                     unsafe {
                         *((fsp + 8 * w) as *mut usize) = CLOBBERED | w;
                     }
                 }
             }
-            scan_regs(&regs.frame(m, fr.fp, cs.mask), dst);
+            ss.regs(&regs.frame(m, fr.fp, cs.mask), dst);
         }
     }
-    crate::rt::gc::scan_into(it.top(), hi, dst);
-    scan_regs(&regs.flush(), dst);
+    ss.range(it.top(), hi, dst);
+    ss.regs(&regs.flush(), dst);
+    ss.finish(dst);
+}
+
+// Whether a is a word of one of m's stack objects (its frame at fp): not
+// dead for clobberdead, whose liveness the map does not say.
+fn in_object(m: &StackMap, fp: usize, a: usize) -> bool {
+    let mut os = m.objects();
+    while let Some((off, words, _)) = os.next() {
+        let at = fp.wrapping_add(off);
+        if a >= at && a < at + 8 * words {
+            return true;
+        }
+    }
+    false
+}
+
+// NAVI_DEBUG=stackobjwhole: every stack object scanned, reached or not (as
+// a local whose address went elsewhere was before docs/stackobjects.md).
+static mut STACKOBJ_WHOLE: u8 = 0;
+
+fn stackobj_whole() -> bool {
+    unsafe {
+        if STACKOBJ_WHOLE == 0 {
+            STACKOBJ_WHOLE = if crate::rt::native::debug_on("stackobjwhole") {
+                2
+            } else {
+                1
+            };
+        }
+        STACKOBJ_WHOLE == 2
+    }
+}
+
+// The words of an object's entry in StackScan's table.
+const OBJ_WORDS: usize = 6;
+
+/// The scan of a stack's words (as Go's stackScanState, docs/
+/// stackobjects.md): a word pointing into the stack [lo, hi) is no heap
+/// pointer but may reach a stack object of a frame, which is scanned (by
+/// its bitmap) once one does; the pointers and objects in C memory (no GC
+/// allocation while collecting), made when the first comes.
+struct StackScan {
+    lo: usize,
+    hi: usize,
+    // The pointers into the stack not followed yet.
+    ptrs: *mut usize,
+    nptrs: usize,
+    cptrs: usize,
+    // The objects: [address, words, inline bits, bitmap, scanned, a pc in
+    // its function] each (stackmap::ObjBits).
+    objs: *mut usize,
+    nobjs: usize,
+    cobjs: usize,
+}
+
+impl StackScan {
+    fn new(lo: usize, hi: usize) -> StackScan {
+        StackScan {
+            lo,
+            hi,
+            ptrs: 0 as *mut usize,
+            nptrs: 0,
+            cptrs: 0,
+            objs: 0 as *mut usize,
+            nobjs: 0,
+            cobjs: 0,
+        }
+    }
+
+    // The word at a: what it points to in the heap marked, or its address
+    // in the stack kept.
+    fn word(&mut self, a: usize, dst: usize) {
+        let v = unsafe { *(a as *const usize) };
+        if v >= self.lo && v < self.hi {
+            self.push_ptr(v);
+        } else {
+            crate::rt::gc::scan_into(a, a + 8, dst);
+        }
+    }
+
+    // Every word of [a, b) (taken conservatively).
+    fn range(&mut self, a: usize, b: usize, dst: usize) {
+        crate::rt::gc::scan_into(a, b, dst);
+        let mut p = (a + 7) / 8 * 8;
+        while p + 8 <= b {
+            let v = unsafe { *(p as *const usize) };
+            if v >= self.lo && v < self.hi {
+                self.push_ptr(v);
+            }
+            p += 8;
+        }
+    }
+
+    // The saved registers at the addresses in rs (0: none).
+    fn regs(&mut self, rs: &[usize; 9], dst: usize) {
+        let mut k = 0;
+        while k < 9 {
+            if rs[k] != 0 {
+                self.word(rs[k], dst);
+            }
+            k += 1;
+        }
+    }
+
+    fn push_ptr(&mut self, v: usize) {
+        if self.nptrs == self.cptrs {
+            let c = if self.cptrs == 0 { 64 } else { 2 * self.cptrs };
+            self.ptrs = unsafe { realloc(self.ptrs as *mut u8, 8 * c) } as *mut usize;
+            if self.ptrs.is_null() {
+                crate::rt::native::fatal("out of memory scanning a stack");
+            }
+            self.cptrs = c;
+        }
+        unsafe {
+            *self.ptrs.add(self.nptrs) = v;
+        }
+        self.nptrs += 1;
+    }
+
+    // The stack objects of the frame at fp, by its map.
+    fn add_objects(&mut self, m: &StackMap, fp: usize, pc: usize) {
+        let mut os = m.objects();
+        while let Some((off, words, bits)) = os.next() {
+            if self.nobjs == self.cobjs {
+                let c = if self.cobjs == 0 { 16 } else { 2 * self.cobjs };
+                self.objs =
+                    unsafe { realloc(self.objs as *mut u8, 8 * OBJ_WORDS * c) } as *mut usize;
+                if self.objs.is_null() {
+                    crate::rt::native::fatal("out of memory scanning a stack");
+                }
+                self.cobjs = c;
+            }
+            unsafe {
+                let o = self.objs.add(OBJ_WORDS * self.nobjs);
+                *o = fp.wrapping_add(off);
+                *o.add(1) = words;
+                *(o.add(2) as *mut ObjBits) = bits;
+                *o.add(4) = 0;
+                *o.add(5) = pc;
+            }
+            self.nobjs += 1;
+        }
+    }
+
+    // The object containing address p (-1: none); the objects sorted by
+    // address.
+    fn find(&self, p: usize) -> isize {
+        let mut a = 0;
+        let mut b = self.nobjs;
+        while a < b {
+            let mid = (a + b) / 2;
+            let at = unsafe { *self.objs.add(OBJ_WORDS * mid) };
+            if p < at {
+                b = mid;
+            } else {
+                a = mid + 1;
+            }
+        }
+        if a == 0 {
+            return -1;
+        }
+        let o = a - 1;
+        let at = unsafe { *self.objs.add(OBJ_WORDS * o) };
+        let words = unsafe { *self.objs.add(OBJ_WORDS * o + 1) };
+        if p < at + 8 * words { o as isize } else { -1 }
+    }
+
+    // Object o scanned (its pointer words by its bitmap), once.
+    fn scan_object(&mut self, o: usize, dst: usize) {
+        let e = unsafe { self.objs.add(OBJ_WORDS * o) };
+        if unsafe { *e.add(4) } != 0 {
+            return;
+        }
+        unsafe {
+            *e.add(4) = 1;
+        }
+        let (at, words) = unsafe { (*e, *e.add(1)) };
+        let bits = unsafe { (*(e.add(2) as *const ObjBits)).clone() };
+        let mut w = 0;
+        while w < words {
+            if obj_ptr(&bits, w) {
+                self.word(at + 8 * w, dst);
+            }
+            w += 1;
+        }
+    }
+
+    // The objects the pointers found reach, until no more (each scanned
+    // finds more); then the memory freed.
+    fn finish(&mut self, dst: usize) {
+        if self.nobjs > 0 {
+            // (Insertion sort by address: a stack's objects are few, the
+            // frames' in order already but within a frame.)
+            let mut i = 1;
+            while i < self.nobjs {
+                let mut j = i;
+                while j > 0
+                    && unsafe {
+                        *self.objs.add(OBJ_WORDS * (j - 1)) > *self.objs.add(OBJ_WORDS * j)
+                    }
+                {
+                    let mut k = 0;
+                    while k < OBJ_WORDS {
+                        unsafe {
+                            let t = *self.objs.add(OBJ_WORDS * j + k);
+                            *self.objs.add(OBJ_WORDS * j + k) =
+                                *self.objs.add(OBJ_WORDS * (j - 1) + k);
+                            *self.objs.add(OBJ_WORDS * (j - 1) + k) = t;
+                        }
+                        k += 1;
+                    }
+                    j -= 1;
+                }
+                i += 1;
+            }
+            if stackobj_whole() {
+                let mut o = 0;
+                while o < self.nobjs {
+                    self.scan_object(o, dst);
+                    o += 1;
+                }
+            }
+            while self.nptrs > 0 {
+                self.nptrs -= 1;
+                let p = unsafe { *self.ptrs.add(self.nptrs) };
+                let o = self.find(p);
+                if o >= 0 {
+                    self.scan_object(o as usize, dst);
+                }
+            }
+            // NAVI_DEBUG=clobberdead: an object no pointer reached is dead,
+            // its pointer words overwritten (code reading one faults).
+            if clobber_dead() {
+                let mut o = 0;
+                while o < self.nobjs {
+                    let e = unsafe { self.objs.add(OBJ_WORDS * o) };
+                    if unsafe { *e.add(4) } == 0 {
+                        let (at, words) = unsafe { (*e, *e.add(1)) };
+                        crate::rt::events::record(
+                            crate::rt::events::OBJDEAD,
+                            crate::ptr::untraced(current()),
+                            at,
+                            unsafe { *e.add(5) },
+                        );
+                        if crate::rt::native::debug_on("objtrace") {
+                            crate::rt::native::put(2, "objdead ");
+                            crate::rt::native::put_hex(2, at as u64);
+                            crate::rt::native::put(2, " words ");
+                            crate::rt::native::put_hex(2, words as u64);
+                            crate::rt::native::put(2, " pc ");
+                            crate::rt::native::put_hex(2, unsafe { *e.add(5) } as u64);
+                            crate::rt::native::put(2, "\n");
+                        }
+                        let bits = unsafe { (*(e.add(2) as *const ObjBits)).clone() };
+                        let mut w = 0;
+                        while w < words {
+                            if obj_ptr(&bits, w) {
+                                unsafe {
+                                    *((at + 8 * w) as *mut usize) = CLOBBERED | 0x8000 | w;
+                                }
+                            }
+                            w += 1;
+                        }
+                    }
+                    o += 1;
+                }
+            }
+        }
+        unsafe {
+            free(self.ptrs as *mut u8);
+            free(self.objs as *mut u8);
+        }
+        self.ptrs = 0 as *mut usize;
+        self.objs = 0 as *mut usize;
+    }
 }
 
 // NAVI_DEBUG=clobberdead (as Go's -clobberdead): the collector overwrites
@@ -745,7 +1061,7 @@ fn is_saved(m: &StackMap, fp: usize, a: usize) -> bool {
 
 // [lo, fp) of the frame at fp but the slots its map's saved registers are
 // in.
-fn scan_but_saved(lo: usize, fp: usize, m: &StackMap, dst: usize) {
+fn scan_but_saved(ss: &mut StackScan, lo: usize, fp: usize, m: &StackMap, dst: usize) {
     let ns = m.nsaved();
     let mut a = lo;
     while a < fp {
@@ -759,20 +1075,9 @@ fn scan_but_saved(lo: usize, fp: usize, m: &StackMap, dst: usize) {
             j += 1;
         }
         if !saved {
-            crate::rt::gc::scan_into(a, a + 8, dst);
+            ss.range(a, a + 8, dst);
         }
         a += 8;
-    }
-}
-
-// The saved registers at the addresses in rs (0: none).
-fn scan_regs(rs: &[usize; 9], dst: usize) {
-    let mut k = 0;
-    while k < 9 {
-        if rs[k] != 0 {
-            crate::rt::gc::scan_into(rs[k], rs[k] + 8, dst);
-        }
-        k += 1;
     }
 }
 
@@ -817,13 +1122,14 @@ fn scan_saved(g: *mut G, dst: usize) {
             crate::rt::events::STOPPED,
             state,
         );
-        scan_stack_into(
+        scan_stack_regs(
             (*g).sp,
             if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp },
             (*g).stack_hi,
+            r,
+            r + 80,
             dst,
         );
-        crate::rt::gc::scan_into(r, r + 80, dst);
     }
 }
 
@@ -1032,13 +1338,15 @@ pub fn scan_other_stacks() {
                     crate::rt::events::WHOLE,
                     (*g).sys << 8 | (*g).status as usize,
                 );
-                scan_stack(
+                let r = crate::ptr::untraced(&(*g).regs as *const [usize; 10]);
+                scan_stack_regs(
                     (*g).sp,
                     if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp },
                     (*g).stack_hi,
+                    r,
+                    r + 80,
+                    crate::rt::gc::main_dst(),
                 );
-                let r = crate::ptr::untraced(&(*g).regs as *const [usize; 10]);
-                crate::rt::gc::scan_range(r, r + 80);
             }
             g = (*g).all_next;
         }
@@ -5323,6 +5631,20 @@ fn move_frames(sp: usize, lo: usize, hi: usize, delta: usize) {
                     mv_adj(fsp + 8 * w, lo, hi, delta);
                 }
             }
+            // Every stack object's pointers into the stack, reached or not
+            // (as Go's adjustframe: whether a pointer reaches one is not
+            // known here; a word not pointing into the old stack stays).
+            let mut os = m.objects();
+            while let Some((off, words, bits)) = os.next() {
+                let at = fr.fp.wrapping_add(off);
+                let mut ow = 0;
+                while ow < words {
+                    if obj_ptr(&bits, ow) {
+                        mv_adj(at + 8 * ow, lo, hi, delta);
+                    }
+                    ow += 1;
+                }
+            }
             let mask = if !exact && m.runtime() {
                 0x1ff
             } else {
@@ -5794,6 +6116,8 @@ pub fn debug_stack_refs(lo: usize, hi: usize, indent: usize) {
                                 if pw == w {
                                     what = if live {
                                         "pointer slot live at the call"
+                                    } else if in_object(m, fr.fp, fsp + 8 * w) {
+                                        "stack object word (scanned if a live pointer reaches the object)"
                                     } else {
                                         "pointer slot dead at the call (not scanned)"
                                     };

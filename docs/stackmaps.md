@@ -65,6 +65,6 @@ docs/refactor.md B7 的后半（"之后加栈槽活跃性"）。起因：`tests/
 4. 内存局部变量按调用点的活性和含糊者的序言清零，调试开关校验。（2026-12-03 完成：`ssa::stacklive::locals_at_calls`；只有从变量起点开始、覆盖整个变量的写才算"一定写过"，写一个字段、设判别值只算"可能写过"，否则没写的指针字段留着旧帧的值又被当成活的。同时栈图压紧：调用项回到 4 字节，位图编号 2 字节，位图按字节存、只覆盖函数位图里的指针字，编译器 18.06 MB → 17.62 MB；调试开关 `NAVI_DEBUG=clobberdead`，同 Go 的 -clobberdead。）
 5. 调用区精确扫描（出参区、结果缓冲区、暂存区）。（2026-12-02 完成。之后在 GC 压力下查出 `sched::scan_saved` 把在 morestack 里为停世界而停下的 G、阻塞在 C 里被认领的 G 当成"切走的 G"扫描，漏掉了它们保存的寄存器：第 3 步就有，被保守扫描的调用区掩盖，b2cfd60 修复。）
 6. 溢出槽按活跃范围复用。（2026-12-03 完成：`ssa::stacklive::share_slots`，同 Go 的 stackalloc，在寄存器分配之后：一个槽在另一个活着的地方被写就互相干涉（边上的并行拷贝：每个目标和每个源、其他目标都干涉），同类（指针 / 非指针）的槽按序取第一个不干涉的；`-d noslotshare` 关掉。顺带修了槽的活性：后继块的 phi 在本块末尾读它的输入，输入已在 phi 自己的槽里时没有移动，原来没记这次读。编译器 17.67 MB → 17.61 MB。）
-7. 测试、`collections_release` 收紧（2026-12-03 随 docs/rtframes.md 第 3 步完成）、文档（docs/ssa.md 的栈图不变式、docs/refactor.md B4、B7），量体积和速度。
+7. 测试（tests/run/gc_stack_liveness.navi，2026-12-03 随 docs/stackobjects.md 完成）、`collections_release` 收紧（2026-12-03 随 docs/rtframes.md 第 3 步完成）、文档（docs/ssa.md 的栈图不变式、docs/refactor.md B4、B7），量体积和速度。
 
-待查（2026-12-03 发现）：循环里 `w.upgrade().is_some()` 的临时 `Option<&T>`（取了地址的内存局部变量，每轮由调用结果整个写入后再读）在循环里的其他调用处被栈图算作活的（序言还清零它），留住了 upgrade 返回的对象，直到这一帧返回。应该是第 4 步的活性对"地址交给内联后的读"或循环里的写的判断过于保守。`collections_release` 第一轮偶尔还活着的对象可能也是它。
+已解决（2026-12-03，docs/stackobjects.md）：循环里 `w.upgrade().is_some()` 的临时 `Option<&T>` 在循环里的其他调用处被算作活的，留住了 upgrade 返回的对象直到这一帧返回。改成栈对象（被活指针指到或函数之后还要读时才扫描），整个写入会结束之前的内容。
