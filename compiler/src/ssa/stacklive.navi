@@ -143,3 +143,396 @@ pub fn live_at_calls(f: &Func, a: &Alloc) -> Vec<Vec<u64>> {
     }
     out
 }
+
+// --- Memory locals
+// ------------------------------------------------------------
+//
+// The locals kept in the frame (aggregates, locals whose address is taken:
+// not SSA variables) by the calls they are live at, as Go's liveness of
+// stack variables: at a call, one is live when it may have been written
+// before and may be read after. One whose address goes anywhere but a load
+// or a store of its own (a call's argument, stored into memory, a phi) is
+// ambiguous (Go's address-taken variables): live at every call after it
+// may have been written or its address given. Writes are not taken as
+// killing what was there (conservative: more live, never less). A local
+// live at a call where not every path wrote it is zeroed in the prologue
+// (Go's needzero): its words held what an earlier frame left there.
+
+/// The memory locals live at each call (by value id, a bit per MIR local)
+/// and those to zero in the prologue.
+pub struct LocalsLive {
+    pub at: Vec<Vec<u64>>,
+    pub zero: Vec<bool>,
+}
+
+const USE_NONE: u8 = 0;
+const USE_READ: u8 = 1;
+const USE_WRITE: u8 = 2;
+const USE_ESCAPE: u8 = 3;
+
+// How v uses its argument p, an address in a memory local.
+fn use_of(v: &Value, p: usize) -> u8 {
+    match v.op {
+        OP_OFFPTR | OP_INDEXPTR | OP_COPY | OP_RETYPE | OP_STOREREG | OP_LOADREG => {
+            if p == 0 {
+                USE_NONE
+            } else {
+                USE_READ
+            }
+        }
+        OP_LOAD | OP_DISCR | OP_ATOMICLOAD => {
+            if p == 0 {
+                USE_READ
+            } else {
+                USE_ESCAPE
+            }
+        }
+        OP_WB => {
+            if p == 0 {
+                USE_READ
+            } else {
+                USE_ESCAPE
+            }
+        }
+        OP_STORE | OP_ATOMICSTORE => {
+            if p == 0 {
+                USE_WRITE
+            } else {
+                USE_ESCAPE
+            }
+        }
+        OP_ZERO | OP_SETDISCR => {
+            if p == 0 {
+                USE_WRITE
+            } else {
+                USE_ESCAPE
+            }
+        }
+        OP_CALL => {
+            // An argument passed by value is copied to the outgoing area
+            // before the call: a read. Any other address goes to the
+            // callee.
+            if let Aux::Call(d) = &v.aux {
+                if p < d.slots.len() && d.slots[p].kind == crate::backend::abi::S_COPY {
+                    return USE_READ;
+                }
+            }
+            USE_ESCAPE
+        }
+        OP_MOVE | OP_MEMCOPY => {
+            if p == 0 {
+                USE_WRITE
+            } else if p == 1 {
+                USE_READ
+            } else {
+                USE_ESCAPE
+            }
+        }
+        _ => USE_ESCAPE,
+    }
+}
+
+fn bit(bits: &Vec<u64>, i: usize) -> bool {
+    i / 64 < bits.len() && (bits[i / 64] >> (i % 64) as u32) & 1 != 0
+}
+
+fn setb(bits: &mut Vec<u64>, i: usize) {
+    bits[i / 64] = bits[i / 64] | 1u64 << (i % 64) as u32;
+}
+
+/// mem: by MIR local, kept in the frame with pointer words; size: its
+/// bytes; entry: written on entry (a closure's environment); read0: local 0
+/// read by the returns (a result kept in the frame).
+pub fn locals_at_calls(
+    f: &Func,
+    mem: &Vec<bool>,
+    size: &Vec<i64>,
+    entry: &Vec<bool>,
+    read0: bool,
+) -> LocalsLive {
+    let nl = mem.len();
+    let nw = (nl + 63) / 64;
+    let nv = f.values.len();
+    let mut out = LocalsLive {
+        at: Vec::new(),
+        zero: Vec::new(),
+    };
+    out.at.resize(nv, Vec::new());
+    out.zero.resize(nl, false);
+    if nw == 0 {
+        return out;
+    }
+    let mut empty: Vec<u64> = Vec::new();
+    empty.resize(nw, 0);
+    // The local each value's address is in (-1: none), to a fixed point
+    // (an address's uses may come before it in the block order).
+    let mut of: Vec<i64> = Vec::new();
+    of.resize(nv, -1);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in f.blocks.iter() {
+            for v in b.values.iter() {
+                let i = v.id as usize;
+                if of[i] >= 0 {
+                    continue;
+                }
+                let l = if v.op == OP_LOCALADDR {
+                    v.aux_int
+                } else if (v.op == OP_OFFPTR
+                    || v.op == OP_INDEXPTR
+                    || v.op == OP_COPY
+                    || v.op == OP_RETYPE
+                    || v.op == OP_STOREREG
+                    || v.op == OP_LOADREG)
+                    && v.args.len() > 0
+                {
+                    of[v.args[0].id as usize]
+                } else {
+                    -1
+                };
+                if l >= 0 && (l as usize) < nl && mem[l as usize] {
+                    of[i] = l;
+                    changed = true;
+                }
+            }
+        }
+    }
+    // The values that are a local's address itself (offset 0): a write
+    // there of the local's size writes all of it.
+    let mut base: Vec<bool> = Vec::new();
+    base.resize(nv, false);
+    changed = true;
+    while changed {
+        changed = false;
+        for b in f.blocks.iter() {
+            for v in b.values.iter() {
+                let i = v.id as usize;
+                if base[i] || of[i] < 0 {
+                    continue;
+                }
+                let is = v.op == OP_LOCALADDR
+                    || (v.op == OP_COPY
+                        || v.op == OP_RETYPE
+                        || v.op == OP_STOREREG
+                        || v.op == OP_LOADREG
+                        || v.op == OP_OFFPTR && v.aux_int == 0)
+                        && v.args.len() > 0
+                        && base[v.args[0].id as usize];
+                if is {
+                    base[i] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Each value's reads, writes (before it: its own; a call's result
+    // written to a local after it) and escapes.
+    let mut amb = empty.clone();
+    for b in f.blocks.iter() {
+        for v in b.values.iter() {
+            for (p, x) in v.args.iter().enumerate() {
+                let l = of[x.id as usize];
+                if l >= 0 && use_of(*v, p) == USE_ESCAPE {
+                    setb(&mut amb, l as usize);
+                }
+            }
+        }
+    }
+    // gen sets by block: reads (backward), writes (forward; escapes count
+    // as writes that may have been: what the address reaches may write the
+    // local). A write of part of a local (a field, its tag) may have
+    // written it, not must: the rest may still hold what an earlier frame
+    // left there, which a live local must not (Go's needzero).
+    let step_reads = |v: &Value, bits: &mut Vec<u64>| {
+        for (p, x) in v.args.iter().enumerate() {
+            let l = of[x.id as usize];
+            if l >= 0 && use_of(v, p) == USE_READ {
+                setb(bits, l as usize);
+            }
+        }
+        if v.op == OP_RETURN && read0 && nl > 0 && mem[0] {
+            setb(bits, 0);
+        }
+    };
+    let step_writes = |v: &Value, bits: &mut Vec<u64>, whole: bool| {
+        for (p, x) in v.args.iter().enumerate() {
+            let l = of[x.id as usize];
+            if l >= 0 {
+                let u = use_of(v, p);
+                if u == USE_ESCAPE && !whole {
+                    setb(bits, l as usize);
+                }
+                if u == USE_WRITE {
+                    let n = match v.op {
+                        OP_STORE | OP_ATOMICSTORE => {
+                            if v.args.len() > 1 {
+                                crate::ssa::ty_size(v.args[1].ty)
+                            } else {
+                                0
+                            }
+                        }
+                        OP_ZERO | OP_MOVE | OP_MEMCOPY => v.aux_int,
+                        _ => 0,
+                    };
+                    if !whole || base[x.id as usize] && n >= size[l as usize] {
+                        setb(bits, l as usize);
+                    }
+                }
+            }
+        }
+        if v.op == OP_CALL && v.aux_int > 0 && ((v.aux_int - 1) as usize) < nl {
+            if mem[(v.aux_int - 1) as usize] {
+                setb(bits, (v.aux_int - 1) as usize);
+            }
+        }
+    };
+    let nb = f.blocks.len();
+    let mut entry_bits = empty.clone();
+    let mut li = 0;
+    while li < nl {
+        if li < entry.len() && entry[li] && mem[li] {
+            setb(&mut entry_bits, li);
+        }
+        li += 1;
+    }
+    // Forward: may (union) and must (intersection) have been written.
+    let mut may_in: Vec<Vec<u64>> = Vec::new();
+    let mut must_in: Vec<Vec<u64>> = Vec::new();
+    let mut full: Vec<u64> = Vec::new();
+    full.resize(nw, 18446744073709551615);
+    let mut k = 0;
+    while k < nb {
+        may_in.push(empty.clone());
+        must_in.push(full.clone());
+        k += 1;
+    }
+    let eid = f.entry.unwrap().id as usize;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in f.blocks.iter() {
+            let bi = b.id as usize;
+            let mut may = if bi == eid {
+                entry_bits.clone()
+            } else {
+                empty.clone()
+            };
+            let mut must = if bi == eid {
+                entry_bits.clone()
+            } else {
+                full.clone()
+            };
+            if bi != eid {
+                for pr in b.preds.iter() {
+                    let mut wm = may_in[pr.id as usize].clone();
+                    let mut wu = must_in[pr.id as usize].clone();
+                    for v in pr.values.iter() {
+                        step_writes(*v, &mut wm, false);
+                        step_writes(*v, &mut wu, true);
+                    }
+                    let mut w = 0;
+                    while w < nw {
+                        may[w] = may[w] | wm[w];
+                        w += 1;
+                    }
+                    w = 0;
+                    while w < nw {
+                        must[w] = must[w] & wu[w];
+                        w += 1;
+                    }
+                }
+                if b.preds.len() == 0 {
+                    must = empty.clone();
+                }
+            }
+            if may != may_in[bi] || must != must_in[bi] {
+                may_in[bi] = may;
+                must_in[bi] = must;
+                changed = true;
+            }
+        }
+    }
+    // Backward: may be read after.
+    let mut read_out: Vec<Vec<u64>> = Vec::new();
+    k = 0;
+    while k < nb {
+        read_out.push(empty.clone());
+        k += 1;
+    }
+    changed = true;
+    while changed {
+        changed = false;
+        for b in f.blocks.iter() {
+            let bi = b.id as usize;
+            let mut r = empty.clone();
+            for s in b.succs.iter() {
+                let mut rs = read_out[s.id as usize].clone();
+                for v in s.values.iter() {
+                    step_reads(*v, &mut rs);
+                }
+                let mut w = 0;
+                while w < nw {
+                    r[w] = r[w] | rs[w];
+                    w += 1;
+                }
+            }
+            if r != read_out[bi] {
+                read_out[bi] = r;
+                changed = true;
+            }
+        }
+    }
+    // Each call: written before it in its block on, read after it.
+    for b in f.blocks.iter() {
+        let bi = b.id as usize;
+        let n = b.values.len();
+        // Reads after each position (backward).
+        let mut after: Vec<Vec<u64>> = Vec::new();
+        after.resize(n + 1, Vec::new());
+        after[n] = read_out[bi].clone();
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            let mut r = after[i + 1].clone();
+            step_reads(b.values[i], &mut r);
+            after[i] = r;
+        }
+        let mut may = may_in[bi].clone();
+        let mut must = must_in[bi].clone();
+        i = 0;
+        while i < n {
+            let v = b.values[i];
+            if is_call(v) {
+                // Live: may have been written and may be read after (an
+                // ambiguous one: any time after); or its address is given
+                // to this call, which may write it while it runs (zeroed
+                // first if not every path wrote it).
+                let r = after[i + 1];
+                let mut given = empty.clone();
+                for (p, x) in v.args.iter().enumerate() {
+                    let l = of[x.id as usize];
+                    if l >= 0 && use_of(v, p) == USE_ESCAPE {
+                        setb(&mut given, l as usize);
+                    }
+                }
+                let mut live = empty.clone();
+                let mut l = 0;
+                while l < nl {
+                    if mem[l] && (bit(&given, l) || bit(&may, l) && (bit(&amb, l) || bit(&r, l))) {
+                        setb(&mut live, l);
+                        if !bit(&must, l) {
+                            out.zero[l] = true;
+                        }
+                    }
+                    l += 1;
+                }
+                out.at[v.id as usize] = live;
+            }
+            step_writes(v, &mut may, false);
+            step_writes(v, &mut must, true);
+            i += 1;
+        }
+    }
+    out
+}

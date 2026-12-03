@@ -687,18 +687,57 @@ fn scan_frames(regs: &mut SavedRegs, it0: FrameIter, hi: usize, dst: usize) {
             crate::rt::gc::scan_into(fsp, fsp + 8 * any, dst);
             // The words live at the call in progress (docs/stackmaps.md).
             let cs = m.call(fr.pc);
-            let mut w = any;
-            while w < frame / 8 {
-                if cs.live(w) {
+            let clobber = clobber_dead();
+            let area = m.area();
+            let mut words = m.live_words(&cs);
+            while let Some((w, live)) = words.next() {
+                if live {
                     crate::rt::gc::scan_into(fsp + 8 * w, fsp + 8 * w + 8, dst);
+                } else if clobber && w >= area && !is_saved(m, fr.fp, fsp + 8 * w) {
+                    unsafe {
+                        *((fsp + 8 * w) as *mut usize) = CLOBBERED | w;
+                    }
                 }
-                w += 1;
             }
             scan_regs(&regs.frame(m, fr.fp, cs.mask), dst);
         }
     }
     crate::rt::gc::scan_into(it.top(), hi, dst);
     scan_regs(&regs.flush(), dst);
+}
+
+// NAVI_DEBUG=clobberdead (as Go's -clobberdead): the collector overwrites
+// the pointer words of a frame dead at its call (docs/stackmaps.md) with
+// CLOBBERED | the word's index, so code reading one after all faults
+// there. (Not the call area's, whose argument words that are not pointers
+// are read; nor the slots a frame saved registers in.)
+static mut CLOBBER: u8 = 0;
+const CLOBBERED: usize = 0x7eadde0000000000;
+
+fn clobber_dead() -> bool {
+    unsafe {
+        if CLOBBER == 0 {
+            CLOBBER = if crate::rt::native::debug_on("clobberdead") {
+                2
+            } else {
+                1
+            };
+        }
+        CLOBBER == 2
+    }
+}
+
+// Whether a is a slot one of m's saved registers is in (its frame at fp).
+fn is_saved(m: &StackMap, fp: usize, a: usize) -> bool {
+    let mut j = 0;
+    while j < m.nsaved() {
+        let (_, off) = m.saved(j);
+        if fp.wrapping_add(off) == a {
+            return true;
+        }
+        j += 1;
+    }
+    false
 }
 
 // [lo, fp) of the frame at fp but the slots its map's saved registers are
@@ -5093,12 +5132,11 @@ fn move_frames(sp: usize, lo: usize, hi: usize, delta: usize) {
             // The words live at the call in progress (as Go's adjustframe:
             // a dead one is never read again).
             let cs = m.call(fr.pc);
-            w = any;
-            while w < frame / 8 {
-                if cs.live(w) {
+            let mut words = m.live_words(&cs);
+            while let Some((w, live)) = words.next() {
+                if live {
                     mv_adj(fsp + 8 * w, lo, hi, delta);
                 }
-                w += 1;
             }
             let mask = if !exact && m.runtime() {
                 0x1ff
@@ -5556,15 +5594,21 @@ pub fn debug_stack_refs(lo: usize, hi: usize, indent: usize) {
                             pc,
                         );
                         let cs = m.call(pc);
+                        let mut words = m.live_words(&cs);
+                        let mut next = words.next();
                         let mut w = any;
                         while w < frame / 8 {
-                            let what = if cs.live(w) {
-                                "pointer slot live at the call"
-                            } else if m.ptr_word(w) {
-                                "pointer slot dead at the call (not scanned)"
-                            } else {
-                                "slot the map says holds no pointer"
-                            };
+                            let mut what = "slot the map says holds no pointer";
+                            if let Some((pw, live)) = next {
+                                if pw == w {
+                                    what = if live {
+                                        "pointer slot live at the call"
+                                    } else {
+                                        "pointer slot dead at the call (not scanned)"
+                                    };
+                                    next = words.next();
+                                }
+                            }
                             dref_range(indent, g, fsp + 8 * w, fsp + 8 * w + 8, lo, hi, what, pc);
                             w += 1;
                         }

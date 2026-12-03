@@ -51,11 +51,14 @@ impl Gen {
         if fm.len() == 0 {
             return fm;
         }
-        // Each call: its return offset / code unit, the mask of the saved
-        // registers holding pointers << 32, and the index of the bitmap of
-        // the words live there << 41 (0: the function's, every word that
-        // may hold a pointer, for a call made without a tag).
+        // Each call: (its return offset / code unit) << 9 | the mask of the
+        // saved registers holding pointers there, 4 bytes, two in a word;
+        // then the index of the bitmap of the words live there, 2 bytes,
+        // four in a word (0: the function's, every word that may hold a
+        // pointer, for a call made without a tag).
         fm.push(calls.len() as u64);
+        let mut idx: Vec<u64> = Vec::new();
+        let mut half = 0u64;
         let mut ci = 0;
         while ci < calls.len() {
             let c = calls[ci];
@@ -72,15 +75,64 @@ impl Gen {
             } else {
                 0
             };
-            fm.push((ret / self.ti.code_unit) | mask << 32 | live << 41);
+            let e = (ret / self.ti.code_unit) << 9 | mask;
+            if ci % 2 == 0 {
+                half = e;
+            } else {
+                fm.push(half | e << 32);
+            }
+            idx.push(live);
             ci += 1;
         }
-        // The bitmaps (each as long as the function's).
-        fm.push(self.cur_lives_tab.len() as u64);
-        for b in self.cur_lives_tab.iter() {
-            for w in b.iter() {
-                fm.push(*w);
+        if calls.len() % 2 == 1 {
+            fm.push(half);
+        }
+        let mut k = 0;
+        while k < idx.len() {
+            let mut w = 0u64;
+            let mut j = 0;
+            while j < 4 && k + j < idx.len() {
+                w = w | (idx[k + j] & 0xffff) << (16 * j) as u32;
+                j += 1;
             }
+            fm.push(w);
+            k += 4;
+        }
+        // The bitmaps: how many, the bytes of each (a bit per word the
+        // function's bitmap has) | the call area's words << 32, then
+        // them, packed.
+        let nlive = self.cur_lives_tab.len();
+        let mut nptr = 0;
+        if nlive > 0 {
+            for w in self.cur_lives_tab[0].iter() {
+                nptr += w.count_ones() as usize;
+            }
+        }
+        let nbytes = (nptr + 7) / 8;
+        fm.push(nlive as u64);
+        fm.push(nbytes as u64 | self.cur_area << 32);
+        let mut bytes: Vec<u8> = Vec::new();
+        for b in self.cur_lives_tab.iter() {
+            let mut i = 0;
+            while i < nbytes {
+                bytes.push(if i / 8 < b.len() {
+                    (b[i / 8] >> (8 * (i % 8)) as u32) as u8
+                } else {
+                    0
+                });
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            let mut w = 0u64;
+            let mut j = 0;
+            while j < 8 && i + j < bytes.len() {
+                w = w | (bytes[i + j] as u64) << (8 * j) as u32;
+                j += 1;
+            }
+            fm.push(w);
+            i += 8;
         }
         // Flag 4: the four words after the calls say where this function's
         // parameters are in its caller's outgoing area and its result in the
@@ -239,6 +291,29 @@ impl FnGen {
             }
             sl += 1;
         }
+        // The memory locals' pointer words, by the calls they are live at
+        // (crate::ssa::stacklive).
+        let mut lwords: Vec<(usize, Vec<i64>)> = Vec::new();
+        let nloc = self.f.locals.len();
+        let mut li = 0;
+        while li < nloc {
+            if self.loff[li] < 0 {
+                let t = self.ltypes[li];
+                if t.kind != types::K_NEVER {
+                    let l = self.g.lay_of(t);
+                    if l.ptrs.len() > 0 {
+                        let mut ws: Vec<i64> = Vec::new();
+                        for p in l.ptrs.iter() {
+                            let off = self.loff[li] + *p;
+                            clear_ptr_bit(&mut base, frame, any, off);
+                            ws.push(off);
+                        }
+                        lwords.push((li, ws));
+                    }
+                }
+            }
+            li += 1;
+        }
         let mut whole_area = bits.clone();
         let mut aw = 0;
         while aw < area {
@@ -259,6 +334,16 @@ impl FnGen {
             for (s, off) in spill.iter() {
                 if *s / 64 < live.len() && (live[*s / 64] >> (*s % 64) as u32) & 1 != 0 {
                     set_ptr_bit(&mut b, frame, any, *off);
+                }
+            }
+            if t < self.ssa_locals.len() {
+                let ll = self.ssa_locals[t];
+                for (l, ws) in lwords.iter() {
+                    if *l / 64 < ll.len() && (ll[*l / 64] >> (*l % 64) as u32) & 1 != 0 {
+                        for o in ws.iter() {
+                            set_ptr_bit(&mut b, frame, any, *o);
+                        }
+                    }
                 }
             }
             // Its call area's live words (call_area; -1: all of it).
@@ -287,8 +372,31 @@ impl FnGen {
             lives.push(ix);
             t += 1;
         }
+        // Each call's bitmap has a bit per word the function's has (as Go's
+        // stack maps cover the pointer slots only): bit k is the k-th
+        // such word.
+        let mut ctab: Vec<Vec<u64>> = Vec::new();
+        for b in tab.iter() {
+            let mut c: Vec<u64> = Vec::new();
+            let mut k = 0usize;
+            let mut i = 0usize;
+            while i < bits.len() * 64 {
+                if (bits[i / 64] >> (i % 64) as u32) & 1 != 0 {
+                    if k % 64 == 0 {
+                        c.push(0);
+                    }
+                    if (b[i / 64] >> (i % 64) as u32) & 1 != 0 {
+                        c[k / 64] = c[k / 64] | 1u64 << (k % 64) as u32;
+                    }
+                    k += 1;
+                }
+                i += 1;
+            }
+            ctab.push(c);
+        }
         self.g.cur_lives = lives;
-        self.g.cur_lives_tab = tab;
+        self.g.cur_lives_tab = ctab;
+        self.g.cur_area = area as u64;
         meta.push(frame as u64);
         meta.push(if rt { MAP_RUNTIME } else { 0 });
         meta.push(any as u64);
@@ -460,6 +568,22 @@ impl FnGen {
         m.prologue(frame);
         for sv in self.saved.iter() {
             m.store(8, sv.0, FP, sv.1);
+        }
+        // The memory locals live at a call where not every path wrote them
+        // start zeroed (as Go's needzero): their words held what an earlier
+        // frame left there (docs/stackmaps.md).
+        let mut zl = 0;
+        while zl < self.ssa_zero_locals.len() {
+            if self.ssa_zero_locals[zl] && self.loff[zl] < 0 {
+                let t = self.ltypes[zl];
+                if t.kind != types::K_NEVER {
+                    let l = self.g.lay_of(t);
+                    for p in l.ptrs.iter() {
+                        m.store_zero(8, FP, self.loff[zl] + *p);
+                    }
+                }
+            }
+            zl += 1;
         }
         // CTX, RET and LOC are kept only by functions that read them
         // (direct callers do not set the others: see ssa_call).
