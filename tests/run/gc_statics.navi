@@ -1,0 +1,131 @@
+// The statics are scanned by their types (docs/statics.md, as Go's gcdata):
+// a pointer in a static keeps its object, an address in an integer static
+// does not; a pointer stored in a static while a collection marks is kept
+// (the write barrier: a cycle scans the statics once, as it starts).
+
+use std::gc::{self, Weak};
+use std::sync::Mutex;
+
+struct Obj { v: i64, pad: [i64; 4] }
+
+static mut HELD: Option<&Obj> = None;
+static mut ADDR: usize = 0;
+static mut LIST: Vec<&Obj> = Vec::new();
+static LIST_MU: Mutex = Mutex::new();
+// Made by its initializer (in place, with the barrier).
+static mut MADE: Vec<String> = made();
+
+fn made() -> Vec<String> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < 100 {
+        v.push(`made ${i}`.to_string());
+        i += 1;
+    }
+    v
+}
+
+// (In a frame of its own: the loop's would keep upgrade's result, which a
+// map says is live there, docs/stackmaps.md.)
+#[inline(never)]
+fn alive(w: &Weak<Obj>) -> bool {
+    w.upgrade().is_some()
+}
+
+fn collect_twice() {
+    gc::collect();
+    gc::collect();
+}
+
+// On a thread of its own (no stale copy on this stack): o in HELD, p's
+// address only in ADDR, weak references to both.
+fn store() -> (Weak<Obj>, Weak<Obj>) {
+    std::thread::spawn(|| {
+        let o = &Obj { v: 1, pad: [1; 4] };
+        let p = &Obj { v: 2, pad: [2; 4] };
+        unsafe {
+            HELD = Some(o);
+            ADDR = p as *const Obj as usize;
+        }
+        (Weak::new(o), Weak::new(p))
+    }).join().unwrap()
+}
+
+#[test]
+fn a_pointer_static_keeps_its_object_an_integer_one_does_not() {
+    let (wo, wp) = store();
+    // (NAVI_DEBUG=staticwhole scans the statics whole, ADDR too.)
+    let whole = match std::env::var("NAVI_DEBUG") {
+        Ok(v) => v.contains("staticwhole"),
+        Err(_) => false,
+    };
+    // (A collection now and then still finds a dead object alive: see
+    // collections_release.)
+    let mut k = 0;
+    while !whole && k < 5 && alive(&wp) {
+        if k > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(20 << k));
+        }
+        collect_twice();
+        k += 1;
+    }
+    assert_msg(whole || !alive(&wp), "an object only an integer static holds was kept");
+    assert_eq(wo.upgrade().unwrap().v, 1);
+    assert_eq(unsafe { HELD.unwrap().pad[3] }, 1);
+    unsafe {
+        HELD = None;
+    }
+}
+
+#[test]
+fn values_stored_while_collecting_are_kept() {
+    // Threads store into a static while others allocate (collections run
+    // meanwhile, and gc::collect too); every value stays whole.
+    let n = 4;
+    let per = 2000;
+    let mut hs = Vec::new();
+    for t in 0..n {
+        hs.push(std::thread::spawn(|| {
+            let mut i = 0;
+            while i < per {
+                let o = &Obj { v: t * per + i, pad: [t * per + i; 4] };
+                LIST_MU.lock();
+                unsafe {
+                    LIST.push(o);
+                }
+                LIST_MU.unlock();
+                if i % 500 == 0 {
+                    gc::collect();
+                }
+                std::hint::black_box(Vec::<u8>::with_capacity(256));
+                i += 1;
+            }
+        }));
+    }
+    for h in hs.iter() {
+        h.join().unwrap();
+    }
+    collect_twice();
+    let mut sum = 0;
+    unsafe {
+        assert_eq(LIST.len(), (n * per) as usize);
+        for o in LIST.iter() {
+            assert_eq(o.pad[0], o.v);
+            assert_eq(o.pad[3], o.v);
+            sum += o.v;
+        }
+        LIST = Vec::new();
+    }
+    let m = n * per;
+    assert_eq(sum, m * (m - 1) / 2);
+}
+
+#[test]
+fn a_static_made_by_its_initializer_stays() {
+    collect_twice();
+    unsafe {
+        assert_eq(MADE.len(), 100);
+        assert_eq(MADE[0].as_str(), "made 0");
+        assert_eq(MADE[99].as_str(), "made 99");
+    }
+}

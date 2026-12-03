@@ -117,6 +117,12 @@ struct Part {
     // Where the maps start in DATA_CONST and end.
     maps: u64,
     maps_end: u64,
+    // The table's gcdata (objdata::gcdata_bits): where its bits are in
+    // DATA_CONST (0: none), how many words, and where the words start in
+    // DATA (_navi_data_start).
+    gc_at: u64,
+    gc_words: u64,
+    gc_base: u64,
     // Whether no symbol starts a section (its first atom has none).
     bare: Vec<bool>,
 }
@@ -175,9 +181,13 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
         s += 1;
     }
     let mut ftab_off = -1i64;
+    let mut data_off = 0u64;
     for sy in p.syms.iter() {
         if sy.name == "_navi_ftab" {
             ftab_off = sy.off as i64;
+        }
+        if sy.name == "_navi_data_start" {
+            data_off = sy.off;
         }
         if (program_wide(sy.name.as_str()) && sy.name != "_navi_ftab")
             || inner_label(sy.name.as_str(), sy.sec)
@@ -226,6 +236,9 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
         entries: Vec::new(),
         maps: 0,
         maps_end: 0,
+        gc_at: 0,
+        gc_words: 0,
+        gc_base: 0,
         bare,
     };
     // Each atom's relocations (counted, then placed).
@@ -285,8 +298,14 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
         let a = find(&part.starts[obj::DATA_CONST], off);
         part.ftab = a as i64;
         let n = rd(&dc, off as usize, 4);
-        part.maps = off + rd(&dc, off as usize + 16, 8);
+        part.maps = off + rd(&dc, off as usize + 16, 4);
         part.maps_end = part.end(p, obj::DATA_CONST, a);
+        let gc = rd(&dc, off as usize + 20, 4);
+        if gc != 0 {
+            part.gc_words = rd(&dc, (off + gc) as usize, 8);
+            part.gc_at = off + gc + 8;
+            part.gc_base = data_off;
+        }
         let mut e = 0;
         while e < n as usize {
             let at = off as usize + 24 + 12 * e;
@@ -584,7 +603,7 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
         pi += 1;
     }
     o.define("_navi_text0", obj::TEXT, 4, false);
-    o.define("_navi_data_start", obj::DATA, 8, false);
+    let data_start = o.define("_navi_data_start", obj::DATA, 8, false);
     // The atoms reached, in order, each as aligned as it was.
     pi = 0;
     while pi < parts.len() {
@@ -615,8 +634,9 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
         }
         pi += 1;
     }
-    o.define("_navi_data_end", obj::DATA, 8, false);
+    let data_end = o.define("_navi_data_end", obj::DATA, 8, false);
     o.zeros(obj::DATA, 8);
+    let gc_rel = gcdata(o, parts, &cuts, data_start, data_end, ftab_at);
     // The merged table: [count, text start (relocated), maps offset from
     // the table], the entries (and their functions, for names_part).
     let mut funcs: Vec<(u64, u64)> = Vec::with_capacity(nentries);
@@ -624,7 +644,8 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
         let mut t: Vec<u8> = Vec::new();
         put(&mut t, nentries as u64, 8);
         put(&mut t, 0, 8);
-        put(&mut t, head_len as u64, 8);
+        put(&mut t, head_len as u64, 4);
+        put(&mut t, gc_rel, 4);
         pi = 0;
         while pi < parts.len() {
             let c = cuts[pi];
@@ -819,6 +840,57 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
 // does, then the file and the inlined call (+1; 0: none) that do. An
 // inline tree (as Go's): a call count, then for each the function's name,
 // the inlined call it is in (+1; 0: none), and its file and line.
+// The program's gcdata (objdata::gcdata_bits) from the parts', each
+// reached atom's words where it went, appended to DATA_CONST: where it is
+// from the table (0: none, a part has none).
+fn gcdata(
+    o: &mut Object,
+    parts: &Vec<&mut Object>,
+    cuts: &Vec<&mut Part>,
+    data_start: u64,
+    data_end: u64,
+    ftab_at: u64,
+) -> u64 {
+    let mut ptr_words: Vec<u64> = Vec::new();
+    let mut pi = 0;
+    while pi < parts.len() {
+        let p = parts[pi];
+        let c = cuts[pi];
+        if c.gc_at == 0 {
+            return 0;
+        }
+        let dc = p.sects[obj::DATA_CONST];
+        let mut a = 0;
+        while a < c.starts[obj::DATA].len() {
+            if c.live[obj::DATA][a] {
+                let st = c.starts[obj::DATA][a];
+                let en = c.end(p, obj::DATA, a);
+                let mut w = if st > c.gc_base {
+                    (st - c.gc_base + 7) / 8
+                } else {
+                    0
+                };
+                while w < c.gc_words && c.gc_base + 8 * w < en {
+                    let b = dc[(c.gc_at + w / 8) as usize];
+                    if b & (1u8 << (w % 8) as u32) != 0 {
+                        let off = c.to[obj::DATA][a] + c.gc_base + 8 * w - st;
+                        ptr_words.push((off - data_start) / 8);
+                    }
+                    w += 1;
+                }
+            }
+            a += 1;
+        }
+        pi += 1;
+    }
+    let bits = crate::backend::objdata::gcdata_bits((data_end - data_start) / 8, &ptr_words);
+    let mut sect = o.sects[obj::DATA_CONST];
+    align_to(&mut sect, 8);
+    let at = sect.len() as u64;
+    sect.extend_from_slice(bits.as_slice());
+    at - ftab_at
+}
+
 fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
     if o.funcs.len() == 0 {
         return;

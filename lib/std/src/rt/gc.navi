@@ -893,12 +893,15 @@ fn alloc_mt(size: usize, noscan: bool, mask: usize, tw: usize) -> *mut u8 {
         }
         // The shared lists have locks of their own (as Go's mcentral); the
         // runtime lock only for a collection. Not started by a G holding an
-        // object lock (as Go's gcStart with m.locks): the collection takes
-        // the runtime lock and may wait for a G that waits for that object
-        // lock (the cleanup G parking with its list's lock under
-        // NAVI_DEBUG=gcminheap: every M then waited for the runtime lock);
-        // the next allocation without one starts it.
-        if ALLOCATED >= NEXT_GC && !crate::rt::sched::holds_object_locks() {
+        // object lock or the runtime lock (as Go's gcStart with m.locks):
+        // the collection takes the runtime lock and may wait for a G that
+        // waits for that object lock (the cleanup G parking with its list's
+        // lock under NAVI_DEBUG=gcminheap: every M then waited for the
+        // runtime lock); and the runtime's own allocations under its lock
+        // (a cycle starting its marker Gs) would start a cycle inside
+        // another, again and again under gcminheap, until a stop of the
+        // world waited for ever. The next allocation without one starts it.
+        if ALLOCATED >= NEXT_GC && !crate::rt::sched::holds_locks() {
             // Again under the lock: another G may have collected meanwhile
             // (else each waiter would start another cycle).
             crate::rt::sched::lock();
@@ -1600,6 +1603,52 @@ pub(crate) fn scan_range(lo: usize, hi: usize) {
 /// barrier buffer).
 pub(crate) fn scan_into(lo: usize, hi: usize, dst: usize) {
     scan(lo, hi, dst);
+}
+
+// The statics (docs/statics.md, as Go's gcdata): the words their types say
+// hold pointers, by the map the compiler put in the stack map table (the
+// high half of its third word: where it is from the table; 0 for none, a
+// table v0.0.12 made). Without one, or with NAVI_DEBUG=staticwhole, every
+// word from _navi_data_start to _navi_data_end, conservatively.
+static mut STATICS: u8 = 0; // 0 unknown, 1 by the map, 2 whole
+static mut STATIC_BITS: usize = 0;
+static mut STATIC_WORDS: usize = 0;
+
+// Whether the statics are scanned by their map: their pointers are written
+// with the write barrier then (the initializers too), and a cycle scans
+// them once, as it starts.
+fn statics_by_map() -> bool {
+    if STATICS == 0 {
+        let t = crate::rt::func_table();
+        let at = unsafe { *((t + 20) as *const u32) } as usize;
+        if at != 0 && !crate::rt::native::debug_on("staticwhole") {
+            STATIC_WORDS = unsafe { *((t + at) as *const u64) } as usize;
+            STATIC_BITS = t + at + 8;
+            STATICS = 1;
+        } else {
+            STATICS = 2;
+        }
+    }
+    STATICS == 1
+}
+
+// Marks what the statics point to (onto the main mark stack).
+fn scan_statics() {
+    let ds = crate::ptr::untraced(crate::rt::data_start());
+    if statics_by_map() {
+        scan_bitmap(ds, 8 * STATIC_WORDS, STATIC_BITS, STATIC_WORDS, MAIN);
+    } else {
+        scan_range(ds, crate::ptr::untraced(crate::rt::data_end()));
+    }
+}
+
+// Whether the static word at data + off is scanned.
+fn static_scanned(off: usize) -> bool {
+    if !statics_by_map() {
+        return true;
+    }
+    let w = off / 8;
+    w < STATIC_WORDS && ldb(STATIC_BITS + w / 8) & (1u8 << (w % 8) as u32) != 0
 }
 
 /// The collector's mark stack (for sched's scans with the world stopped).
@@ -2304,8 +2353,8 @@ static mut MARK_LK: usize = 0;
 
 static mut COLLECTING: bool = false;
 
-/// The registers of the collecting thread, spilled where the root scan of
-/// the data section sees them.
+/// The registers of the collecting thread when it scans its own stack
+/// (scan_own_stack: as its frames' maps say).
 static mut SAVED_REGS: [usize; 10] = [0; 10];
 
 /// Runs a full collection.
@@ -2333,20 +2382,9 @@ fn collect_locked() {
     crate::rt::sched::stop_the_world();
     // The spans the Ms kept go back to the shared lists (sweep rebuilds them).
     crate::rt::sched::flush_caches();
-    crate::rt::spill_registers(&mut SAVED_REGS as *mut [usize; 10] as *mut usize);
-    // From the stack pointer: this frame holds the callers' registers saved
-    // by its prologue.
-    let lo = crate::ptr::untraced(crate::rt::stack_pointer());
-    crate::rt::sched::scan_stack(
-        lo,
-        crate::ptr::untraced(crate::rt::frame_address()),
-        crate::rt::sched::current_stack_hi(),
-    );
+    scan_own_stack();
     crate::rt::sched::scan_other_stacks();
-    scan_range(
-        crate::ptr::untraced(crate::rt::data_start()),
-        crate::ptr::untraced(crate::rt::data_end()),
-    );
+    scan_statics();
     scan_cleanups();
     drain();
     sweep_specials();
@@ -2972,10 +3010,7 @@ fn start_cycle() {
     set_marking(true);
     // The statics now; the stacks while the program runs (the barrier
     // keeps what a G moves between its stack and the heap meanwhile).
-    scan_range(
-        crate::ptr::untraced(crate::rt::data_start()),
-        crate::ptr::untraced(crate::rt::data_end()),
-    );
+    scan_statics();
     scan_cleanups();
     let conc = conc_stacks();
     STK_CUR = crate::rt::sched::all_head();
@@ -3050,10 +3085,12 @@ fn finish_cycle() {
     crate::rt::sched::scan_unscanned(CYCLE_NO);
     STACKS_DONE = true;
     let t2 = crate::rt::native::monotonic_nanos();
-    scan_range(
-        crate::ptr::untraced(crate::rt::data_start()),
-        crate::ptr::untraced(crate::rt::data_end()),
-    );
+    // The statics again only if they are scanned whole: then their writes
+    // may have had no barrier (a v0.0.12 program's initializers, integer
+    // statics holding addresses).
+    if !statics_by_map() {
+        scan_statics();
+    }
     scan_cleanups();
     let s0 = SCAN_DONE;
     drain();
@@ -3167,17 +3204,9 @@ fn verify_marks() {
     if VERIFY_ROOTS {
         // The roots again, the world stopped: this stack, the others with
         // their saved registers, the statics, the cleanups' arguments.
-        crate::rt::spill_registers(&mut SAVED_REGS as *mut [usize; 10] as *mut usize);
-        crate::rt::sched::scan_stack(
-            crate::ptr::untraced(crate::rt::stack_pointer()),
-            crate::ptr::untraced(crate::rt::frame_address()),
-            crate::rt::sched::current_stack_hi(),
-        );
+        scan_own_stack();
         crate::rt::sched::scan_other_stacks();
-        scan_range(
-            crate::ptr::untraced(crate::rt::data_start()),
-            crate::ptr::untraced(crate::rt::data_end()),
-        );
+        scan_statics();
         scan_cleanups();
     }
     drain();
@@ -3813,7 +3842,11 @@ fn retainers(lo: usize, hi: usize, depth: usize, indent: usize) {
             dindent(indent);
             dput("static word at data + ");
             dnum(a - ds, true);
-            dput("\n");
+            dput(if static_scanned(a - ds) {
+                "\n"
+            } else {
+                " (no pointer: not scanned)\n"
+            });
         }
         a += 8;
     }
