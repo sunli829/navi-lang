@@ -3403,7 +3403,14 @@ fn ms_record(g: *mut G) {
 }
 
 // A G stopped in morestack for a stop of the world (ms_record done: a
-// collector scans it from there) waits until the world starts again.
+// collector scans it from there) waits until the world starts again, and
+// leaves the stop running again, then looks at whether another began (it
+// sets STW before looking at the Gs: one of the two sees the other, as an M
+// starting a G does, mloop); if one did, it stops for that one too, with
+// what ms_record saved still there. (Leaving once STW was clear, a stop that
+// began meanwhile found the G stopped and scanned it while it ran on: its
+// records restored, the scan took it as switched away, from an SP its stack
+// had since moved from.)
 #[inline(never)]
 fn ms_stw_wait(g: *mut G) {
     unsafe {
@@ -3414,9 +3421,15 @@ fn ms_stw_wait(g: *mut G) {
             (*g).entry_sp + 256 + 16,
             *(((*g).entry_sp + 256 + 16 + 8) as *const usize),
         );
-        crate::rt::atomic_store(&mut (*g).sys as *mut usize, SYS_STOPPED);
-        while crate::rt::atomic_load(&mut STW as *mut usize) != 0 {
-            os_yield();
+        loop {
+            crate::rt::atomic_store(&mut (*g).sys as *mut usize, SYS_STOPPED);
+            while crate::rt::atomic_load(&mut STW as *mut usize) != 0 {
+                os_yield();
+            }
+            crate::rt::atomic_store(&mut (*g).sys as *mut usize, SYS_RUNNING);
+            if crate::rt::atomic_load(&mut STW as *mut usize) == 0 {
+                return;
+            }
         }
     }
 }
@@ -5507,7 +5520,6 @@ pub fn morestack() -> usize {
             (*g).ms_fp = saved.0;
             (*g).ms_sp = saved.1;
             (*g).ms_pc = saved.2;
-            crate::rt::atomic_store(&mut (*g).sys as *mut usize, SYS_RUNNING);
         }
         // A marker asked: the G scans its own stack (stopped here, as a
         // collector would scan it: morestack's frames and the registers the
@@ -6143,10 +6155,15 @@ pub fn stop_the_world() {
     crate::rt::atomic_store(&mut STW as *mut usize, 1);
     // Every G on an M, whatever its status: a G changes its status before
     // it switches away (yield, park), and runs until its context is saved.
+    // (Each M's G read atomically, after STW is set: an M sets its G, then
+    // looks at STW (mloop), and one of the two must see the other. A plain
+    // load could be done before the store of STW (arm64's stlr orders only
+    // what comes before it): both missed, a G started meanwhile ran on
+    // through the collection, scanned as one switched away.)
     let mut m = MS as *mut M;
     while !m.is_null() {
         unsafe {
-            let g = (*m).cur;
+            let g = crate::rt::atomic_load(&mut (*m).cur as *mut *mut G as *mut usize) as *mut G;
             if !g.is_null() && crate::ptr::untraced(g) != crate::ptr::untraced(me) {
                 (*g).poisoned = true;
                 crate::rt::atomic_store(&mut (*g).guard as *mut usize, 18446744073709551615);
@@ -6159,7 +6176,8 @@ pub fn stop_the_world() {
         m = MS as *mut M;
         while !m.is_null() {
             unsafe {
-                let g = (*m).cur;
+                let g =
+                    crate::rt::atomic_load(&mut (*m).cur as *mut *mut G as *mut usize) as *mut G;
                 if !g.is_null() && crate::ptr::untraced(g) != crate::ptr::untraced(me) {
                     let st = crate::rt::atomic_load(&mut (*g).sys as *mut usize);
                     // (One a marker is scanning goes back to blocked, then is
