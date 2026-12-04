@@ -150,10 +150,15 @@ pub struct G {
     // Set by sysmon when the G has run for a time slice: it yields at its
     // next check (a prologue's or a loop's; see morestack).
     preempt: usize,
-    // While it yields inside morestack: the frame record above morestack's
-    // stub, where a collector's scan turns precise (as for a G stopped
-    // there; 0: not yielding there).
+    // While it is stopped in morestack (for a stop of the world, or
+    // scanning itself): the frame of morestack where it stopped, its SP and
+    // a return address into it, and the registers it held there (as
+    // enter_blocked's; ms_record): the scan starts there, precisely
+    // (docs/precisestops.md). 0: not stopped there.
     ms_fp: usize,
+    ms_sp: usize,
+    ms_pc: usize,
+    ms_regs: [usize; 10],
     // Windows' main G: where its stack's reservation starts (stack_lo is
     // where the committed part does; see commit_more). 0 otherwise.
     reserve_lo: usize,
@@ -603,6 +608,7 @@ fn scan_stack_regs(sp: usize, fp0: usize, hi: usize, r: usize, r_hi: usize, dst:
         hi,
         r,
         r_hi,
+        0,
         dst,
     );
 }
@@ -619,7 +625,7 @@ const NSAVED: usize = 2;
 // area at sp, each as the frame out that uses it says (a dead pointer one
 // still holds is no root), then the frames from the function that switched
 // (its frame pointer fp, its return address pc) out, by their maps.
-fn scan_switched(sp: usize, fp: usize, pc: usize, hi: usize, dst: usize) {
+fn scan_switched(sp: usize, fp: usize, pc: usize, hi: usize, stub: usize, dst: usize) {
     stack_mode();
     if STACKMAP != 1 || fp < sp + SWITCH_AREA || fp >= hi || pc == 0 {
         scan_stack_into(sp, fp, hi, dst);
@@ -640,6 +646,7 @@ fn scan_switched(sp: usize, fp: usize, pc: usize, hi: usize, dst: usize) {
         hi,
         0,
         0,
+        stub,
         dst,
     );
 }
@@ -654,7 +661,15 @@ pub fn caller_pc() -> usize {
 /// the one at fp (of the function at pc) out, its callee-saved registers as
 /// spilled at regs (x19 + k, x64 rbx and r12, at 8 * k), each a pointer or
 /// not as the frame out that uses it says.
-pub fn scan_own(sp: usize, fp: usize, pc: usize, hi: usize, regs_at: usize, dst: usize) {
+pub fn scan_own(
+    sp: usize,
+    fp: usize,
+    pc: usize,
+    hi: usize,
+    regs_at: usize,
+    stub: usize,
+    dst: usize,
+) {
     stack_mode();
     if STACKMAP != 1 || fp < sp || fp >= hi {
         scan_stack_into(sp, fp, hi, dst);
@@ -674,6 +689,7 @@ pub fn scan_own(sp: usize, fp: usize, pc: usize, hi: usize, regs_at: usize, dst:
         hi,
         0,
         0,
+        stub,
         dst,
     );
 }
@@ -691,6 +707,7 @@ fn scan_frames(
     hi: usize,
     r: usize,
     r_hi: usize,
+    stub: usize,
     dst: usize,
 ) {
     let mut ss = StackScan::new(lo, hi);
@@ -699,6 +716,10 @@ fn scan_frames(
     }
     let mut it = it0;
     while let Some(fr) = it.next() {
+        if stub != 0 && fr.fp == stub {
+            stub_area(&mut ss, &mut it, stub, dst);
+            continue;
+        }
         let m = &fr.map;
         ss.add_objects(m, fr.fp, fr.pc);
         if m.whole() && m.exists() {
@@ -1103,23 +1124,44 @@ fn scan_saved(g: *mut G, dst: usize) {
     unsafe {
         let sys = (*g).sys;
         let state = sys << 8 | (*g).status as usize;
-        if (*g).ms_fp == 0 && sys == SYS_RUNNING {
+        let stub = stub_frame(g);
+        if (*g).ms_fp != 0 {
+            // Stopped in morestack: from where it stopped, with the
+            // registers ms_record saved, precisely (docs/precisestops.md).
+            crate::rt::events::record(
+                crate::rt::events::SCAN,
+                crate::ptr::untraced(g),
+                crate::rt::events::STOPPED,
+                state,
+            );
+            scan_own(
+                (*g).ms_sp,
+                (*g).ms_fp,
+                (*g).ms_pc,
+                (*g).stack_hi,
+                crate::ptr::untraced(&(*g).ms_regs as *const [usize; 10]),
+                stub,
+                dst,
+            );
+            return;
+        }
+        if sys == SYS_RUNNING {
             // Switched away: its registers are in the switch's area (the
             // ones in regs are from a blocking call before, stale). Not one
             // blocked in C and claimed or being scanned (its registers in
-            // regs, blk_pc its return address), nor one stopped in
-            // morestack (ms_fp): their sp, fp and pc are not a switch's.
+            // regs, blk_pc its return address): their sp, fp and pc are not
+            // a switch's.
             crate::rt::events::record(
                 crate::rt::events::SCAN,
                 crate::ptr::untraced(g),
                 crate::rt::events::SWITCHED,
                 state,
             );
-            scan_switched((*g).sp, (*g).fp, (*g).pc, (*g).stack_hi, dst);
+            scan_switched((*g).sp, (*g).fp, (*g).pc, (*g).stack_hi, stub, dst);
             return;
         }
         let r = crate::ptr::untraced(&(*g).regs as *const [usize; 10]);
-        if (*g).ms_fp == 0 && (*g).blk_pc != 0 {
+        if (*g).blk_pc != 0 {
             // Blocked outside navi code: its registers as enter_blocked
             // saved them, each as the frame out that uses it says, and the
             // frames from enter_blocked's caller out.
@@ -1129,23 +1171,17 @@ fn scan_saved(g: *mut G, dst: usize) {
                 crate::rt::events::BLOCKED,
                 state,
             );
-            scan_own((*g).sp, (*g).fp, (*g).blk_pc, (*g).stack_hi, r, dst);
+            scan_own((*g).sp, (*g).fp, (*g).blk_pc, (*g).stack_hi, r, stub, dst);
             return;
         }
+        // (Not known: whole, with its saved registers.)
         crate::rt::events::record(
             crate::rt::events::SCAN,
             crate::ptr::untraced(g),
-            crate::rt::events::STOPPED,
+            crate::rt::events::WHOLE,
             state,
         );
-        scan_stack_regs(
-            (*g).sp,
-            if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp },
-            (*g).stack_hi,
-            r,
-            r + 80,
-            dst,
-        );
+        scan_stack_regs((*g).sp, (*g).fp, (*g).stack_hi, r, r + 80, dst);
     }
 }
 
@@ -1250,7 +1286,15 @@ pub fn check_roots() {
                 let sys = (*g).sys;
                 let hi = (*g).stack_hi;
                 let mut regs = SavedRegs::new();
-                let it = if (*g).ms_fp == 0 && sys == SYS_RUNNING {
+                let it = if (*g).ms_fp != 0 {
+                    let r = crate::ptr::untraced(&(*g).ms_regs as *const [usize; 10]);
+                    let mut k = 0;
+                    while k < NSAVED {
+                        regs.set(k, r + 8 * k);
+                        k += 1;
+                    }
+                    FrameIter::new((*g).ms_sp, (*g).ms_fp, (*g).ms_pc, hi, 0, StackMap::none())
+                } else if sys == SYS_RUNNING {
                     let mut k = 0;
                     while k < NSAVED {
                         regs.set(k, (*g).sp + 8 * k);
@@ -1264,7 +1308,7 @@ pub fn check_roots() {
                         0,
                         StackMap::none(),
                     )
-                } else if (*g).ms_fp == 0 && (*g).blk_pc != 0 {
+                } else if (*g).blk_pc != 0 {
                     let r = crate::ptr::untraced(&(*g).regs as *const [usize; 10]);
                     let mut k = 0;
                     while k < NSAVED {
@@ -1273,19 +1317,44 @@ pub fn check_roots() {
                     }
                     FrameIter::new((*g).sp, (*g).fp, (*g).blk_pc, hi, 0, StackMap::none())
                 } else {
-                    let fp = if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp };
-                    FrameIter::new((*g).sp, fp, 0, hi, 0, StackMap::none())
+                    FrameIter::new((*g).sp, (*g).fp, 0, hi, 0, StackMap::none())
                 };
-                check_frames(g, it, &mut regs);
+                check_frames(g, it, &mut regs, stub_frame(g));
             }
             g = (*g).all_next;
         }
     }
 }
 
-fn check_frames(g: *mut G, it0: FrameIter, regs: &mut SavedRegs) {
+fn check_frames(g: *mut G, it0: FrameIter, regs: &mut SavedRegs, stub: usize) {
     let mut it = it0;
     while let Some(fr) = it.next() {
+        if stub != 0 && fr.fp == stub {
+            // (The stub's save area: what the entry mask says is a
+            // pointer; then the record below it, docs/precisestops.md.)
+            let into = unsafe { *((stub + 8) as *const usize) };
+            let em = StackMap::of(into);
+            if let Some(mask) = em.entry_mask() {
+                let mut k = 0;
+                while k < 32 {
+                    if (mask >> k as u32) & 1 != 0 {
+                        root_check(g, into, "the stub's saved word ", k, unsafe {
+                            *((stub - 256 + 8 * k) as *const usize)
+                        });
+                    }
+                    k += 1;
+                }
+            }
+            let rec = stub + 16;
+            let (fp, pc) = unsafe { (*(rec as *const usize), *((rec + 8) as *const usize)) };
+            let top = if em.exists() {
+                rec + 16
+            } else {
+                rec + 16 + POLL_AREA
+            };
+            it.resume(fp, pc, top, if em.exists() { em } else { StackMap::none() });
+            continue;
+        }
         let m = &fr.map;
         if !m.exists() {
             regs.flush();
@@ -1347,22 +1416,9 @@ pub fn scan_other_stacks() {
     let mut g = ALL;
     while !g.is_null() {
         unsafe {
+            // (As a mark scans each: by where and how it stopped.)
             if (*g).status != DEAD && !(*g).is_g0 && g != current() {
-                crate::rt::events::record(
-                    crate::rt::events::SCAN,
-                    crate::ptr::untraced(g),
-                    crate::rt::events::WHOLE,
-                    (*g).sys << 8 | (*g).status as usize,
-                );
-                let r = crate::ptr::untraced(&(*g).regs as *const [usize; 10]);
-                scan_stack_regs(
-                    (*g).sp,
-                    if (*g).ms_fp != 0 { (*g).ms_fp } else { (*g).fp },
-                    (*g).stack_hi,
-                    r,
-                    r + 80,
-                    crate::rt::gc::main_dst(),
-                );
+                scan_saved(g, crate::rt::gc::main_dst());
             }
             g = (*g).all_next;
         }
@@ -3144,6 +3200,121 @@ pub fn holds_world() -> bool {
 
 /// Before a call that may block outside navi code (waiting for the lock, a
 /// system call): saves the stack pointer and registers for a collector.
+// The bytes _navi_poll's stub keeps below the loop's SP (floating point
+// registers and a copy of the return address: no pointers) under its
+// record (machine::poll_stub).
+#[cfg(target_arch = "aarch64")]
+const POLL_AREA: usize = 192;
+#[cfg(target_arch = "x86_64")]
+const POLL_AREA: usize = 48;
+#[cfg(target_arch = "wasm32")]
+const POLL_AREA: usize = 0;
+
+// The morestack stub's frame in a walk (stub_frame): the registers it
+// saved, below it, scanned by the entering function's entry mask (the
+// callee-saved ones are its callers', as the stub changes none: they stay
+// with the frames out); then the walk goes on at the record below the
+// stub's (call_morestack's, or _navi_poll's), whose frame is the entering
+// function's caller's (or the loop's).
+fn stub_area(ss: &mut StackScan, it: &mut FrameIter, stub: usize, dst: usize) {
+    let into = unsafe { *((stub + 8) as *const usize) };
+    let em = StackMap::of(into);
+    let save = stub - 256;
+    match em.entry_mask() {
+        Some(mask) => {
+            let mut k = 0;
+            while k < 32 {
+                if (mask >> k as u32) & 1 != 0 {
+                    ss.word(save + 8 * k, dst);
+                }
+                k += 1;
+            }
+        }
+        // (A loop's poll, _navi_poll's stub having no map: any register
+        // may hold a pointer there, docs/precisestops.md step 2; or a map
+        // without the mask, v0.0.12's.)
+        None => ss.range(save, stub, dst),
+    }
+    let rec = stub + 16;
+    let (fp, pc) = unsafe { (*(rec as *const usize), *((rec + 8) as *const usize)) };
+    if em.exists() {
+        it.resume(fp, pc, rec + 16, em);
+    } else {
+        it.resume(fp, pc, rec + 16 + POLL_AREA, StackMap::none());
+    }
+}
+
+// The morestack stub's frame on g's stack (its record, above the 256
+// bytes it saved the registers in) while g is in morestack, else 0: a walk
+// over the stack scans that area by the entering function's entry mask and
+// goes on at the record below the stub's, whose frame is the caller's
+// (docs/precisestops.md).
+pub(crate) fn stub_frame(g: *mut G) -> usize {
+    unsafe {
+        if (*g).ms_depth > 0 && (*g).entry_sp != 0 {
+            (*g).entry_sp + 256
+        } else {
+            0
+        }
+    }
+}
+
+// Where a G stopped in morestack is (its caller's frame, morestack's: SP,
+// FP and a return address into it) and the registers it holds there, for
+// a scan to start from, precisely, as for a G blocked in C (enter_blocked).
+// Uses no callee-saved register (the compiler checks, backend::frame).
+#[inline(never)]
+fn ms_record(g: *mut G) {
+    unsafe {
+        (*g).ms_sp = crate::ptr::untraced(crate::rt::frame_address()) + 16;
+        (*g).ms_pc = *((crate::ptr::untraced(crate::rt::frame_address()) + 8) as *const usize);
+        crate::rt::spill_registers(&mut (*g).ms_regs as *mut [usize; 10] as *mut usize);
+        (*g).ms_fp = *(crate::rt::frame_address() as *const usize);
+    }
+}
+
+// A G stopped in morestack for a stop of the world (ms_record done: a
+// collector scans it from there) waits until the world starts again.
+#[inline(never)]
+fn ms_stw_wait(g: *mut G) {
+    unsafe {
+        (*g).sp = (*g).ms_sp;
+        crate::rt::events::record(
+            crate::rt::events::STOP,
+            crate::ptr::untraced(g),
+            (*g).entry_sp + 256 + 16,
+            *(((*g).entry_sp + 256 + 16 + 8) as *const usize),
+        );
+        crate::rt::atomic_store(&mut (*g).sys as *mut usize, SYS_STOPPED);
+        while crate::rt::atomic_load(&mut STW as *mut usize) != 0 {
+            os_yield();
+        }
+    }
+}
+
+// The running G scans its own stack (a marker asked, as it stops in
+// morestack): from this frame (its call of caller_pc), with the registers
+// spilled here, each as the frame out that uses it says, as the collector
+// scans its own (gc::scan_own_stack); the stub's area by the entry mask.
+// (The registers into ms_regs: no GC allocation here.)
+#[inline(never)]
+fn scan_self(g: *mut G) {
+    unsafe {
+        crate::rt::spill_registers(&mut (*g).ms_regs as *mut [usize; 10] as *mut usize);
+        let lo = crate::ptr::untraced(crate::rt::stack_pointer());
+        let pc = caller_pc();
+        scan_own(
+            lo,
+            crate::ptr::untraced(crate::rt::frame_address()),
+            pc,
+            (*g).stack_hi,
+            crate::ptr::untraced(&(*g).ms_regs as *const [usize; 10]),
+            stub_frame(g),
+            0,
+        );
+    }
+}
+
 // (Also with one OS thread: a callback from C may collect, scanning the
 // blocked G's stack from what this saves, and start threads.)
 #[inline(never)]
@@ -5193,30 +5364,20 @@ pub fn morestack() -> usize {
             return 0;
         }
         if stw && !(*g).is_g0 {
-            // A collector scans from SP to the frame record call_morestack
-            // (or _navi_poll) pushed (above the stub's: morestack's frames
-            // and the registers the stub saved, conservatively), then the
-            // frames of the entering function's callers (a loop's: its own
-            // frame too) by their maps. (The stub's own record returns into
-            // the entering function, whose frame does not exist yet: its map
-            // must not describe its caller's.) ms_fp says so to scan_saved
-            // (as a time slice's yield below), not a switch's area at sp;
-            // restored after (a nested morestack, inside that yield).
-            (*g).sp = crate::ptr::untraced(crate::rt::stack_pointer());
-            (*g).fp = (*g).entry_sp + 256 + 16;
-            let ms_fp0 = (*g).ms_fp;
-            (*g).ms_fp = (*g).fp;
-            crate::rt::events::record(
-                crate::rt::events::STOP,
-                crate::ptr::untraced(g),
-                (*g).fp,
-                *(((*g).fp + 8) as *const usize),
-            );
-            crate::rt::atomic_store(&mut (*g).sys as *mut usize, SYS_STOPPED);
-            while crate::rt::atomic_load(&mut STW as *mut usize) != 0 {
-                os_yield();
-            }
-            (*g).ms_fp = ms_fp0;
+            // A collector scans from this frame by its map, with the
+            // registers ms_record saved, through the stub (its save area by
+            // the entering function's entry mask) to the frames of the
+            // entering function's callers (a loop's: its own frame too) by
+            // theirs (docs/precisestops.md). Restored after (a nested
+            // morestack, inside a time slice's yield).
+            let saved = ((*g).ms_fp, (*g).ms_sp, (*g).ms_pc);
+            // (Right after ms_record, nothing made between: this frame is
+            // as it was at that call while ms_stw_wait runs.)
+            ms_record(g);
+            ms_stw_wait(g);
+            (*g).ms_fp = saved.0;
+            (*g).ms_sp = saved.1;
+            (*g).ms_pc = saved.2;
             crate::rt::atomic_store(&mut (*g).sys as *mut usize, SYS_RUNNING);
         }
         // A marker asked: the G scans its own stack (stopped here, as a
@@ -5235,12 +5396,8 @@ pub fn morestack() -> usize {
                     crate::rt::events::ASKED,
                     0,
                 );
-                scan_stack_into(
-                    crate::ptr::untraced(crate::rt::stack_pointer()),
-                    (*g).entry_sp + 256 + 16,
-                    (*g).stack_hi,
-                    0,
-                );
+                // (From here, precisely: docs/precisestops.md.)
+                scan_self(g);
                 crate::rt::gc::flush_wbuf();
                 (*g).scan_cyc = cyc;
             }
@@ -5338,14 +5495,14 @@ pub fn morestack() -> usize {
             && preemptible(poll, (*g).entry_sp)
         {
             // A time slice is over: other Gs run (as Go's preemption at a
-            // prologue). Parked here, the G is scanned as one stopped here:
-            // conservatively up to the record above the stub, then by the
-            // maps. (Not after moving the stack: morestack's frames are on
-            // the old one until the stub returns; a later check yields.)
+            // prologue). Parked here, the G is scanned as any switched away,
+            // by the maps of its frames from the switch out, through the
+            // stub (its save area by the entering function's entry mask:
+            // docs/precisestops.md). (Not after moving the stack:
+            // morestack's frames are on the old one until the stub returns;
+            // a later check yields.)
             (*g).preempt = 0;
-            (*g).ms_fp = (*g).entry_sp + 256 + 16;
             yield_now();
-            (*g).ms_fp = 0;
             // The limit again: a prologue on the way (a poisoned limit)
             // entered a nested morestack, whose stub cleared it and which
             // returned at once, the outer one having set it already.
@@ -5770,6 +5927,7 @@ fn own_scan(ctx: *mut usize) {
             *((c + 8) as *mut usize),
             *((c + 16) as *mut usize),
             (*g).stack_hi,
+            stub_frame(g),
             *((c + 32) as *mut usize),
         );
     }
