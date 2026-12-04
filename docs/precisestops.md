@@ -40,3 +40,11 @@
 1. morestack 处精确（入口寄存器掩码、从停下处走帧、保存区按掩码）。
 2. 循环轮询处精确（轮询点的栈图项和寄存器掩码）。
 3. 手写例程的描述、gcverify=2 改成 checkmark、`stopcons`、测试、文档。
+
+## 做法（2026-12-04）
+
+- 第 1 步（d5e7375）：入口寄存器掩码（`frame::MAP_ENTRY`、`MAP_ENTRY_WORD`：闭包的环境、结果缓冲区的地址；参数这时已经在调用方的出参区里，`ssa_spill_args`）。停世界时 G 在 `ms_record`（同 `enter_blocked`）记下 morestack 的帧、返回地址和寄存器，紧接着在 `ms_stw_wait` 里等（之间没有新的值，帧和那次调用时一样）；被要求自己扫描时从 `scan_self` 自己的帧开始（同 `scan_own_stack`）；时间片让出时按切走的 G 扫描。走到桩的帧（`stub_frame`：G 在 morestack 里时 `entry_sp + 256`）时，保存区按掩码扫，被调用方保存的寄存器留给外层的帧，再从桩下面的记录接着走（`FrameIter::resume`）。停世界的扫描（`scan_other_stacks`）原来对每个 G 都从未知的第一帧整块扫描、连同旧的保存寄存器，现在和标记一样按它停下的方式扫（`scan_saved`）。
+- 第 2 步：轮询点像调用点一样有自己的一项（标签）：块开头（phi 之后）活着的溢出槽（`stacklive::live_at_calls` 的第二个结果）、留在帧里的局部变量（`LocalsLive::start`）、被调用方保存寄存器里的指针（分配器 `Alloc::start_callee`）；栈图里的轮询表（`MAP_POLLS`）记下每个轮询点保存区里哪些字（其余寄存器，`Alloc::start_ptrs`，经 `Machine::ms_slot`）是指针；`_navi_poll` 存浮点寄存器的那段（`POLL_AREA`）不扫。原来轮询点用函数的整张位图（所有字都算活），保存区整块扫描。
+- 第 3 步：`gcverify=2` 改成 checkmark（`gc::check_marks`），每个漏标的对象记下是谁标到的（`ck_record`：正在扫描的对象，或根的种类、字的地址、G 和帧），报告链的起点；`NAVI_DEBUG=stopcons`。
+- 量：`gcverify=2` 下编译 hello，改前 8 次失败 6 次，第 1 步后 3 次，第 2 步后 0 次；tests/run 的报告从 94 次降到个位数。
+- 剩下的误报：调用区里寄存器参数的槽。调用方的位图把出参区里每个指针参数的字都算活（2c49114：寄存器传的参数的槽，被调函数可能存在那里，例如 morestack 前的 `ssa_spill_args`）；被调函数没有存时，那里是更早的调用留下的旧值（例如 `stop_current` 调用 `switch` 时第二个参数的槽）。checkmark 在停世界时把它当根，报出并发标记没有标的已死对象。加上 gcpoison 运行这些测试都正常，说明这些对象确实不再被用到。照 Go 的做法应由被调函数按自己的调用点说明哪些参数槽活着（Go 的参数活性），调用方只管用栈传的参数；这是另一处改动，没有在这次做。

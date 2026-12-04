@@ -48,8 +48,15 @@ fn step(a: &Alloc, v: &Value, live: &mut Vec<u64>) {
 }
 
 // Block b's slots live at its entry, from those live at its end; with
-// out, records each call's live slots (by value id).
-fn block(a: &Alloc, b: &Block, end: &Vec<u64>, out: Option<&mut Vec<Vec<u64>>>) -> Vec<u64> {
+// out, records each call's live slots (by value id), and with start those
+// live after its phis (where a loop's poll stops).
+fn block(
+    a: &Alloc,
+    b: &Block,
+    end: &Vec<u64>,
+    out: Option<&mut Vec<Vec<u64>>>,
+    start: Option<&mut Vec<u64>>,
+) -> Vec<u64> {
     let mut live = end.clone();
     // The successors' phis read their inputs from this block at its end
     // (in the phi's own slot already, an input needs no move).
@@ -83,9 +90,16 @@ fn block(a: &Alloc, b: &Block, end: &Vec<u64>, out: Option<&mut Vec<Vec<u64>>>) 
         set(&mut live, slot_of(a, c));
     }
     let mut i = b.values.len();
+    let mut recorded = false;
     while i > 0 {
         i -= 1;
         let v = b.values[i];
+        if v.op == OP_PHI && !recorded {
+            if let Some(st) = start {
+                *st = live.clone();
+            }
+            recorded = true;
+        }
         if is_call(v) {
             if let Some(o) = out {
                 // (During the call: what it writes, its result, is not in
@@ -97,12 +111,18 @@ fn block(a: &Alloc, b: &Block, end: &Vec<u64>, out: Option<&mut Vec<Vec<u64>>>) 
         }
         step(a, v, &mut live);
     }
+    if !recorded {
+        if let Some(st) = start {
+            *st = live.clone();
+        }
+    }
     live
 }
 
 /// By call value id: the bits of the spill slots live across it (one per
-/// slot of a.slot_ptr; empty for other values).
-pub fn live_at_calls(f: &Func, a: &Alloc) -> Vec<Vec<u64>> {
+/// slot of a.slot_ptr; empty for other values); and by block id those live
+/// at its start, after its phis (a loop's poll; docs/precisestops.md).
+pub fn live_at_calls(f: &Func, a: &Alloc) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
     let nw = (a.slot_ptr.len() + 63) / 64;
     let mut empty: Vec<u64> = Vec::new();
     empty.resize(nw, 0);
@@ -115,8 +135,10 @@ pub fn live_at_calls(f: &Func, a: &Alloc) -> Vec<Vec<u64>> {
     }
     let mut out: Vec<Vec<u64>> = Vec::new();
     out.resize(f.values.len(), Vec::new());
+    let mut starts: Vec<Vec<u64>> = Vec::new();
+    starts.resize(nb, Vec::new());
     if nw == 0 {
-        return out;
+        return (out, starts);
     }
     // To a fixed point, blocks in reverse order (a backward problem).
     let mut changed = true;
@@ -135,7 +157,7 @@ pub fn live_at_calls(f: &Func, a: &Alloc) -> Vec<Vec<u64>> {
                     w += 1;
                 }
             }
-            let inb = block(a, b, &end, None);
+            let inb = block(a, b, &end, None, None);
             if inb != ins[b.id as usize] {
                 ins[b.id as usize] = inb;
                 changed = true;
@@ -152,9 +174,11 @@ pub fn live_at_calls(f: &Func, a: &Alloc) -> Vec<Vec<u64>> {
                 w += 1;
             }
         }
-        block(a, *b, &end, Some(&mut out));
+        let mut st: Vec<u64> = Vec::new();
+        block(a, *b, &end, Some(&mut out), Some(&mut st));
+        starts[b.id as usize] = st;
     }
-    out
+    (out, starts)
 }
 
 // --- Spill slots shared by live range ----------------------------------------
@@ -192,7 +216,7 @@ fn slot_ins(f: &Func, a: &Alloc, empty: &Vec<u64>) -> Vec<Vec<u64>> {
                     w += 1;
                 }
             }
-            let inb = block(a, b, &end, None);
+            let inb = block(a, b, &end, None, None);
             if inb != ins[b.id as usize] {
                 ins[b.id as usize] = inb;
                 changed = true;
@@ -367,6 +391,9 @@ pub fn share_slots(f: &Func, a: &mut Alloc) {
 /// and those to zero in the prologue.
 pub struct LocalsLive {
     pub at: Vec<Vec<u64>>,
+    // By block id: those live at its start (a loop's poll stops there;
+    // docs/precisestops.md).
+    pub start: Vec<Vec<u64>>,
     pub zero: Vec<bool>,
     // The stack objects (docs/stackobjects.md): the locals whose address
     // goes elsewhere (a call's argument, stored, a phi), scanned when a
@@ -468,10 +495,12 @@ pub fn locals_at_calls(
     let nv = f.values.len();
     let mut out = LocalsLive {
         at: Vec::new(),
+        start: Vec::new(),
         zero: Vec::new(),
         objs: Vec::new(),
     };
     out.at.resize(nv, Vec::new());
+    out.start.resize(f.blocks.len(), Vec::new());
     out.zero.resize(nl, false);
     out.objs.resize(nl, false);
     if nw == 0 {
@@ -751,6 +780,20 @@ pub fn locals_at_calls(
         }
         let mut may = may_in[bi].clone();
         let mut must = must_in[bi].clone();
+        // At its start (a poll): may have been written and may be read
+        // after (zeroed first if not every path wrote it).
+        let mut st = empty.clone();
+        let mut l0 = 0;
+        while l0 < nl {
+            if mem[l0] && bit(&may, l0) && bit(&after[0], l0) {
+                setb(&mut st, l0);
+                if !bit(&must, l0) {
+                    out.zero[l0] = true;
+                }
+            }
+            l0 += 1;
+        }
+        out.start[bi] = st;
         i = 0;
         while i < n {
             let v = b.values[i];

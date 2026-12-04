@@ -143,6 +143,9 @@ struct Span {
     // a pointer if bit k is set; past 512 bytes two words: the mask and
     // the words of the element type it repeats (0: scan every word).
     pm: usize,
+    // gcverify=2 (check_marks): the marks the concurrent mark left, put
+    // aside (C memory, a byte per object; 0 otherwise).
+    ck: usize,
 }
 
 static mut INDEX: usize = 0; // the arena index (0: before init)
@@ -1945,6 +1948,9 @@ fn mark_found(s: *mut Span, i: usize, dst: usize) {
     unsafe {
         let n = (*s).nelems;
         let start = (*s).start;
+        if CK_ON && (*s).ck != 0 && ldb((*s).ck + i) == 0 {
+            ck_record(start + i * (*s).elem);
+        }
         let m = ((*s).bits).byte_add(n + i) as *mut u8;
         // Two markers may both get here: the object is scanned twice.
         *m = 1;
@@ -2124,6 +2130,9 @@ fn drain() {
                 continue;
             }
             break;
+        }
+        if CK_ON {
+            CK_PARENT = obj;
         }
         n += scan_object(obj, MAIN);
     }
@@ -3163,7 +3172,12 @@ fn finish_cycle() {
 
 // Rescans every marked object: if that marks anything more, the
 // concurrent mark missed a reachable object (a missing write barrier).
+// gcverify=2: check_marks instead.
 fn verify_marks() {
+    if VERIFY_ROOTS {
+        check_marks();
+        return;
+    }
     // The mark bytes before the rescan (to report what it marks).
     let mut nspans = 0usize;
     let mut s = ALL as *mut Span;
@@ -3207,14 +3221,6 @@ fn verify_marks() {
             s = (*s).next_all;
         }
     }
-    if VERIFY_ROOTS {
-        // The roots again, the world stopped: this stack, the others with
-        // their saved registers, the statics, the cleanups' arguments.
-        scan_own_stack();
-        crate::rt::sched::scan_other_stacks();
-        scan_statics();
-        scan_cleanups();
-    }
     drain();
     let mut after = 0usize;
     s = ALL as *mut Span;
@@ -3254,6 +3260,189 @@ fn verify_marks() {
         }
         report_missed(copies);
         crate::rt::native::fatal("concurrent mark missed reachable objects");
+    }
+}
+
+// NAVI_DEBUG=gcverify=2, as Go's gccheckmark (docs/precisestops.md): the
+// world stopped at the mark's end, the marks are put aside and the heap is
+// marked again from the roots alone (this stack, the others, the statics,
+// the cleanups' arguments, all precisely); an object marked then that the
+// concurrent mark left unmarked is reported, with what refers to it, as a
+// fatal error. Then the marks are as the concurrent mark left them (objects
+// it marked that no root reaches any more, as those allocated black, are
+// not rescanned: they are garbage, and what they point to may be freed).
+fn check_marks() {
+    let mut nspans = 0usize;
+    let mut s = ALL as *mut Span;
+    while !s.is_null() {
+        nspans += 1;
+        s = unsafe { (*s).next_all };
+    }
+    // The marks put aside (each span's ck), then cleared.
+    s = ALL as *mut Span;
+    while !s.is_null() {
+        unsafe {
+            let n = (*s).nelems;
+            let bits = crate::ptr::untraced((*s).bits);
+            let c = crate::ptr::untraced(calloc(n + 1, 1));
+            let mut i = 0;
+            while i < n {
+                stb(c + i, ldb(bits + n + i));
+                stb(bits + n + i, 0);
+                i += 1;
+            }
+            (*s).ck = c;
+            s = (*s).next_all;
+        }
+    }
+    // Marked again from the roots, each object the concurrent mark left
+    // unmarked recorded with where it was found (ck_record).
+    CK_N = 0;
+    CK_REC = crate::ptr::untraced(unsafe { calloc(CK_MAX * CK_W, 8) });
+    CK_ON = true;
+    CK_PARENT = 0;
+    CK_ROOT = CK_STACK;
+    crate::rt::sched::REF_G = crate::ptr::untraced(crate::rt::sched::current());
+    scan_own_stack();
+    crate::rt::sched::scan_other_stacks();
+    CK_ROOT = CK_STATIC;
+    CK_SLOT = 0;
+    scan_statics();
+    CK_ROOT = CK_CLEANUP;
+    scan_cleanups();
+    CK_ROOT = 0;
+    drain();
+    CK_ON = false;
+    CK_PARENT = 0;
+    let missed = CK_N;
+    if missed > 0 {
+        ck_report();
+    }
+    // The marks as they were.
+    s = ALL as *mut Span;
+    while !s.is_null() {
+        unsafe {
+            let n = (*s).nelems;
+            let bits = crate::ptr::untraced((*s).bits);
+            let c = (*s).ck;
+            let mut i = 0;
+            while i < n {
+                stb(bits + n + i, ldb(c + i));
+                i += 1;
+            }
+            free(c as *mut u8);
+            (*s).ck = 0;
+            s = (*s).next_all;
+        }
+    }
+    unsafe {
+        free(CK_REC as *mut u8);
+    }
+    CK_REC = 0;
+    if missed > 0 {
+        crate::rt::native::put(2, "gcverify=2: ");
+        crate::rt::native::put_u64(2, missed as u64);
+        crate::rt::native::put(2, " objects missed\n");
+        crate::rt::native::fatal("concurrent mark missed objects the roots reach");
+    }
+}
+
+// check_marks' records: each missed object, the object being scanned when
+// it was found (0: a root), the root's kind and word, and for a stack word
+// the G and the frame's return address.
+pub(crate) static mut CK_ON: bool = false;
+static mut CK_PARENT: usize = 0;
+pub(crate) static mut CK_ROOT: usize = 0;
+pub(crate) static mut CK_SLOT: usize = 0;
+const CK_STACK: usize = 1;
+const CK_STATIC: usize = 2;
+const CK_CLEANUP: usize = 3;
+const CK_MAX: usize = 4096;
+const CK_W: usize = 6;
+static mut CK_N: usize = 0;
+static mut CK_REC: usize = 0;
+
+fn ck_record(obj: usize) {
+    if CK_N < CK_MAX {
+        let r = CK_REC + 8 * CK_W * CK_N;
+        let (g, pc) = crate::rt::sched::ref_where();
+        wset(r, obj);
+        wset(r + 8, CK_PARENT);
+        wset(r + 16, if CK_PARENT == 0 { CK_ROOT } else { 0 });
+        wset(r + 24, CK_SLOT);
+        wset(r + 32, g);
+        wset(r + 40, pc);
+    }
+    CK_N += 1;
+}
+
+// The record of obj (an index; -1: none).
+fn ck_find(obj: usize) -> i64 {
+    let mut k = 0;
+    while k < CK_N && k < CK_MAX {
+        if wget(CK_REC + 8 * CK_W * k) == obj {
+            return k as i64;
+        }
+        k += 1;
+    }
+    -1
+}
+
+// For the first missed objects, the chain to what reached them: a root
+// (a stack word: a root the concurrent mark's scan of that stack missed),
+// or a marked object (it points to an unmarked one: a store without the
+// write barrier).
+fn ck_report() {
+    use crate::rt::native::{put, put_hex, put_u64};
+    let mut shown = 0;
+    let mut k = 0;
+    while k < CK_N && k < CK_MAX && shown < 3 {
+        let r = CK_REC + 8 * CK_W * k;
+        let parent = wget(r + 8);
+        // From the top of a chain: what reached it is no missed object.
+        if parent != 0 && ck_find(parent) >= 0 {
+            k += 1;
+            continue;
+        }
+        shown += 1;
+        let obj = wget(r);
+        put(2, "gcverify=2: the mark missed object ");
+        put_hex(2, obj as u64);
+        let sp = span_of(obj);
+        if !sp.is_null() {
+            put(2, " (size ");
+            put_u64(2, unsafe { (*sp).elem } as u64);
+            put(2, ")");
+        }
+        if parent != 0 {
+            put(2, ", which the marked object ");
+            put_hex(2, parent as u64);
+            let pp = span_of(parent);
+            if !pp.is_null() {
+                put(2, " (size ");
+                put_u64(2, unsafe { (*pp).elem } as u64);
+                put(2, ")");
+            }
+            put(2, " points to: a store without the write barrier?\n");
+        } else {
+            let root = wget(r + 16);
+            if root == CK_STACK {
+                put(2, ", found by a stack word at ");
+                put_hex(2, wget(r + 24) as u64);
+                put(2, " on G ");
+                put_hex(2, wget(r + 32) as u64);
+                put(2, " in ");
+                crate::rt::sched::put_where(wget(r + 40));
+                put(2, ": a root the scan of that stack missed?\n");
+            } else if root == CK_STATIC {
+                put(2, ", found by a static\n");
+            } else if root == CK_CLEANUP {
+                put(2, ", found by a cleanup's argument\n");
+            } else {
+                put(2, ", found by a root\n");
+            }
+        }
+        k += 1;
     }
 }
 

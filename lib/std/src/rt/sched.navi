@@ -715,8 +715,11 @@ fn scan_frames(
         ss.range(r, r_hi, dst);
     }
     let mut it = it0;
+    REF_PC = 0;
     while let Some(fr) = it.next() {
+        REF_PC = fr.pc;
         if stub != 0 && fr.fp == stub {
+            REF_PC = 1;
             stub_area(&mut ss, &mut it, stub, dst);
             continue;
         }
@@ -767,6 +770,7 @@ fn scan_frames(
             ss.regs(&regs.frame(m, fr.fp, cs.mask), dst);
         }
     }
+    REF_PC = 2;
     ss.range(it.top(), hi, dst);
     ss.regs(&regs.flush(), dst);
     ss.finish(dst);
@@ -851,6 +855,12 @@ impl StackScan {
     // in the stack kept.
     fn word(&mut self, a: usize, dst: usize) {
         let v = unsafe { *(a as *const usize) };
+        if crate::rt::gc::CK_ON {
+            crate::rt::gc::CK_SLOT = a;
+        }
+        if REF_HI != 0 && v >= REF_LO && v < REF_HI {
+            ref_report(a, "a live word");
+        }
         if v >= self.lo && v < self.hi {
             self.push_ptr(v);
         } else {
@@ -860,6 +870,25 @@ impl StackScan {
 
     // Every word of [a, b) (taken conservatively).
     fn range(&mut self, a: usize, b: usize, dst: usize) {
+        if crate::rt::gc::CK_ON {
+            // (Each word as its own root, for gcverify=2's report.)
+            let mut q = (a + 7) / 8 * 8;
+            while q + 8 <= b {
+                crate::rt::gc::CK_SLOT = q;
+                crate::rt::gc::scan_into(q, q + 8, dst);
+                q += 8;
+            }
+        }
+        if REF_HI != 0 {
+            let mut q = (a + 7) / 8 * 8;
+            while q + 8 <= b {
+                let v = unsafe { *(q as *const usize) };
+                if v >= REF_LO && v < REF_HI {
+                    ref_report(q, "a word scanned whole");
+                }
+                q += 8;
+            }
+        }
         crate::rt::gc::scan_into(a, b, dst);
         let mut p = (a + 7) / 8 * 8;
         while p + 8 <= b {
@@ -1330,29 +1359,21 @@ fn check_frames(g: *mut G, it0: FrameIter, regs: &mut SavedRegs, stub: usize) {
     let mut it = it0;
     while let Some(fr) = it.next() {
         if stub != 0 && fr.fp == stub {
-            // (The stub's save area: what the entry mask says is a
-            // pointer; then the record below it, docs/precisestops.md.)
-            let into = unsafe { *((stub + 8) as *const usize) };
-            let em = StackMap::of(into);
-            if let Some(mask) = em.entry_mask() {
+            // (The stub's save area: what the masks say is a pointer;
+            // then the record below it, docs/precisestops.md.)
+            let (mask, fp, pc, top, callee) = stub_next(stub);
+            if let Some(mask) = mask {
                 let mut k = 0;
                 while k < 32 {
                     if (mask >> k as u32) & 1 != 0 {
-                        root_check(g, into, "the stub's saved word ", k, unsafe {
+                        root_check(g, pc, "the stub's saved word ", k, unsafe {
                             *((stub - 256 + 8 * k) as *const usize)
                         });
                     }
                     k += 1;
                 }
             }
-            let rec = stub + 16;
-            let (fp, pc) = unsafe { (*(rec as *const usize), *((rec + 8) as *const usize)) };
-            let top = if em.exists() {
-                rec + 16
-            } else {
-                rec + 16 + POLL_AREA
-            };
-            it.resume(fp, pc, top, if em.exists() { em } else { StackMap::none() });
+            it.resume(fp, pc, top, callee);
             continue;
         }
         let m = &fr.map;
@@ -1418,6 +1439,7 @@ pub fn scan_other_stacks() {
         unsafe {
             // (As a mark scans each: by where and how it stopped.)
             if (*g).status != DEAD && !(*g).is_g0 && g != current() {
+                REF_G = crate::ptr::untraced(g);
                 scan_saved(g, crate::rt::gc::main_dst());
             }
             g = (*g).all_next;
@@ -3200,6 +3222,67 @@ pub fn holds_world() -> bool {
 
 /// Before a call that may block outside navi code (waiting for the lock, a
 /// system call): saves the stack pointer and registers for a collector.
+// gcverify=2's report (gc::check_marks): the stack words a scan finds
+// pointing into [REF_LO, REF_HI), with the G and the frame's function (as
+// the collector's own walk sees them).
+pub(crate) static mut REF_LO: usize = 0;
+pub(crate) static mut REF_HI: usize = 0;
+static mut REF_PC: usize = 0;
+pub(crate) static mut REF_G: usize = 0;
+
+/// gcverify=2's report: the G and the return address of the frame being
+/// scanned (0, 1, 2: below the first frame, the stub's area, above the
+/// last).
+pub(crate) fn ref_where() -> (usize, usize) {
+    (REF_G, REF_PC)
+}
+
+pub(crate) fn put_where(pc: usize) {
+    use crate::rt::native::{put, put_hex};
+    if pc == 0 {
+        put(2, "the region below its first frame");
+    } else if pc == 1 {
+        put(2, "the morestack stub's saved registers");
+    } else if pc == 2 {
+        put(2, "the region above its last frame");
+    } else {
+        put(2, "the frame of ");
+        match crate::rt::traceback::func_of(pc) {
+            Some((i, _)) => put(2, crate::rt::traceback::func_name(i)),
+            None => put(2, "code without a map"),
+        }
+        put(2, " at ");
+        put_hex(2, pc as u64);
+    }
+}
+
+fn ref_report(a: usize, what: &str) {
+    use crate::rt::native::{put, put_hex};
+    put(2, "  ");
+    put(2, what);
+    put(2, " at ");
+    put_hex(2, a as u64);
+    put(2, " on G ");
+    put_hex(2, REF_G as u64);
+    put(2, ", ");
+    if REF_PC == 0 {
+        put(2, "below its first frame");
+    } else if REF_PC == 1 {
+        put(2, "the morestack stub's saved registers");
+    } else if REF_PC == 2 {
+        put(2, "above its last frame");
+    } else {
+        put(2, "the frame of ");
+        match crate::rt::traceback::func_of(REF_PC) {
+            Some((i, _)) => put(2, crate::rt::traceback::func_name(i)),
+            None => put(2, "code without a map"),
+        }
+        put(2, " at ");
+        put_hex(2, REF_PC as u64);
+    }
+    put(2, "\n");
+}
+
 // The bytes _navi_poll's stub keeps below the loop's SP (floating point
 // registers and a copy of the return address: no pointers) under its
 // record (machine::poll_stub).
@@ -3217,10 +3300,9 @@ const POLL_AREA: usize = 0;
 // stub's (call_morestack's, or _navi_poll's), whose frame is the entering
 // function's caller's (or the loop's).
 fn stub_area(ss: &mut StackScan, it: &mut FrameIter, stub: usize, dst: usize) {
-    let into = unsafe { *((stub + 8) as *const usize) };
-    let em = StackMap::of(into);
+    let (mask, fp, pc, top, callee) = stub_next(stub);
     let save = stub - 256;
-    match em.entry_mask() {
+    match mask {
         Some(mask) => {
             let mut k = 0;
             while k < 32 {
@@ -3230,17 +3312,64 @@ fn stub_area(ss: &mut StackScan, it: &mut FrameIter, stub: usize, dst: usize) {
                 k += 1;
             }
         }
-        // (A loop's poll, _navi_poll's stub having no map: any register
-        // may hold a pointer there, docs/precisestops.md step 2; or a map
-        // without the mask, v0.0.12's.)
+        // (A map without the masks, an older compiler's.)
         None => ss.range(save, stub, dst),
     }
+    it.resume(fp, pc, top, callee);
+}
+
+// The morestack stub at stub (stub_frame): which words of its save area
+// hold pointers (None: not known), and where the walk goes on: the frame
+// pointer and return address in the record below the stub's, the lowest
+// address above what is covered, and the map of the function whose
+// parameters are in that frame's outgoing area. Entered from a function's
+// entry, the stub returns into it (its map has the entry mask); from a
+// loop's poll, into _navi_poll's stub (no map: the loop's says, by the
+// return address in the record, past the registers that stub keeps).
+fn stub_next(stub: usize) -> (Option<usize>, usize, usize, usize, StackMap) {
+    let into = unsafe { *((stub + 8) as *const usize) };
+    let em = StackMap::of(into);
     let rec = stub + 16;
     let (fp, pc) = unsafe { (*(rec as *const usize), *((rec + 8) as *const usize)) };
+    let cons = stop_cons();
     if em.exists() {
-        it.resume(fp, pc, rec + 16, em);
+        (
+            if cons { None } else { em.entry_mask() },
+            fp,
+            pc,
+            rec + 16,
+            em,
+        )
     } else {
-        it.resume(fp, pc, rec + 16 + POLL_AREA, StackMap::none());
+        (
+            if cons {
+                None
+            } else {
+                StackMap::of(pc).poll_mask(pc)
+            },
+            fp,
+            pc,
+            rec + 16 + POLL_AREA,
+            StackMap::none(),
+        )
+    }
+}
+
+// NAVI_DEBUG=stopcons: the morestack stub's save area taken whole (every
+// register a G stopped in morestack or at a loop's poll held), as before
+// docs/precisestops.md, to tell whether a bug is one of the masks.
+static mut STOP_CONS: u8 = 0;
+
+fn stop_cons() -> bool {
+    unsafe {
+        if STOP_CONS == 0 {
+            STOP_CONS = if crate::rt::native::debug_on("stopcons") {
+                2
+            } else {
+                1
+            };
+        }
+        STOP_CONS == 2
     }
 }
 
