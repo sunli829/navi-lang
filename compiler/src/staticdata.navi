@@ -22,21 +22,35 @@ pub const R_STR: u8 = 1;
 /// A function's code (its C entry when c_entry).
 pub const R_FN: u8 = 2;
 pub const R_VTABLE: u8 = 3;
+/// An object a static's initializer allocated (def's obj-th), data too.
+pub const R_OBJ: u8 = 4;
 
 pub struct DataReloc {
     pub off: i64,
     pub kind: u8,
     pub def: Option<&mut Def>,
+    pub obj: i64,
     pub bytes: Vec<u8>,
     pub target: Option<&mut Target>,
     pub c_entry: bool,
     pub vtable: Option<&mut Vtable>,
 }
 
-/// A static's initial value.
+/// A static's initial value, and the objects its initializer allocated
+/// that the value reaches (first: as Go's staticinit lays out a slice
+/// literal's array or a &T{} in data).
 pub struct StaticData {
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
+    pub objs: Vec<&mut ObjData>,
+}
+
+/// An allocated object as data: count values of ty.
+pub struct ObjData {
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<DataReloc>,
+    pub ty: &Type,
+    pub count: i64,
 }
 
 // What a pointer points to: an allocation of the evaluation, a function's
@@ -59,15 +73,22 @@ fn same_ptr(a: &Ptr, b: &Ptr) -> bool {
 const A_LOCAL: u8 = 0;
 const A_STATIC: u8 = 1;
 const A_STR: u8 = 2;
+// What an initializer allocates (count values of ty).
+const A_HEAP: u8 = 3;
 
 // Memory: bytes, and the pointers in them by offset (their bytes are 0).
 struct Alloc {
     kind: u8,
     bytes: Vec<u8>,
     ptrs: HashMap<i64, Ptr>,
+    // A static's; an allocated object's static, once it is that static's
+    // obj-th object.
     def: Option<&mut Def>,
     readable: bool,
     writable: bool,
+    ty: Option<&Type>,
+    count: i64,
+    obj: i64,
 }
 
 // A value: its bytes and the pointers in them.
@@ -226,6 +247,8 @@ struct Interp {
     statics: HashMap<u32, usize>,
     fns: Vec<(&mut Target, bool)>,
     vtables: Vec<&mut Vtable>,
+    // The objects the static being evaluated allocated.
+    heap_now: Vec<usize>,
     steps: usize,
     depth: usize,
 }
@@ -244,6 +267,7 @@ pub fn evaluate(p: &mut Plan) -> HashMap<u32, &mut StaticData> {
         statics: HashMap::new(),
         fns: Vec::new(),
         vtables: Vec::new(),
+        heap_now: Vec::new(),
         steps: 0,
         depth: 0,
     };
@@ -255,6 +279,13 @@ pub fn evaluate(p: &mut Plan) -> HashMap<u32, &mut StaticData> {
         };
         let r = it.eval_static(*d, inst);
         let a = it.static_alloc(*d);
+        // (Its objects: only addresses from now, as what they hold may
+        // change at run time.)
+        for h in it.heap_now.iter() {
+            it.allocs[*h].readable = false;
+            it.allocs[*h].writable = false;
+        }
+        it.heap_now = Vec::new();
         let shown = match &show {
             Some(w) => d.name.contains(w.as_str()),
             None => false,
@@ -263,7 +294,7 @@ pub fn evaluate(p: &mut Plan) -> HashMap<u32, &mut StaticData> {
             Ok(sd) => {
                 if shown {
                     eprintln(
-                        `staticdata ${d.name}: data, ${sd.bytes.len()} bytes, ${sd.relocs.len()} addresses`,
+                        `staticdata ${d.name}: data, ${sd.bytes.len()} bytes, ${sd.relocs.len()} addresses, ${sd.objs.len()} objects`,
                     );
                 }
                 it.allocs[a].writable = false;
@@ -372,11 +403,54 @@ impl Interp {
             }
             self.write(&at, &r)?;
         }
-        self.data_of(a)
+        let mut named: Vec<usize> = Vec::new();
+        let r = self.data_of(d, a, &mut named);
+        if r.is_err() {
+            for h in named.iter() {
+                self.allocs[*h].obj = -1;
+                self.allocs[*h].def = None;
+            }
+        }
+        r
     }
 
-    // The static's value as data.
-    fn data_of(&mut self, a: usize) -> Result<&mut StaticData, String> {
+    // The static's value as data, and the objects it reaches that no
+    // static did before (named: d's, in order).
+    fn data_of(
+        &mut self,
+        d: &mut Def,
+        a: usize,
+        named: &mut Vec<usize>,
+    ) -> Result<&mut StaticData, String> {
+        let relocs = self.relocs_of(d, a, named)?;
+        let mut objs: Vec<&mut ObjData> = Vec::new();
+        let mut i = 0;
+        while i < named.len() {
+            let h = named[i];
+            let rs = self.relocs_of(d, h, named)?;
+            let al = self.allocs[h];
+            objs.push(&mut ObjData {
+                bytes: al.bytes.clone(),
+                relocs: rs,
+                ty: al.ty.unwrap(),
+                count: al.count,
+            });
+            i += 1;
+        }
+        Ok(&mut StaticData {
+            bytes: self.allocs[a].bytes.clone(),
+            relocs,
+            objs,
+        })
+    }
+
+    // The relocations of allocation a's pointer words.
+    fn relocs_of(
+        &mut self,
+        d: &mut Def,
+        a: usize,
+        named: &mut Vec<usize>,
+    ) -> Result<Vec<DataReloc>, String> {
         let al = self.allocs[a];
         let mut offs: Vec<i64> = Vec::new();
         for (o, _) in al.ptrs.iter() {
@@ -393,6 +467,7 @@ impl Interp {
                 off: *o,
                 kind: R_STATIC,
                 def: None,
+                obj: -1,
                 bytes: Vec::new(),
                 target: None,
                 c_entry: false,
@@ -413,16 +488,22 @@ impl Interp {
                 } else if to.kind == A_STR {
                     r.kind = R_STR;
                     r.bytes = to.bytes.clone();
+                } else if to.kind == A_HEAP {
+                    if to.obj < 0 {
+                        to.obj = named.len() as i64;
+                        to.def = Some(d);
+                        named.push(p.id);
+                    }
+                    r.kind = R_OBJ;
+                    r.def = to.def;
+                    r.obj = to.obj;
                 } else {
                     return Err("the address of a temporary".to_string());
                 }
             }
             relocs.push(r);
         }
-        Ok(&mut StaticData {
-            bytes: al.bytes.clone(),
-            relocs,
-        })
+        Ok(relocs)
     }
 
     fn new_alloc(&mut self, kind: u8, bytes: Vec<u8>) -> usize {
@@ -432,9 +513,30 @@ impl Interp {
             ptrs: HashMap::new(),
             def: None,
             readable: kind != A_STATIC,
-            writable: kind == A_LOCAL,
+            writable: kind == A_LOCAL || kind == A_HEAP,
+            ty: None,
+            count: 0,
+            obj: -1,
         });
         self.allocs.len() - 1
+    }
+
+    // An object the initializer allocates: count values of ty, zero.
+    fn heap_alloc(&mut self, ty: &Type, count: i64) -> Result<Val, String> {
+        let es = self.size(ty);
+        let n = count * if es == 0 { 1 } else { es };
+        if count < 0 || n > 16777216 {
+            return Err("allocates too much".to_string());
+        }
+        let h = self.new_alloc(A_HEAP, zero_val(n).bytes);
+        self.allocs[h].ty = Some(ty);
+        self.allocs[h].count = count;
+        self.heap_now.push(h);
+        Ok(ptr_val(Ptr {
+            kind: PK_ALLOC,
+            id: h,
+            off: 0,
+        }))
     }
 
     // A static's memory (its address; readable once it is data that does
@@ -655,10 +757,17 @@ impl Interp {
         let n = self.size(ty);
         let v = match c.kind {
             mir::C_INT => {
-                if n > 8 {
-                    return Err("a 128-bit constant".to_string());
+                let mut v = int_val(c.int as u64, n);
+                // (128 bits: the high word in bytes, if set, as the backend
+                // reads it.)
+                if n == 16 && c.bytes.len() == 8 {
+                    let mut i = 0;
+                    while i < 8 {
+                        v.bytes[8 + i] = c.bytes[i];
+                        i += 1;
+                    }
                 }
-                int_val(c.int as u64, n)
+                v
             }
             mir::C_FLOAT => {
                 if ty.f64 {
@@ -785,13 +894,29 @@ impl Interp {
             self.write(&a, &args[i])?;
             i += 1;
         }
+        match self.run(&fr) {
+            Ok(v) => Ok(v),
+            // (Where: the innermost function.)
+            Err(e) => {
+                if e.contains(" (in ") {
+                    Err(e)
+                } else {
+                    Err(`${e} (in ${f.name})`.to_string())
+                }
+            }
+        }
+    }
+
+    // Runs the frame's function: its result.
+    fn run(&mut self, fr: &Frame) -> Result<Val, String> {
+        let f = fr.f;
         let mut bi = 0usize;
         loop {
             let b = f.blocks[bi];
             let mut si = 0;
             while si < b.stmts.len() {
                 self.step()?;
-                self.stmt(&fr, bi, si, &b.stmts[si])?;
+                self.stmt(fr, bi, si, &b.stmts[si])?;
                 si += 1;
             }
             self.step()?;
@@ -804,7 +929,7 @@ impl Interp {
                     els,
                     ..
                 } => {
-                    let (v, t) = self.operand(&fr, x)?;
+                    let (v, t) = self.operand(fr, x)?;
                     let k = self.int_of(&v, t)?;
                     let mut next = *els;
                     let mut j = 0;
@@ -828,15 +953,15 @@ impl Interp {
                     if *target < 0 {
                         return Err("calls a function that does not return".to_string());
                     }
-                    let r = self.call_op(&fr, fn_op, args)?;
-                    let (a, _) = self.place(&fr, dest)?;
+                    let r = self.call_op(fr, fn_op, args)?;
+                    let (a, _) = self.place(fr, dest)?;
                     self.write(&a, &r)?;
                     bi = *target as usize;
                 }
                 Term::Assert {
                     cond, msg, target, ..
                 } => {
-                    let (v, _) = self.operand(&fr, cond)?;
+                    let (v, _) = self.operand(fr, cond)?;
                     if bits(&v, 0, 1)? == 0 {
                         return Err(`panics: ${msg}`.to_string());
                     }
@@ -846,7 +971,7 @@ impl Interp {
             }
         }
         self.depth -= 1;
-        let ra = self.local_addr(&fr, 0);
+        let ra = self.local_addr(fr, 0);
         let n = self.size(fr.types[0]);
         self.read(&ra, n)
     }
@@ -927,6 +1052,10 @@ impl Interp {
                 put(&mut v, 8, &vals[1]);
                 Ok(v)
             }
+            "alloc_array" => {
+                let n = bits(&vals[0], 0, 8)? as i64;
+                self.heap_alloc(t.type_args[0], n)
+            }
             "ptr_offset" => {
                 let n = bits(&vals[1], 0, 8)? as i64;
                 let es = self.size(t.type_args[0]);
@@ -979,7 +1108,12 @@ impl Interp {
                 let n = self.size(fr.types[*l]);
                 self.write(&a, &zero_val(n))
             }
-            Stmt::Box { .. } => Err("allocates".to_string()),
+            Stmt::Box { local, ty } => {
+                let t = self.conc(fr.inst, *ty);
+                let v = self.heap_alloc(t, 1)?;
+                let a = self.local_addr(fr, *local);
+                self.write(&a, &v)
+            }
             _ => Err("defers a call".to_string()),
         }
     }
