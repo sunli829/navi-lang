@@ -49,6 +49,40 @@ pub const MAP_POLLS: u64 = 256;
 // (from its SP) the function's pointer parameters passed in registers are
 // stored in before morestack (docs/argslots.md); without it, none.
 pub const MAP_ENTRY_SPILL: u64 = 512;
+// The function keeps RET (its result's address in its caller's frame) at
+// FP-16 (SLOT_RET): a stack move adjusts it; no root, as the result there
+// holds nothing live until the function returns (docs/stalewords.md).
+// Without it, an older compiler's map has the slot as a pointer word.
+pub const MAP_RET: u64 = 1024;
+
+// A stack object's entry in a map's table (stack_meta): its FP offset (low
+// half, signed) | its words << 32 (16 bits), and a bit per word holding a
+// pointer: up to 16 words in the entry (<< 48), more in words after it
+// (bit k of word j: word 64j + k).
+fn push_obj(objs: &mut Vec<u64>, off: i64, size: i64, ptrs: &Vec<i64>) {
+    let words = ((size + 7) / 8) as u64;
+    if words > 0xffff {
+        panic(`a stack object of ${words} words`);
+    }
+    let e = objs.len();
+    objs.push((off as u64 & 0xffffffff) | words << 32);
+    if words <= 16 {
+        for p in ptrs.iter() {
+            objs[e] = objs[e] | 1u64 << (48 + *p / 8) as u32;
+        }
+    } else {
+        let at = objs.len();
+        let mut k = 0u64;
+        while k < (words + 63) / 64 {
+            objs.push(0);
+            k += 1;
+        }
+        for p in ptrs.iter() {
+            let w = (*p / 8) as usize;
+            objs[at + w / 64] = objs[at + w / 64] | 1u64 << (w % 64) as u32;
+        }
+    }
+}
 
 // Clears the bit set_ptr_bit sets.
 fn clear_ptr_bit(bits: &mut Vec<u64>, frame: i64, any: i64, off: i64) {
@@ -234,9 +268,7 @@ impl FnGen {
             bits.push(0);
             k += 1;
         }
-        if self.keeps_ret() {
-            set_ptr_bit(&mut bits, frame, any, SLOT_RET);
-        }
+        // (SLOT_RET is no pointer word: MAP_RET.)
         if self.keeps_loc() {
             set_ptr_bit(&mut bits, frame, any, SLOT_LOC);
         }
@@ -294,17 +326,13 @@ impl FnGen {
         self.g.cur_argmask = argmask;
         // The registers holding pointers at the entry, where a stop in
         // morestack finds them in its stub's save area: a closure's
-        // environment, the result buffer's address (the parameters are in
-        // the caller's outgoing area by then: ssa_spill_args).
+        // environment (the parameters are in the caller's outgoing area by
+        // then: ssa_spill_args; RET, the result's address, is no root:
+        // MAP_RET, a move adjusts the stub's copy as it does every saved
+        // RET).
         let mut em = 0u64;
         if self.f.closure {
             let k = self.m.ms_slot(CTX);
-            if k >= 0 {
-                em = em | 1u64 << k as u32;
-            }
-        }
-        if self.keeps_ret() {
-            let k = self.m.ms_slot(RET);
             if k >= 0 {
                 em = em | 1u64 << k as u32;
             }
@@ -329,32 +357,12 @@ impl FnGen {
             }
         }
         self.g.cur_spill = spill;
-        // The result, when it is in memory: every call passes RET, the
-        // address of the caller's result buffer, and the result is made
-        // there while this function runs (and calls others). A move adjusts
-        // its pointer words by this mask, as Go's argument maps cover the
-        // results, instead of every word of the caller's buffer that looks
-        // like an address: the buffer holds what earlier calls returned, and
-        // the padding of a result made over it keeps their bytes.
-        let mut retw = 0u64;
-        let mut retmask = 0u64;
-        if !self.ssa_var0 {
-            let rt0 = self.ltypes[0];
-            if rt0.kind != types::K_NEVER {
-                let rl = self.g.lay_of(rt0);
-                retw = ((rl.size + 7) / 8) as u64;
-                if retw > 64 {
-                    retmask = 18446744073709551615;
-                } else {
-                    for q in rl.ptrs.iter() {
-                        let rw = *q / 8;
-                        if rw >= 0 && rw < 64 {
-                            retmask = retmask | 1u64 << rw as u32;
-                        }
-                    }
-                }
-            }
-        }
+        // The result in memory (at RET, its caller's) holds nothing live
+        // while the function runs: it is written as the function returns,
+        // after its last call (docs/stalewords.md). (The words stay in the
+        // map's format: an older compiler's maps have the result there.)
+        let retw = 0u64;
+        let retmask = 0u64;
         self.g.cur_retw = retw;
         self.g.cur_retmask = retmask;
         // The stack objects (docs/stackobjects.md): how many, then each's
@@ -370,33 +378,25 @@ impl FnGen {
                 if t.kind != types::K_NEVER {
                     let l = self.g.lay_of(t);
                     if l.ptrs.len() > 0 {
-                        let words = ((l.size + 7) / 8) as u64;
-                        if words > 0xffff {
-                            panic(`a stack object of ${words} words`);
-                        }
-                        let e = objs.len();
-                        objs.push((self.loff[oi] as u64 & 0xffffffff) | words << 32);
-                        if words <= 16 {
-                            for p in l.ptrs.iter() {
-                                objs[e] = objs[e] | 1u64 << (48 + *p / 8) as u32;
-                            }
-                        } else {
-                            let at = objs.len();
-                            let mut k = 0u64;
-                            while k < (words + 63) / 64 {
-                                objs.push(0);
-                                k += 1;
-                            }
-                            for p in l.ptrs.iter() {
-                                let w = (*p / 8) as usize;
-                                objs[at + w / 64] = objs[at + w / 64] | 1u64 << (w % 64) as u32;
-                            }
-                        }
+                        push_obj(&mut objs, self.loff[oi], l.size, &l.ptrs);
                         on += 1;
                     }
                 }
             }
             oi += 1;
+        }
+        // The defer records (linked into the defer list: docs/stalewords.md).
+        let nloc = self.f.locals.len();
+        let mut dj = 0;
+        while dj < self.ssa_defer_recs.len() {
+            if nloc + dj < self.ssa_obj_locals.len() && self.ssa_obj_locals[nloc + dj] {
+                let (off, size, ptrs) = self.defer_rec(dj);
+                if ptrs.len() > 0 {
+                    push_obj(&mut objs, off, size, &ptrs);
+                    on += 1;
+                }
+            }
+            dj += 1;
         }
         let mut tab = self.g.cur_objs;
         tab.clear();
@@ -451,6 +451,20 @@ impl FnGen {
                 }
             }
             li += 1;
+        }
+        // The defer records, numbered after the locals (defer_rec).
+        let mut dj = 0;
+        while dj < self.ssa_defer_recs.len() {
+            let (off, _, ptrs) = self.defer_rec(dj);
+            if ptrs.len() > 0 {
+                let mut ws: Vec<i64> = Vec::new();
+                for p in ptrs.iter() {
+                    clear_ptr_bit(&mut base, frame, any, off + *p);
+                    ws.push(off + *p);
+                }
+                lwords.push((nloc + dj, ws));
+            }
+            dj += 1;
         }
         let mut whole_area = bits.clone();
         let mut aw = 0;
@@ -541,7 +555,11 @@ impl FnGen {
             Some(d) => d.krate.is_std && crate::codegen::fn_has_attr(d, "conservative_frame"),
             None => false,
         };
-        meta.push(if rt { MAP_RUNTIME } else { 0 } | if whole { MAP_WHOLE } else { 0 });
+        meta.push(
+            if rt { MAP_RUNTIME } else { 0 }
+                | if whole { MAP_WHOLE } else { 0 }
+                | if self.keeps_ret() { MAP_RET } else { 0 },
+        );
         meta.push(any as u64);
         meta.push(bits.len() as u64);
         for b in bits.iter() {
@@ -572,6 +590,21 @@ impl FnGen {
     /// #[track_caller] and shims.
     pub(crate) fn keeps_loc(&self) -> bool {
         self.inst.track_caller && !self.f.closure
+    }
+
+    /// Defer record j in stacklive's numbering (ssa_defer_recs): its FP
+    /// offset, size and pointer words.
+    pub(crate) fn defer_rec(&self, j: usize) -> (i64, i64, Vec<i64>) {
+        let k = self.ssa_defer_recs[j];
+        let mut i = 0;
+        while i < self.defer_slots.len() {
+            if self.defer_slots[i].0 as i64 == k {
+                let (size, ptrs) = &self.defer_shapes[i];
+                return (self.defer_slots[i].1, *size, ptrs.clone());
+            }
+            i += 1;
+        }
+        (0, 0, Vec::new())
     }
 
     /// Whether local l is a parameter kept in the caller's outgoing area
@@ -671,8 +704,10 @@ impl FnGen {
     /// Each defer's record (docs/defer.md): a slot of the frame, in the
     /// defer list from the defer until its block ends; cur, the frame's
     /// size so far, grows by them. The words that point (the next record,
-    /// the context, the arguments' pointers) are in the map: the
-    /// collector and a stack move see them.
+    /// the context, the arguments' pointers) are in the map, live at the
+    /// calls between its first write and its defer, and a stack object
+    /// after (the defer list reaches it until it is popped:
+    /// docs/stalewords.md).
     fn ssa_defer_records(&mut self, sf: &mut crate::ssa::Func, start: i64) -> i64 {
         let mut cur = start;
         for b in sf.blocks.iter() {
@@ -684,6 +719,7 @@ impl FnGen {
                     cur += dd.size;
                     let off = -cur;
                     self.defer_slots.push((v.aux_int as u32, off));
+                    self.defer_shapes.push((dd.size, dd.ptrs.clone()));
                     for p in dd.ptrs.iter() {
                         self.ptr_slots.push(off + *p);
                     }
@@ -742,9 +778,18 @@ impl FnGen {
         // The memory locals live at a call where not every path wrote them
         // start zeroed (as Go's needzero): their words held what an earlier
         // frame left there (docs/stackmaps.md).
+        let nloc = self.f.locals.len();
         let mut zl = 0;
         while zl < self.ssa_zero_locals.len() {
-            if self.ssa_zero_locals[zl] && self.loff[zl] < 0 {
+            if zl >= nloc {
+                // (A defer record.)
+                if self.ssa_zero_locals[zl] {
+                    let (off, _, ptrs) = self.defer_rec(zl - nloc);
+                    for p in ptrs.iter() {
+                        m.store_zero(8, FP, off + *p);
+                    }
+                }
+            } else if self.ssa_zero_locals[zl] && self.loff[zl] < 0 {
                 let t = self.ltypes[zl];
                 if t.kind != types::K_NEVER {
                     let l = self.g.lay_of(t);

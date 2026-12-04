@@ -122,7 +122,7 @@ impl Cache {
 | 步骤 | 状态 |
 |---|---|
 | D1 按块生效 | 完成：MIR 的 `PopDefer`（块尾、`break`、`continue` 处取下最后一条记录再执行），`tests/run/defer_blocks.navi` |
-| D1 栈上的记录 | 完成：记录放在帧里的槽，指针字在栈图里；一个 `defer` 的额外开销 13 ns → 4 ns（`_navi_rundefers` 的间接调用占大半，可在正常出口直接调用），`tests/run/defer_records.navi` |
+| D1 栈上的记录 | 完成：记录放在帧里的槽，指针字在栈图里（2026-12-04 起按调用点的活性，链上的记录是栈对象：docs/stalewords.md）；一个 `defer` 的额外开销 13 ns → 4 ns（`_navi_rundefers` 的间接调用占大半，可在正常出口直接调用），`tests/run/defer_records.navi` |
 | L1 Go 式的锁 | 完成：`Mutex`、`RwLock`、`Condvar` 同 Go；std（env、tls、http、h2、regex、rand、log、unique、fmt）、编译器、测试迁移，`h2::client::on_headers` 的 11 个 `unlock()` 合成一个 `defer`；共享的锁和数据放进堆上的结构体（`http::client`、`regex` 的 `Pool`，克隆共享） |
 | D2 `defer { .. }` 不装箱 | 完成，按 docs/closures.md 的 C2、C3：`defer { .. }` 的闭包不逃逸，环境和用到的变量留在帧里；含它的（非泛型）函数可以内联。正常出口处仍经闭包调用块的代码（没有直接展开） |
 | D3 有 defer 的函数可以内联 | 完成：被内联函数的 defer 成为调用者帧里的记录；它的每个 `return` 处按那里仍登记的 defer 数插入 `PopDefer`（`mir/inline.navi` 的 `defer_depths`）；`tests/run/defer_inline.navi`。`defer { .. }` 仍是闭包，含它的函数仍不内联（D2） |

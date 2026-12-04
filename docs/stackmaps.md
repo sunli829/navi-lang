@@ -68,3 +68,6 @@ docs/refactor.md B7 的后半（"之后加栈槽活跃性"）。起因：`tests/
 7. 测试（tests/run/gc_stack_liveness.navi，2026-12-03 随 docs/stackobjects.md 完成）、`collections_release` 收紧（2026-12-03 随 docs/rtframes.md 第 3 步完成）、文档（docs/ssa.md 的栈图不变式、docs/refactor.md B4、B7），量体积和速度。
 
 已解决（2026-12-03，docs/stackobjects.md）：循环里 `w.upgrade().is_some()` 的临时 `Option<&T>` 在循环里的其他调用处被算作活的，留住了 upgrade 返回的对象直到这一帧返回。改成栈对象（被活指针指到或函数之后还要读时才扫描），整个写入会结束之前的内容。
+
+（2026-12-04，docs/stalewords.md：调用期间结果不再算活，调用区不含结果缓冲区；`SLOT_RET` 不是指针字，由 `MAP_RET` 说明，栈移动照旧调整；defer 记录按调用点的活性和栈对象处理，不再在每次调用处都活；`_navi_rundefers` 有整块扫描的栈图。）
+
