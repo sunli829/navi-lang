@@ -309,7 +309,10 @@ myapp/
   navi.lock              # git 依赖的 commit（navi 写）
   target/                # 构建输出（navi build 写到 target/myapp）
   src/
-    main.navi            # 二进制 crate 的根（库 crate 是 src/lib.navi）
+    main.navi            # 程序 myapp 的根
+    lib.navi             # 库的根（可以和程序同在一个包里）
+    bin/
+      tool.navi          # 另一个程序 tool（或 bin/tool/main.navi）
     parser.navi          # mod parser;
     parser/
       lexer.navi         # 在 parser.navi 里写 mod lexer;
@@ -347,11 +350,12 @@ pub use crate::parser::Ast;                 // 重新导出
   - 也可以写 `{ workspace = true }`，从 workspace 的 `[workspace.dependencies]` 继承（见下）；不支持 Cargo 那样从 registry 取版本（`foo = "1.0"`）
   - `navi build` 和 `navi test` 会自动拉取缺少的依赖（需要装有 git），检出放在缓存目录的 `pkg/` 下（或 `NAVI_PKG`），所有项目共用；语言服务器只用已经拉取的
 - **项目**（同 Cargo）：
-  - 一个 crate 就是一个带 `navi.toml` 的目录，`[package]` 的 `name` 必填（字母、数字、`_`、`-`，不以数字开头；代码里 `-` 写成 `_`）。navi 从当前目录（或命令给的目录）往上找最近的 `navi.toml`
+  - 一个包就是一个带 `navi.toml` 的目录，`[package]` 的 `name` 必填（字母、数字、`_`、`-`，不以数字开头；代码里 `-` 写成 `_`）。navi 从当前目录（或命令给的目录）往上找最近的 `navi.toml`
   - `[package]` 还可以写 `version`、`description`、`authors`（字符串数组）、`license`、`repository`、`homepage`（同 Cargo），代码里用 `std::build::package_version()`、`package_description()`、`package_authors()`（以 `, ` 连接）、`package_license()`、`package_repository()`、`package_homepage()`（和 `package_name()`）取到，是调用所在 crate 的包的（同 Cargo 的 `CARGO_PKG_*`）；构建时从外面传值用 `navi build --var 名字=值`（`run`、`test` 也可以），代码里 `std::build::var("名字")` 得到 `Option<&str>`（名字要写字面量；同 Go 的 `-ldflags -X`）。这些在编译时就是常量，改了版本或 `--var` 的值会重新编译用到它们的 crate
   - 单个 `.navi` 文件不需要 `navi.toml`，可以直接 `navi build x.navi` / `navi run x.navi` / `navi test x.navi`（同 `go run x.go`），但不能有依赖
-  - `navi new 名字` / `navi init`（`--lib` 建库，`--vcs none` 不建 git 仓库）创建 crate：`navi.toml`、`src/main.navi`（或 `src/lib.navi`）、`.gitignore`，不在 git 仓库里时 `git init`
-  - `navi build` 把程序写到项目根目录的 `target/名字`（`-o` 另指），库只做检查；`navi run [-- 参数]` 构建并运行；`navi test` 运行单元测试（`#[test]`）和 `tests/*.navi` 集成测试：集成测试每个文件是一个单独的 crate，能用本 crate 的依赖，本 crate 是库时还能 `use` 它，是程序时环境变量 `NAVI_BIN_EXE_名字` 是它的路径（同 Cargo 的 `CARGO_BIN_EXE_`）。`navi test a.navi b.navi dir ...` 可以给多个路径（最后一个参数不是文件或目录时是过滤串），照 `go test` 每个路径一个进程并行（`-j N`，默认 CPU 数），按路径顺序打印结果；`-timeout 时长`（默认 10m，`0` 不限）超时的测试程序被杀掉；测试程序和 `navi build` 一样走构建缓存。一个测试程序里的 `#[test]` 照 Rust 并行运行（`navi test -- --test-threads=N`，默认 CPU 数），每个测试的输出和 panic 消息被捕获，只在失败时打印（`-- --nocapture` 照常输出）
+  - 一个包可以有一个库（`src/lib.navi`）和多个程序（同 Cargo 的自动发现）：`src/main.navi` 是以包名命名的程序，`src/bin/名字.navi`、`src/bin/名字/main.navi` 是程序 `名字`。每个库、每个程序是一个 crate；有库时每个程序都依赖它，用包名引用（`-` 写成 `_`）。别的包依赖这个包时用的是它的库，只有程序的包不能被依赖
+  - `navi new 名字` / `navi init`（`--lib` 建库，`--vcs none` 不建 git 仓库）创建包：`navi.toml`、`src/main.navi`（或 `src/lib.navi`）、`.gitignore`，不在 git 仓库里时 `git init`
+  - `navi build` 把每个程序写到项目根目录的 `target/程序名`（`-o` 另指一个；`--bin 名字` 只编那一个），库只做检查；`navi run [-- 参数]` 构建并运行，包里有多个程序时要用 `--bin 名字` 选一个；`navi test` 运行库和每个程序的单元测试（`#[test]`；`--bin 名字` 只跑那个程序的）、`tests/*.navi` 集成测试和库的文档测试：集成测试每个文件是一个单独的 crate，能用包的依赖，包有库时还能 `use` 它，每个程序的路径在环境变量 `NAVI_BIN_EXE_程序名` 里（同 Cargo 的 `CARGO_BIN_EXE_`）。`navi test a.navi b.navi dir ...` 可以给多个路径（最后一个参数不是文件或目录时是过滤串），照 `go test` 每个路径一个进程并行（`-j N`，默认 CPU 数），按路径顺序打印结果；`-timeout 时长`（默认 10m，`0` 不限）超时的测试程序被杀掉；测试程序和 `navi build` 一样走构建缓存。一个测试程序里的 `#[test]` 照 Rust 并行运行（`navi test -- --test-threads=N`，默认 CPU 数），每个测试的输出和 panic 消息被捕获，只在失败时打印（`-- --nocapture` 照常输出）
 - **workspace**（同 Cargo）：根目录的 `navi.toml` 写 `[workspace]`：
 
   ```toml

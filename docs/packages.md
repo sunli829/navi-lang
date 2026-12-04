@@ -72,3 +72,37 @@
 5. `default-members`、`[workspace.package]` 继承。测试：根目录的 `navi build` 只编默认成员；`std::build::package_version()` 拿到继承的值。
 6. 工作区的程序同时编。测试：两个程序的工作区，结果和一个接一个编逐字节相同；报错按成员顺序。
 7. 构建脚本（只生成代码）。测试：生成一个 `.navi` 模块并使用，生成一个数据文件用 `include_str` 读；包里文件不变时不重跑，变了重跑；`rerun-if-changed` 只看声明的文件，`rerun-if-env-changed` 的变量变了重跑；`warning` 打印；用了 `[build-dependencies]`；失败时的报错。
+
+## 第 3 步的实现要点（2026-12-05）
+
+现在"一个包就是一个 crate"，而一个程序里 crate 的名字就是它的身份：名字解析（`resolve` 的 `crates` 表）、`cfg(test)`（`test_crate`）、符号（`symbols::def_id` 以 crate 名开头）、`find_main`、`PACKAGES`、导出数据的预读都按名字找。库和主程序都叫包名会互相覆盖：程序的 `mod util;` 和库的是同一个文件，符号也会相同。所以：
+
+- **程序 crate 有自己的内部名字**：包没有库时，主程序沿用包名；否则是 `包名__bin__程序名`（`project::Bin::krate`）。这个名字在依赖图里保留，别的 crate 不能用。
+  - 显示名放在 `CrateSpec::display`、`Crate::display` 里，是程序名，随 spec 传给编译 crate 的子进程。`Module::path()`（日志的 target、诊断里的类型名）用显示名，所以程序 `app` 的日志 target 仍是 `app::net`。
+  - 程序里写 `包名::x` 指库（依赖），`crate::x` 指程序自己。
+- **`project::Member` 是包**：
+  - `lib`：库的根文件，没有时为空；
+  - `bins`：(程序名, 根文件)，主程序在前，其余按名字排序。
+  - 发现规则：`src/lib.navi`；`src/main.navi`（名字是包名）；`src/bin/名字.navi`、`src/bin/名字/main.navi`。程序名要合法、不能重复。
+- **`deps`**：
+  - 每个包给出库的 spec（若有）和每个程序的 spec。程序的依赖是包的依赖，加上 `包名=库`。
+  - `Loaded` 按 (包目录, 目标) 找 crate；`program(l, m, 目标)`。
+  - 别的包依赖这个包时只用它的库；没有库就报错，同现在。
+- **`driver::Unit` 对应一个目标**：
+  - `target`：输出名，`target/程序名`，`NAVI_BIN_EXE_程序名`；
+  - `name`：crate 名；
+  - `root`：包目录加根文件，作程序缓存的键。
+  - `units(路径, -p, --bin)`：库在前，然后各程序。`navi build --bin 名字`、`navi run --bin 名字`；`run` 遇到多个程序而没给 `--bin` 时报错并列出名字。
+- **`navi test` 按包**：
+  - 先跑各目标的单元测试（库、各程序）；
+  - 再编好所有程序，设好每个程序的 `NAVI_BIN_EXE_*`；
+  - 然后跑 `tests/` 下的文件，有库时它们依赖库；
+  - 最后跑库的文档测试，只收集库的模块树里的文件，不含 `src/main.navi` 和 `src/bin/`。
+  - `--part` 的编号随之改，`test_parts` 和 `test_path` 保持一致。
+- **缓存键**：库和程序的 crate 名不同，键本来就不同。包里的 crate（根文件在 `src/` 下）的键只算 `src/` 下的文件，不含 `tests/`、`target/`；库再除去 `src/main.navi` 和 `src/bin/`，改一个程序不会让库重编（`libcache::key` 带上根文件）。
+- **其他用到的地方**：
+  - `navi doc`：有库时只文档化库；
+  - `navi fmt`：`src/bin/` 下的根文件也是根；
+  - LSP：有库时分析库，否则分析主程序；程序自己的文件仍按单文件分析，以后再按目标分析；
+  - js-wasm32：有库时只编库，跳过程序。
+

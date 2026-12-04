@@ -502,6 +502,25 @@ pr ws/crates/old build > /dev/null || p_fail "an excluded crate builds alone"
 [ -f "$pj/ws/crates/old/target/old" ] || [ -f "$pj/ws/crates/old/target/old.exe" ] || p_fail "no target of the excluded crate"
 mkdir -p "$pj/ws/stray/src" && printf '[package]\nname = "stray"\n' > "$pj/ws/stray/navi.toml" && printf 'fn main() {}\n' > "$pj/ws/stray/src/main.navi"
 case "$(pr ws/stray build)" in *"not one of its members"*) ;; *) p_fail "a crate below a workspace, not a member" ;; esac
+# A package's targets (docs/packages.md: tests/packages/kit): a library,
+# its main program and two of src/bin, each using the library; build, run
+# --bin, test (each target's unit tests, tests/ with every
+# NAVI_BIN_EXE_NAME, the library's doctests only), fmt of src/bin; a
+# package depending on its library (tests/packages/user).
+cp -R tests/packages/kit tests/packages/user "$pj/"
+k=$pj/kit
+pr kit build > /dev/null || p_fail "build the targets of a package: $(pr kit build)"
+for b in kit hello tool; do [ -f "$k/target/$b" ] || [ -f "$k/target/$b.exe" ] || p_fail "no target/$b"; done
+case "$(pr kit run)" in *"has 3 programs (kit, hello, tool): choose one with --bin"*) ;; *) p_fail "run with three programs: $(pr kit run)" ;; esac
+[ "$(pr kit run --bin hello)" = "hello 2" ] && [ "$(pr kit run --bin tool)" = "tool opts" ] && [ "$(pr kit run --bin kit)" = "kit 42 2" ] || p_fail "run --bin"
+case "$(pr kit build --bin nope)" in *"no program called nope (kit, hello, tool)"*) ;; *) p_fail "build --bin nope: $(pr kit build --bin nope)" ;; esac
+r=$(pr kit test)
+[ "$(echo "$r" | grep 'Running' | tr -s ' ' | tr '\n' '|')" = " Running unit tests src/lib.navi| Running unit tests src/main.navi| Running unit tests src/bin/hello.navi| Running unit tests src/bin/tool/main.navi| Running tests/cli.navi| Running Doc-tests kit|" ] || p_fail "test the targets of a package: $r"
+[ "$(echo "$r" | grep -c '1 passed, 0 failed')" = 4 ] || p_fail "test the targets of a package: $r"
+r=$(pr kit test --bin hello)
+[ "$(echo "$r" | grep 'Running' | tr -s ' ')" = " Running unit tests src/bin/hello.navi" ] || p_fail "test --bin: $r"
+[ "$(pr user run)" = "8" ] || p_fail "a library whose package has programs, depended on: $(pr user run)"
+pr kit fmt --check . > /dev/null || p_fail "fmt --check of a package with src/bin: $(pr kit fmt --check .)"
 [ "$p_ok" = 1 ] && echo "ok   projects"
 # The linker keeps a vtable's method only if something calls it through
 # dyn (crate::merge, as Go's): the string only the uncalled method uses is

@@ -80,7 +80,7 @@
 - 目标平台
 - 影响代码生成的 `NAVI_*` 开关
 - crate 名
-- crate 目录下每个 `.navi` 文件的相对路径和内容哈希（std 的 132 个文件约 4ms）
+- crate 目录下每个 `.navi` 文件的相对路径和内容哈希（std 的 132 个文件约 4ms）；包里的 crate 只算 `src/` 下的，库不算同包程序的 `src/main.navi`、`src/bin/`（docs/packages.md）
 - 它的依赖的缓存键
 
 关于键的几点说明：
