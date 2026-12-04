@@ -718,6 +718,8 @@ fn scan_frames(
     REF_PC = 0;
     while let Some(fr) = it.next() {
         REF_PC = fr.pc;
+        REF_FP = fr.fp;
+        REF_OBJ = false;
         if stub != 0 && fr.fp == stub {
             REF_PC = 1;
             stub_area(&mut ss, &mut it, stub, dst);
@@ -984,6 +986,11 @@ impl StackScan {
             *e.add(4) = 1;
         }
         let (at, words) = unsafe { (*e, *e.add(1)) };
+        // (gcverify=2's report: a stack object of the function at its pc,
+        // the word's offset from the object's start.)
+        REF_PC = unsafe { *e.add(5) };
+        REF_FP = at;
+        REF_OBJ = true;
         let bits = unsafe { (*(e.add(2) as *const ObjBits)).clone() };
         let mut w = 0;
         while w < words {
@@ -1372,6 +1379,16 @@ fn check_frames(g: *mut G, it0: FrameIter, regs: &mut SavedRegs, stub: usize) {
                     }
                     k += 1;
                 }
+            }
+            let sm = callee.spill_mask();
+            let mut w = 0;
+            while w < 64 {
+                if (sm >> w as u32) & 1 != 0 {
+                    root_check(g, pc, "the entering function's spilled word ", w, unsafe {
+                        *((top + 8 * w) as *const usize)
+                    });
+                }
+                w += 1;
             }
             it.resume(fp, pc, top, callee);
             continue;
@@ -3229,12 +3246,22 @@ pub(crate) static mut REF_LO: usize = 0;
 pub(crate) static mut REF_HI: usize = 0;
 static mut REF_PC: usize = 0;
 pub(crate) static mut REF_G: usize = 0;
+static mut REF_FP: usize = 0;
+static mut REF_OBJ: bool = false;
 
 /// gcverify=2's report: the G and the return address of the frame being
 /// scanned (0, 1, 2: below the first frame, the stub's area, above the
 /// last).
-pub(crate) fn ref_where() -> (usize, usize) {
-    (REF_G, REF_PC)
+pub(crate) fn ref_where() -> (usize, usize, usize) {
+    (
+        REF_G,
+        if REF_OBJ {
+            REF_PC | 1usize << 63
+        } else {
+            REF_PC
+        },
+        REF_FP,
+    )
 }
 
 pub(crate) fn put_where(pc: usize) {
@@ -3248,7 +3275,12 @@ pub(crate) fn put_where(pc: usize) {
     } else {
         put(2, "the frame of ");
         match crate::rt::traceback::func_of(pc) {
-            Some((i, _)) => put(2, crate::rt::traceback::func_name(i)),
+            Some((i, start)) => {
+                put(2, crate::rt::traceback::func_name(i));
+                // (The return address's offset in the function.)
+                put(2, " +");
+                put_hex(2, (pc - crate::rt::traceback::code_start() - start) as u64);
+            }
             None => put(2, "code without a map"),
         }
         put(2, " at ");
@@ -3314,6 +3346,17 @@ fn stub_area(ss: &mut StackScan, it: &mut FrameIter, stub: usize, dst: usize) {
         }
         // (A map without the masks, an older compiler's.)
         None => ss.range(save, stub, dst),
+    }
+    // The entering function's pointer parameters passed in registers,
+    // stored in its caller's outgoing area before morestack: not in the
+    // caller's map (docs/argslots.md).
+    let sm = callee.spill_mask();
+    let mut w = 0;
+    while w < 64 {
+        if (sm >> w as u32) & 1 != 0 {
+            ss.word(top + 8 * w, dst);
+        }
+        w += 1;
     }
     it.resume(fp, pc, top, callee);
 }
@@ -5907,8 +5950,23 @@ fn move_frames(sp: usize, lo: usize, hi: usize, delta: usize) {
     let pc0 = mv_rd(t + 8, delta);
     mv_adj(t, lo, hi, delta);
     let mut it = FrameIter::new(t + 16, fp0, pc0, hi, delta, entered);
+    let mut first = true;
     while let Some(fr) = it.next() {
         let m = &fr.map;
+        // The entering function's pointer parameters passed in registers,
+        // stored in its caller's outgoing area before morestack (and read
+        // back after): not in the caller's map (docs/argslots.md).
+        if first {
+            first = false;
+            let sm = entered.spill_mask();
+            let mut w = 0;
+            while w < 64 {
+                if (sm >> w as u32) & 1 != 0 {
+                    mv_adj(fr.top + 8 * w, lo, hi, delta);
+                }
+                w += 1;
+            }
+        }
         if !m.exists() {
             let mut a = fr.top;
             while a < fr.fp {
