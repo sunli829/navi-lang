@@ -60,3 +60,8 @@ Rust 走得更远：`const` 和 `static` 的初值必须能在编译期求出，
 - 量：编译器 17.98 MB → 17.60 MB（`__text` 少 172 KB，DATA_CONST 少 90 KB，初始化函数及只有它们调用的代码都去掉了）；hello 691 KB → 585 KB；编 std 加 hello 1.93 s → 1.89 s（各 8 次：要生成的代码少了，解释执行的时间可以忽略）；hello 的启动时间在误差内。
 - 测试 tests/run/static_data.navi：数字表、`&str` 表、字节串、浮点、`static mut`、枚举（带字段、空指针优化的 `Option<&T>`）、指向别的 static 的引用、函数指针（C 函数指针在 js-wasm32 以外）、`&dyn`、`const fn` 里的循环和调用、移位和类型转换、读另一个 static。
 - 以后可以做：分配的对象也放进数据段（Go 对切片字面量的底层数组就是这样，放在 DATA 里按位图扫描），剩下的 37 个大多能变成数据。
+
+## 修正（2026-12-04，97f3709 之后）
+
+- 判断一次读写碰到哪些指针字时从前一个字开始算：在偏移 8 处写一个字段会删掉偏移 0 处的指针，结果里那个指针成了空指针（`tests/run/static_data.navi` 的 `a_field_written_after_a_pointer`，修前失败）。
+- 给 static 排初始化顺序时（`codegen::order_statics`），代码读到的别的 crate（单独编译的）的 static 也被加进了这一部分的 static，于是这里也定义了一份（全是零），合并时同名的留第一个部分的：以前每份都由它那个 crate 的初始化函数按名字写入，碰巧没事；它的值成为数据之后，留下的可能是这份零（`tests/derive/app` 里宏 crate 的注册表 `PLUGINS` 是零，注册时崩溃；CI 上 97f3709 的自举在几个平台上卡住，很可能也是 std 的 static 在编译器里成了零）。现在只排这一部分自己的 static，别的 crate 的只当作依赖。
