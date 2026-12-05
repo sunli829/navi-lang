@@ -547,6 +547,18 @@ cp -R "$k" "$pj/kit2"
 printf '\nfn uses_check() -> i64 {\n    check::quadruple(1)\n}\n' >> "$pj/kit2/src/main.navi"
 case "$(pr kit2 build)" in *"cannot find"*"check"*) ;; *) p_fail "a program using a dev-dependency: $(pr kit2 build)" ;; esac
 pr kit fmt --check . > /dev/null || p_fail "fmt --check of a package with src/bin: $(pr kit fmt --check .)"
+# A workspace's default-members and [workspace.package]
+# (tests/packages/wsinherit): the root builds and runs app alone, which
+# takes the workspace's version and authors; -p extra its own; a key
+# inherited that the workspace does not give is an error.
+cp -R tests/packages/wsinherit "$pj/"
+pr wsinherit build > /dev/null || p_fail "build at a root with default-members: $(pr wsinherit build)"
+[ -f "$pj/wsinherit/target/app" ] || [ -f "$pj/wsinherit/target/app.exe" ] || p_fail "default-members: no target/app"
+[ -f "$pj/wsinherit/target/extra" ] || [ -f "$pj/wsinherit/target/extra.exe" ] && p_fail "default-members: extra was built"
+[ "$(pr wsinherit run)" = "app 2.1.0 Navi, Contributors" ] || p_fail "[workspace.package]: $(pr wsinherit run)"
+[ "$(pr wsinherit run -p extra)" = "extra 0.1.0" ] || p_fail "-p a member that is not a default: $(pr wsinherit run -p extra)"
+printf 'description.workspace = true\n' >> "$pj/wsinherit/app/navi.toml"
+case "$(pr wsinherit build)" in *"description.workspace = true, but"*"has no description in [workspace.package]"*) ;; *) p_fail "a key the workspace does not give: $(pr wsinherit build)" ;; esac
 [ "$p_ok" = 1 ] && echo "ok   projects"
 # The linker keeps a vtable's method only if something calls it through
 # dyn (crate::merge, as Go's): the string only the uncalled method uses is

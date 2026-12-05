@@ -74,7 +74,11 @@
    - `tests/` 下的文件和文档测试用 `Unit::tests_specs` / `tests_deps`：库（没有库时是包的依赖）加上开发依赖。
    - `#[test]`、`#[bench]` 的条目照 Rust（和 spec 1.15）隐含 `cfg(test)`。原来普通构建也编它们，单元测试就用不了开发依赖。
    - 测试：`tests/packages/check`（kit 的开发依赖，反过来依赖 kit，kit 的单元测试、`tests/cli.navi`、文档测试都用它）；`user` 的开发依赖是一个不存在的 git 仓库，构建、运行都不碰它；程序里用开发依赖报错；`tools/test.sh` 的 git 开发依赖：构建不锁，测试锁，之后的构建保留。
-5. `default-members`、`[workspace.package]` 继承。测试：根目录的 `navi build` 只编默认成员；`std::build::package_version()` 拿到继承的值。
+5. `default-members`、`[workspace.package]` 继承。测试：根目录的 `navi build` 只编默认成员；`std::build::package_version()` 拿到继承的值。（2026-12-05 完成，做法如下。）
+   - `manifest` 把包信息收进 `PackageInfo`，`[package]` 里写成 `KEY.workspace = true` 的键记进 `inherits`。`[workspace]` 读 `default-members` 和 `[workspace.package]`（只许 version、description、authors、license、repository、homepage）。
+   - `project::member` 解析继承，得到 `Member::info`：工作区就是自己（根目录的包），或者 `workspace_of` 找到的那个；工作区没给的键报错。`driver::note_package` 从 `Member` 取，`std::build` 和缓存键都用继承后的值。
+   - 根目录不带 `-p` 时只选 `default-members`（写法同 `members`，必须是成员）；`-p` 照旧可以选任何成员。
+   - 测试：`tests/packages/wsinherit`（app 继承版本和作者，是唯一的默认成员；extra 有自己的版本）；工作区没给的键报错；manifest 的单元测试。
 6. 工作区的程序同时编。测试：两个程序的工作区，结果和一个接一个编逐字节相同；报错按成员顺序。
 7. 构建脚本（只生成代码）。测试：生成一个 `.navi` 模块并使用，生成一个数据文件用 `include_str` 读；包里文件不变时不重跑，变了重跑；`rerun-if-changed` 只看声明的文件，`rerun-if-env-changed` 的变量变了重跑；`warning` 打印；用了 `[build-dependencies]`；失败时的报错。
 

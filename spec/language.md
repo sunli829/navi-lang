@@ -363,15 +363,21 @@ pub use crate::parser::Ast;                 // 重新导出
   [workspace]
   members = ["app", "crates/*"]      # * 匹配一段路径里的任意字符
   exclude = ["crates/old"]
+  default-members = ["app"]          # 根目录下不带 -p 时只处理它们（不写是全部）
 
   [workspace.dependencies]
   regex2 = { git = "https://github.com/x/regex2", tag = "v1.2.0" }
   util = { path = "crates/util" }    # 路径相对于 workspace 根目录
+
+  [workspace.package]                # 成员可以继承的包信息
+  version = "2.1.0"
+  authors = ["Navi"]
   ```
 
   - 成员的 `navi.toml` 写 `regex2 = { workspace = true }`，版本只在根目录写一次
+  - 成员的 `[package]` 里写 `version.workspace = true`（或 `version = { workspace = true }`）就取 `[workspace.package]` 的值，`description`、`authors`、`license`、`repository`、`homepage` 同样；`name` 不能继承。`std::build::package_version()` 等给出继承后的值
   - 整个 workspace 共用根目录的一个 `navi.lock` 和 `target/`
-  - 在根目录运行 `navi build` / `navi test` 处理全部成员，`-p 名字` 选一个；在成员目录（或它下面）运行只处理这个成员
+  - 在根目录运行 `navi build` / `navi test` 处理 `default-members`（没写时是全部成员），`-p 名字` 选任何一个成员；在成员目录（或它下面）运行只处理这个成员
   - 根目录可以只有 `[workspace]`，也可以同时有 `[package]`，自己也是一个成员
   - 在 workspace 下面、但既不在 `members` 也不在 `exclude` 里的 crate 是错误；`navi new` 在 workspace 里创建 crate 时把它加进 `members`
   - git 依赖的仓库本身是 workspace 时，用其中和键名同名的成员（同 Cargo）
