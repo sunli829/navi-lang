@@ -51,9 +51,113 @@ struct Graph {
 }
 
 /// The crates of a project: std, the dependencies of its members and the
-/// members' libraries and programs, each crate after those it uses.
+/// members' libraries and programs, each crate after those it uses (and,
+/// loaded for tests, the members' dev-dependencies).
 pub struct Loaded {
     pub specs: Vec<&CrateSpec>,
+    // Each member's dev-dependencies (by directory), as "alias=crate";
+    // loaded for tests only.
+    dev: HashMap<String, Vec<String>>,
+}
+
+impl Loaded {
+    /// The dev-dependencies of the member in dir, as "alias=crate" (none
+    /// unless loaded for tests).
+    pub fn dev_deps(&self, dir: &str) -> Vec<String> {
+        match self.dev.get(&dir.to_string()) {
+            Some(d) => d.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// std and the crates names reach (they too), each after those it
+    /// uses.
+    pub fn closure(&self, names: &Vec<String>) -> Vec<&CrateSpec> {
+        let mut want: HashMap<String, bool> = HashMap::new();
+        let mut work: Vec<String> = names.clone();
+        while let Some(n) = work.pop() {
+            if want.contains_key(&n) {
+                continue;
+            }
+            want.insert(n.clone(), true);
+            for s in self.specs.iter() {
+                if s.name != n {
+                    continue;
+                }
+                for d in s.deps.iter() {
+                    if let Some((_, c)) = d.split_once('=') {
+                        work.push(c.to_string());
+                    }
+                }
+            }
+        }
+        let mut out: Vec<&CrateSpec> = Vec::new();
+        for s in self.specs.iter() {
+            if s.name == "std" || want.contains_key(&s.name) {
+                out.push(*s);
+            }
+        }
+        out
+    }
+
+    /// The crates of the unit tests of crate name, the member in dir's
+    /// library or program: std, what it and its dev-dependencies reach,
+    /// and last it with them too, compiled with cfg(test). One its
+    /// dev-dependencies reach (as Cargo, a test helper depending back on
+    /// the package) is there as it is, and the one tested is a crate of
+    /// its own (NAME__test, shown as NAME): the package compiled twice.
+    pub fn test_program(&self, name: &str, dir: &str) -> Vec<&CrateSpec> {
+        let dev = self.dev_deps(dir);
+        if dev.len() == 0 {
+            return program(self, name);
+        }
+        let mut dev_crates: Vec<String> = Vec::new();
+        for d in dev.iter() {
+            if let Some((_, c)) = d.split_once('=') {
+                dev_crates.push(c.to_string());
+            }
+        }
+        let back = self
+            .closure(&dev_crates)
+            .iter()
+            .any(|s: &&CrateSpec| -> bool { s.name == name });
+        let mut names = dev_crates.clone();
+        names.push(name.to_string());
+        let mut out: Vec<&CrateSpec> = Vec::new();
+        let mut tested: Option<&CrateSpec> = None;
+        for s in self.closure(&names).iter() {
+            if s.name == name {
+                tested = Some(*s);
+                if !back {
+                    continue;
+                }
+            }
+            out.push(*s);
+        }
+        if let Some(t) = tested {
+            let mut deps = t.deps.clone();
+            for d in dev.iter() {
+                if !deps.contains(d) {
+                    deps.push(d.clone());
+                }
+            }
+            let tname = if back {
+                `${name}__test`.to_string()
+            } else {
+                name.to_string()
+            };
+            crate::driver::copy_package(name, tname.as_str());
+            out.push(&CrateSpec {
+                name: tname,
+                display: t.display.clone(),
+                fs_root: t.fs_root.clone(),
+                root: t.root.clone(),
+                deps,
+                dir: t.dir.clone(),
+            });
+        }
+        out
+    }
 }
 
 /// The crates of the program of the crate at path (a crate's directory, or
@@ -75,7 +179,7 @@ pub fn load_graph(path: &str, offline: bool, update: bool) -> Result<Vec<&CrateS
                 .to_string(),
         );
     }
-    let l = load_project(p, offline, update)?;
+    let l = load_project(p, offline, update, false)?;
     Ok(program(l, p.selected[0].default_target().krate.as_str()))
 }
 
@@ -88,8 +192,15 @@ pub fn member_names(p: &Project) -> String {
     names.join(", ")
 }
 
-/// Loads every crate of project p (see load_graph).
-pub fn load_project(p: &Project, offline: bool, update: bool) -> Result<&Loaded, String> {
+/// Loads every crate of project p (see load_graph); with dev, for tests,
+/// the members' dev-dependencies too (else they are neither read nor
+/// fetched, and navi.lock keeps what it has for them).
+pub fn load_project(
+    p: &Project,
+    offline: bool,
+    update: bool,
+    dev: bool,
+) -> Result<&Loaded, String> {
     let lock = util::path_join(p.root.as_str(), "navi.lock");
     let lock_text = match std::fs::read_to_string(lock.as_str()) {
         Ok(t) => t,
@@ -116,9 +227,11 @@ pub fn load_project(p: &Project, offline: bool, update: bool) -> Result<&Loaded,
     };
     g.names.insert("std".to_string(), true);
     for m in p.members.iter() {
-        g.names.insert(m.name.clone(), true);
-        for b in m.bins.iter() {
-            g.names.insert(b.krate.clone(), true);
+        // (Its targets' crates, and the copies their unit tests may make:
+        // Loaded::test_program.)
+        for t in m.targets().iter() {
+            g.names.insert(t.krate.clone(), true);
+            g.names.insert(`${t.krate}__test`.to_string(), true);
         }
         g.members.insert(m.dir.clone(), m.name.clone());
     }
@@ -162,8 +275,49 @@ pub fn load_project(p: &Project, offline: bool, update: bool) -> Result<&Loaded,
             });
         }
     }
+    // (After every member: a dev-dependency may depend on its package's
+    // library, loaded by then.)
+    let mut dev_map: HashMap<String, Vec<String>> = HashMap::new();
+    if dev {
+        for m in p.members.iter() {
+            let d = g.deps_list(m.dir.as_str(), true)?;
+            // (A dev-dependency named as a dependency is that one.)
+            let normal = g.deps_list_loaded(m.dir.as_str());
+            let mut out: Vec<String> = Vec::new();
+            for x in d.iter() {
+                let alias = x
+                    .split_once('=')
+                    .map(|(a, _)| a.to_string())
+                    .unwrap_or(String::new());
+                match normal
+                    .iter()
+                    .find(|n: &&String| -> bool { n.starts_with(`${alias}=`.to_string().as_str()) })
+                {
+                    Some(n) if *n != *x => {
+                        return Err(`${m.dir}: dev-dependency ${alias} is another package than dependency ${alias}`.to_string());
+                    }
+                    Some(_) => {}
+                    None => out.push(x.clone()),
+                }
+            }
+            dev_map.insert(m.dir.clone(), out);
+        }
+    }
     if !offline {
-        let text = render_lock(&g.used);
+        // (Without the dev-dependencies, what navi.lock has for them
+        // stays: a build does not drop what a test locked.)
+        let mut lock_used = g.used.clone();
+        if !dev && !update {
+            for o in g.old.iter() {
+                let known = lock_used.iter().any(|u: &Locked| -> bool {
+                    u.url == o.url && u.tag == o.tag && u.rev == o.rev
+                });
+                if !known {
+                    lock_used.push(o.clone());
+                }
+            }
+        }
+        let text = render_lock(&lock_used);
         if text != lock_text && (g.used.len() > 0 || lock_text.len() > 0) {
             if let Err(e) = std::fs::write(lock.as_str(), text.as_bytes()) {
                 return Err(`${lock}: ${e}`.to_string());
@@ -196,7 +350,10 @@ pub fn load_project(p: &Project, offline: bool, update: bool) -> Result<&Loaded,
     if !own_std {
         specs.insert(0, std);
     }
-    Ok(&Loaded { specs })
+    Ok(&Loaded {
+        specs,
+        dev: dev_map,
+    })
 }
 
 /// The crates the program of crate name (a member's library or program)
@@ -261,12 +418,23 @@ impl Graph {
     /// The dependencies of the crate in dir, as "alias=crate" (see
     /// resolve::resolve).
     fn deps_of(&mut self, dir: &str) -> Result<Vec<String>, String> {
+        self.deps_list(dir, false)
+    }
+
+    /// The crate in dir's [dependencies] (dev: its [dev-dependencies]),
+    /// loaded, as "alias=crate".
+    fn deps_list(&mut self, dir: &str, dev: bool) -> Result<Vec<String>, String> {
         let m = match crate::manifest::load(dir)? {
             Some(m) => m,
             None => return Ok(Vec::new()),
         };
         let mut out: Vec<String> = Vec::new();
-        for dd in m.deps.iter() {
+        let list = if dev {
+            m.dev_deps.clone()
+        } else {
+            m.deps.clone()
+        };
+        for dd in list.iter() {
             let d = if dd.workspace {
                 inherited(dir, *dd)?
             } else {
@@ -276,6 +444,17 @@ impl Graph {
             out.push(`${d.alias.replace("-", "_")}=${c}`.to_string());
         }
         Ok(out)
+    }
+
+    /// The member in dir's dependencies as its crates have them (its
+    /// library's, else a program's).
+    fn deps_list_loaded(&self, dir: &str) -> Vec<String> {
+        for s in self.specs.iter() {
+            if s.dir == dir {
+                return s.deps.clone();
+            }
+        }
+        Vec::new()
     }
 
     /// The crate of dependency d of the crate in dir (loaded once per

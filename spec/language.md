@@ -348,6 +348,7 @@ pub use crate::parser::Ast;                 // 重新导出
   - 同一个仓库的不同版本可以同时存在（同 Cargo）：它们是不同的 crate，类型互不相同；报错时第二个版本显示为 `bar@v1.3.0`
   - git 依赖解析到的 commit 记在项目根目录（workspace 的根目录）的 `navi.lock` 里，应提交进仓库：tag 被挪动也不改变构建；`navi update` 重新解析所有 tag
   - 也可以写 `{ workspace = true }`，从 workspace 的 `[workspace.dependencies]` 继承（见下）；不支持 Cargo 那样从 registry 取版本（`foo = "1.0"`）
+  - `[dev-dependencies]`（写法同上，同 Cargo）只给测试用：单元测试（`#[test]`、`#[cfg(test)]` 里的代码）、`tests/` 下的文件、文档测试、基准测试能用，`navi build` / `navi run` 不读也不拉取它们，程序和库的普通代码里用不了。开发依赖可以反过来依赖本包（测试辅助包）：这时单元测试里的本包是另编的一份，开发依赖用的是普通的那份
   - `navi build` 和 `navi test` 会自动拉取缺少的依赖（需要装有 git），检出放在缓存目录的 `pkg/` 下（或 `NAVI_PKG`），所有项目共用；语言服务器只用已经拉取的
 - **项目**（同 Cargo）：
   - 一个包就是一个带 `navi.toml` 的目录，`[package]` 的 `name` 必填（字母、数字、`_`、`-`，不以数字开头；代码里 `-` 写成 `_`）。navi 从当前目录（或命令给的目录）往上找最近的 `navi.toml`

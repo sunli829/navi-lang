@@ -68,7 +68,12 @@
 1. 基准的内存统计（最小，先做）。测试：一个每次迭代分配一个 `Vec` 的基准报出非零的 B/iter 和 allocs/iter，不分配的报 0。（2026-12-02 完成：计数在 `gc::alloc0`，多线程时记在当前 M 上（`sched::count_alloc`，同 Go 的 mcache 统计），只有一个线程时记在全局；`gc::alloc_totals` 加起来，字节数是请求的大小。`tests/harness` 的 `bench_alloc`：128 B/iter、1 allocs/iter；分配的快路径没有可见的变慢（每次 25～26 ns，同原来）。）
 2. `include_str` / `include_bytes`。测试：内容正确；改了被包含的文件，程序重编（缓存键变）；路径错误、非 UTF-8 的报错位置。
 3. 多个目标（lib + main、`src/bin`）和 `--bin`。测试：`tools/test.sh` 的 projects 加一个有库、两个程序、`tests/` 的包；`navi run --bin`；`NAVI_BIN_EXE_*`；文档测试。
-4. `[dev-dependencies]`。测试：开发依赖只在测试里可用，普通构建不拉取；开发依赖反过来依赖本包。
+4. `[dev-dependencies]`。测试：开发依赖只在测试里可用，普通构建不拉取；开发依赖反过来依赖本包。（2026-12-05 完成，做法如下。）
+   - `manifest` 读 `[dev-dependencies]`；`deps::load_project` 只在 `dev` 时（`navi test` / `bench`、`navi update`）加载每个成员的开发依赖（`Loaded::dev_deps`）。普通构建不读也不拉取；写 `navi.lock` 时保留已有的条目，测试锁下的开发依赖不会被构建删掉。
+   - 单元测试的 crate 集合由 `Loaded::test_program` 给出：被测的 crate 加上开发依赖。开发依赖反过来依赖本包时，被测的那份另起名 `名字__test`（显示名不变，`std::build` 的包信息照抄）。
+   - `tests/` 下的文件和文档测试用 `Unit::tests_specs` / `tests_deps`：库（没有库时是包的依赖）加上开发依赖。
+   - `#[test]`、`#[bench]` 的条目照 Rust（和 spec 1.15）隐含 `cfg(test)`。原来普通构建也编它们，单元测试就用不了开发依赖。
+   - 测试：`tests/packages/check`（kit 的开发依赖，反过来依赖 kit，kit 的单元测试、`tests/cli.navi`、文档测试都用它）；`user` 的开发依赖是一个不存在的 git 仓库，构建、运行都不碰它；程序里用开发依赖报错；`tools/test.sh` 的 git 开发依赖：构建不锁，测试锁，之后的构建保留。
 5. `default-members`、`[workspace.package]` 继承。测试：根目录的 `navi build` 只编默认成员；`std::build::package_version()` 拿到继承的值。
 6. 工作区的程序同时编。测试：两个程序的工作区，结果和一个接一个编逐字节相同；报错按成员顺序。
 7. 构建脚本（只生成代码）。测试：生成一个 `.navi` 模块并使用，生成一个数据文件用 `include_str` 读；包里文件不变时不重跑，变了重跑；`rerun-if-changed` 只看声明的文件，`rerun-if-env-changed` 的变量变了重跑；`warning` 打印；用了 `[build-dependencies]`；失败时的报错。

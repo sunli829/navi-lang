@@ -297,6 +297,24 @@ if [ "$r1" = "42 110 100" ] && [ "$locked" = 2 ] && [ "$r2" = "42 110 100" ] && 
 else
 	echo "FAIL dependencies"; printf '%s\n' "$r1" "$locked" "$r2" "$r3" "$r4"; fail=1
 fi
+# A git dev-dependency (docs/packages.md): a build neither fetches nor
+# locks it, a test does, and a build after keeps what navi.lock has.
+mkdir -p "$d/devapp/src"
+printf '[package]\nname = "devapp"\n\n[dev-dependencies]\nbar = { git = "%s/bar", tag = "v1.1.0" }\n' "$gu" > "$d/devapp/navi.toml"
+printf 'fn main() {\n    println("devapp");\n}\n\n#[test]\nfn uses_bar() {\n    assert_eq(bar::version().n, 110);\n}\n' > "$d/devapp/src/main.navi"
+dev() { (cd "$d/devapp" && NAVI_PKG="$dd/devpkg" "$navi" "$@" 2>&1); }
+v1=$(dev build) || true
+l1=$(grep -c '^commit = ' "$d/devapp/navi.lock" 2> /dev/null) || true
+f1=$(ls "$dd/devpkg" 2> /dev/null | wc -l | tr -d ' ')
+v2=$(dev test | tail -1) || true
+l2=$(grep -c '^commit = ' "$d/devapp/navi.lock" 2> /dev/null) || true
+v3=$(dev build) || true
+l3=$(grep -c '^commit = ' "$d/devapp/navi.lock" 2> /dev/null) || true
+if [ -z "$v1" ] && [ "$l1" != 1 ] && [ "$f1" = 0 ] && [ "$v2" = "1 passed, 0 failed" ] && [ "$l2" = 1 ] && [ -z "$v3" ] && [ "$l3" = 1 ]; then
+	echo "ok   dev-dependencies and navi.lock"
+else
+	echo "FAIL dev-dependencies and navi.lock"; printf '%s\n' "build: $v1 ($l1, $f1)" "test: $v2 ($l2)" "build: $v3 ($l3)"; fail=1
+fi
 # The crates a build needs compiled each once, a and b at once
 # (docs/build-graph.md): the program is the same with -j 1 and -j 3 (a, b
 # and c compiled again for each: a comment of their own makes new keys;
@@ -507,7 +525,7 @@ case "$(pr ws/stray build)" in *"not one of its members"*) ;; *) p_fail "a crate
 # --bin, test (each target's unit tests, tests/ with every
 # NAVI_BIN_EXE_NAME, the library's doctests only), fmt of src/bin; a
 # package depending on its library (tests/packages/user).
-cp -R tests/packages/kit tests/packages/user "$pj/"
+cp -R tests/packages/kit tests/packages/user tests/packages/check "$pj/"
 k=$pj/kit
 pr kit build > /dev/null || p_fail "build the targets of a package: $(pr kit build)"
 for b in kit hello tool; do [ -f "$k/target/$b" ] || [ -f "$k/target/$b.exe" ] || p_fail "no target/$b"; done
@@ -520,6 +538,14 @@ r=$(pr kit test)
 r=$(pr kit test --bin hello)
 [ "$(echo "$r" | grep 'Running' | tr -s ' ')" = " Running unit tests src/bin/hello.navi" ] || p_fail "test --bin: $r"
 [ "$(pr user run)" = "8" ] || p_fail "a library whose package has programs, depended on: $(pr user run)"
+# (user's dev-dependency, a git repository that is not there, is neither
+# fetched nor locked by a build; kit's, check, depends on kit: kit's tests
+# above use it.)
+grep -q nowhere "$pj/user/navi.lock" 2> /dev/null && p_fail "a build locked a dev-dependency"
+# A dev-dependency is the tests': a program may not use it.
+cp -R "$k" "$pj/kit2"
+printf '\nfn uses_check() -> i64 {\n    check::quadruple(1)\n}\n' >> "$pj/kit2/src/main.navi"
+case "$(pr kit2 build)" in *"cannot find"*"check"*) ;; *) p_fail "a program using a dev-dependency: $(pr kit2 build)" ;; esac
 pr kit fmt --check . > /dev/null || p_fail "fmt --check of a package with src/bin: $(pr kit fmt --check .)"
 [ "$p_ok" = 1 ] && echo "ok   projects"
 # The linker keeps a vtable's method only if something calls it through
