@@ -547,6 +547,21 @@ cp -R "$k" "$pj/kit2"
 printf '\nfn uses_check() -> i64 {\n    check::quadruple(1)\n}\n' >> "$pj/kit2/src/main.navi"
 case "$(pr kit2 build)" in *"cannot find"*"check"*) ;; *) p_fail "a program using a dev-dependency: $(pr kit2 build)" ;; esac
 pr kit fmt --check . > /dev/null || p_fail "fmt --check of a package with src/bin: $(pr kit fmt --check .)"
+# Several targets build at once, each in a process of its own after the
+# crates they need (navi build --part): the same programs as one after
+# another (-a: built again, not taken from the cache); two programs'
+# errors, each once, in order.
+mkdir -p "$pj/kit-j1"
+pr kit build -a -j 1 > /dev/null && cp "$k"/target/kit* "$k"/target/hello* "$k"/target/tool* "$pj/kit-j1/" || p_fail "build -j 1"
+pr kit build -a > /dev/null || p_fail "build at once"
+for b in kit hello tool; do
+	for f in "$pj/kit-j1/$b" "$pj/kit-j1/$b.exe"; do [ -f "$f" ] && { cmp -s "$f" "$k/target/$(basename "$f")" || p_fail "$b differs built at once"; }; done
+done
+cp -R "$k" "$pj/kit3"
+printf '\nfn broken() -> i64 {\n    "x"\n}\n' >> "$pj/kit3/src/bin/hello.navi"
+printf '\nfn broken() -> i64 {\n    "y"\n}\n' >> "$pj/kit3/src/bin/tool/main.navi"
+r=$(pr kit3 build) || true
+[ "$(echo "$r" | sed -E 's#^.*/(src/bin/[^:]*):.*#\1#' | tr '\n' '|')" = "src/bin/hello.navi|src/bin/tool/main.navi|" ] || p_fail "errors of targets built at once: $r"
 # A workspace's default-members and [workspace.package]
 # (tests/packages/wsinherit): the root builds and runs app alone, which
 # takes the workspace's version and authors; -p extra its own; a key

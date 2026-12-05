@@ -60,6 +60,10 @@
 | `NAVI_MAXPROCS=2 -j 8` | 8 | 2 / 同时编的个数（至少 1） | 2 |
 | `NAVI_MAXPROCS=16 -j 1` | 1 | 16 | 16 |
 
+### 多个目标的 navi build
+
+工作区根目录（或一个有多个程序的包）的 `navi build` 也照 `navi test` 的做法：先用图把各目标的程序要的 crate 编一次，再给每个目标开一个子进程（`navi build 路径 --part K`），最多同时 `-j` 个，按顺序打印输出（docs/packages.md 第 6 步）。
+
 ### 宏程序
 
 派生宏和属性宏的程序要在展开时才知道要不要编（`resolve::expand` 调 `navi macro-build`），仍由用到它的那次编译去起子进程。它不算在 `-j` 里，同 Go 的 `compile` 自己调的工具。

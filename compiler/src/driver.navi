@@ -1775,13 +1775,23 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
     };
     let path = a.path.clone().unwrap_or(".".to_string());
     let bin = a.common.bin.clone().unwrap_or(String::new());
-    let us = match units_bin(path.as_str(), f.package.as_str(), bin.as_str(), false) {
+    let mut us = match units_bin(path.as_str(), f.package.as_str(), bin.as_str(), false) {
         Ok(u) => u,
         Err(e) => {
             eprintln(e);
             return 1;
         }
     };
+    // (--part: one of them, for the build of all of them at once below.)
+    if let Some(k) = a.part {
+        if k >= us.len() {
+            eprintln(`navi build: --part ${k}: ${path} has ${us.len()} targets`);
+            return 2;
+        }
+        let u = us[k];
+        us = Vec::new();
+        us.push(u);
+    }
     // (js-wasm32 builds libraries: docs/wasm-bindgen.md; a package's
     // programs are left out, one with no library is an error.)
     let wasm = target_wasm();
@@ -1801,6 +1811,20 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
             `navi: -o names one output, and ${path} has ${bins} ${if wasm { "libraries" } else { "programs" }}: choose one with -p or --bin`,
         );
         return 2;
+    }
+    // Several targets (a workspace's, a package's programs) at once
+    // (docs/packages.md): the crates they depend on compiled once, then
+    // each in a process of its own (--part), its messages shown in order.
+    if a.part.is_none() && crate::graph::jobs() > 1 {
+        let mut todo: Vec<usize> = Vec::new();
+        for (k, u) in us.iter().enumerate() {
+            if !skipped(*u) {
+                todo.push(k);
+            }
+        }
+        if todo.len() > 1 {
+            return build_parallel(path.as_str(), &us, &todo, a);
+        }
     }
     let mut code = 0;
     let read = crate::cache::READ.clone();
@@ -1828,6 +1852,79 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
         }
     }
     code
+}
+
+// navi build of the units of path numbered todo at once (build_command):
+// the crates their programs need compiled first, once each (the build
+// graph), then each unit by navi build path --part K in a process of its
+// own, jobs at a time, their messages in order.
+fn build_parallel(
+    path: &str,
+    us: &Vec<&Unit>,
+    todo: &Vec<usize>,
+    a: &crate::cli::BuildArgs,
+) -> i32 {
+    let mut jobs: Vec<&crate::graph::Job> = Vec::new();
+    let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let read = crate::cache::READ.clone();
+    for k in todo.iter() {
+        next_unit(&read);
+        let u = us[*k];
+        split_keys(&u.specs);
+        crate::graph::plan(&u.specs, &mut jobs, &mut seen);
+    }
+    crate::graph::run(&jobs);
+    // (What each needs to build as this one would.)
+    let mut pass: Vec<String> = Vec::new();
+    if a.s {
+        pass.push("-s".to_string());
+    }
+    if a.c {
+        pass.push("-c".to_string());
+    }
+    if a.a {
+        pass.push("-a".to_string());
+    }
+    if let Some(p) = &a.common.p {
+        pass.push("-p".to_string());
+        pass.push(p.clone());
+    }
+    if let Some(b) = &a.common.bin {
+        pass.push("--bin".to_string());
+        pass.push(b.clone());
+    }
+    if let Some(t) = &a.common.target {
+        pass.push("--target".to_string());
+        pass.push(t.clone());
+    }
+    if let Some(l) = &a.common.linker {
+        pass.push("--linker".to_string());
+        pass.push(l.clone());
+    }
+    for v in a.common.var.iter() {
+        pass.push("--var".to_string());
+        pass.push(v.clone());
+    }
+    let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+    for k in todo.iter() {
+        let mut args: Vec<String> = Vec::new();
+        args.push("--part".to_string());
+        args.push(`${k}`.to_string());
+        for x in pass.iter() {
+            args.push(x.clone());
+        }
+        runs.push((path.to_string(), args));
+    }
+    run_children(
+        "build",
+        &runs,
+        crate::graph::jobs(),
+        true,
+        |_: usize, _: i32, text: &str, etext: &str, _: &str, _: f64| {
+            eprint(etext);
+            print(text);
+        },
+    )
 }
 
 // Starts a workspace's next unit: the files read are those read before
@@ -2505,7 +2602,8 @@ fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
     for p in paths.iter() {
         runs.push((p.clone(), pass.clone()));
     }
-    test_children(
+    run_children(
+        "test",
         &runs,
         jobs,
         false,
@@ -2527,12 +2625,14 @@ fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
     )
 }
 
-// Runs "navi test path args..." for each of runs in a process of its own,
-// jobs at a time, and shows each one's output (stdout and stderr in one
-// file, in the order written; with apart, its stderr apart, else ""), its
-// exit code, how it ended ("exit N" or the signal) and its seconds, when
-// it and those before it have ended; 1 if one failed.
-fn test_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
+// Runs "navi SUB path args..." (sub: test, build) for each of runs in a
+// process of its own, jobs at a time, and shows each one's output (stdout
+// and stderr in one file, in the order written; with apart, its stderr
+// apart, else ""), its exit code, how it ended ("exit N" or the signal)
+// and its seconds, when it and those before it have ended; 1 if one
+// failed.
+fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
+    sub: &str,
     runs: &Vec<(String, Vec<String>)>,
     jobs: usize,
     apart: bool,
@@ -2541,13 +2641,13 @@ fn test_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
     let me = match exe_path() {
         Some(p) => p,
         None => {
-            eprintln("navi test: cannot find navi's own path");
+            eprintln(`navi ${sub}: cannot find navi's own path`);
             return 1;
         }
     };
     let dir = util::path_join(
         std::env::temp_dir().to_str().unwrap(),
-        `navi-tests-${std::process::id()}`.to_string().as_str(),
+        `navi-${sub}-${std::process::id()}`.to_string().as_str(),
     );
     if let Err(e) = std::fs::create_dir_all(dir.as_str()) {
         eprintln(`${dir}: ${e}`);
@@ -2580,7 +2680,7 @@ fn test_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
                             f
                         };
                         let mut cmd = std::process::Command::new(me.as_str());
-                        cmd.arg("test").arg(runs[i].0.as_str());
+                        cmd.arg(sub).arg(runs[i].0.as_str());
                         // (The -d switches main took out.)
                         for a in crate::dflags::args().iter() {
                             cmd.arg(a.as_str());
@@ -2953,7 +3053,8 @@ fn test_parts_parallel(path: &str, us: &Vec<&Unit>, n: i64, pass: &Vec<String>) 
     // (Each stream as it was, stdout and stderr apart: what a test program
     // writes to stderr, its "Running" line and its build's diagnostics,
     // comes before its results.)
-    test_children(
+    run_children(
+        "test",
         &runs,
         crate::graph::jobs(),
         true,

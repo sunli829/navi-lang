@@ -79,7 +79,10 @@
    - `project::member` 解析继承，得到 `Member::info`：工作区就是自己（根目录的包），或者 `workspace_of` 找到的那个；工作区没给的键报错。`driver::note_package` 从 `Member` 取，`std::build` 和缓存键都用继承后的值。
    - 根目录不带 `-p` 时只选 `default-members`（写法同 `members`，必须是成员）；`-p` 照旧可以选任何成员。
    - 测试：`tests/packages/wsinherit`（app 继承版本和作者，是唯一的默认成员；extra 有自己的版本）；工作区没给的键报错；manifest 的单元测试。
-6. 工作区的程序同时编。测试：两个程序的工作区，结果和一个接一个编逐字节相同；报错按成员顺序。
+6. 工作区的程序同时编。测试：两个程序的工作区，结果和一个接一个编逐字节相同；报错按成员顺序。（2026-12-05 完成，做法如下。）
+   - 要编的目标多于一个（工作区的成员、一个包的库和程序），并且 `-j` 大于 1 时，`navi build` 先用构建图把它们的程序要的 crate 各编一次（`build_parallel`：`graph::plan`、`run`），再给每个目标开一个子进程（隐藏的 `navi build 路径 --part K`，带上 `-s`、`-c`、`-a`、`-p`、`--bin`、`--target`、`--linker`、`--var`），最多同时 `-j` 个，按目标顺序打印各自的输出（`run_children`，原来 `navi test` 的 `test_children` 推广成可以跑 `build`）。只有一个目标时照旧在本进程编。
+   - 量：kit（一个库、三个程序），冷缓存下 2.52 s（`-j 1`）对 2.17 s。大头是它们共用的 std，先编一次；程序之间并行。
+   - 测试：`tools/test.sh` 的 projects，kit 一个接一个编（`-a -j 1`）和同时编（`-a`），三个程序逐字节相同；两个程序都有错时，报错各一行、按顺序。
 7. 构建脚本（只生成代码）。测试：生成一个 `.navi` 模块并使用，生成一个数据文件用 `include_str` 读；包里文件不变时不重跑，变了重跑；`rerun-if-changed` 只看声明的文件，`rerun-if-env-changed` 的变量变了重跑；`warning` 打印；用了 `[build-dependencies]`；失败时的报错。
 
 ## 第 3 步的实现要点（2026-12-05）
