@@ -578,6 +578,7 @@ let s: String = p.to_string();
 | `#[cfg(...)]`、`#![cfg(...)]` | 条件编译 |
 | `#[inline]`、`#[inline(never)]`、`#[cold]` | 内联提示 |
 | `#[track_caller]` | 隐式传入调用位置 |
+| `#[caller_args]` | 和 `#[track_caller]` 一起用：传入的调用位置还带着调用处参数的原文（`Location::args()`，连续的空白算一个空格；从导出数据读入、没有源码的 crate 里的调用为空）。只对直接按路径调用（`f(...)`、`Type::f(...)`）生效，经函数指针调用时为空。`assert` 用它打印 `assertion failed: 条件`（同 Rust 的 `assert!`） |
 | `#[repr(C)]`、`#[repr(u8)]` | 内存布局 |
 | `#[link(name = "...", kind = "...")]` | `extern` 块的函数来自哪个动态库（见 1.16） |
 | `#[export_name = "..."]`、`#[asm]` | FFI 和 runtime 用 |
