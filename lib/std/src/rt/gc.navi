@@ -1047,14 +1047,15 @@ fn assist_scan(debt: usize) {
         let mut finish = false;
         if empty {
             mark_lock();
-            // (This assist no longer counts.) Every marker idle too: a busy
+            // (This assist no longer counts.) No marker in a batch either:
             // one holds the object it scans in no stack (a list's next one
             // appears only after; the mark ended without the rest of the
             // list, which the final stop then marked, the world stopped).
+            // One not in a batch holds none (BUSY_MARKERS), run or not.
             if !MARK_DONE
                 && crate::rt::atomic_load(&mut ASSISTING as *mut usize) == 0
                 && STACKS_DONE
-                && IDLE_MARKERS == MARKERS
+                && BUSY_MARKERS == 0
                 && no_grey()
             {
                 MARK_DONE = true;
@@ -2190,6 +2191,12 @@ static mut POOL: usize = 0; // a stack
 static mut LOCAL: usize = 0; // MAX_MARKERS stacks
 static mut MARKERS: usize = 0;
 static mut IDLE_MARKERS: usize = 0;
+// The markers in a batch: from taking grey objects until what is left of
+// them is back in the pool (they may hold one being scanned meanwhile,
+// in no stack). A marker not in a batch holds none, running or not: the
+// mark may end without it (as Go's work.nwait: a worker the OS does not
+// run keeps no mark from ending).
+static mut BUSY_MARKERS: usize = 0;
 static mut MARK_DONE: bool = false;
 static mut CYCLE_NO: usize = 0;
 
@@ -2235,7 +2242,7 @@ fn take_few(sk: usize) -> bool {
 
 fn mark_worker(k: usize, cyc: usize) {
     let me = LOCAL + k * 32;
-    // Busy from now (counted idle until it ran).
+    // Running from now (counted idle until it ran).
     crate::rt::sched::preempt_off();
     mark_lock();
     let on = CYCLE && CYCLE_NO == cyc && !MARK_DONE;
@@ -2253,9 +2260,22 @@ fn mark_worker(k: usize, cyc: usize) {
             crate::rt::sched::preempt_on();
             return;
         }
-        // The stacks first (as Go's root jobs).
+        // A batch: the stacks' roots first (as Go's root jobs), else grey
+        // objects from the pool or the shared ones, scanned; what is left
+        // goes back to the pool before the G may stop (as Go's workers
+        // dispose of their buffers when preempted), so that a marker the
+        // OS does not run holds none: the assists take it, and the mark
+        // may end without it (BUSY_MARKERS).
+        mark_lock();
+        BUSY_MARKERS += 1;
+        mark_unlock();
         if !STACKS_DONE {
             scan_stacks(4, me);
+        }
+        if stack_len(me) == 0 {
+            mark_lock();
+            take_work(me);
+            mark_unlock();
         }
         let mut n = 0;
         let mut bytes = 0usize;
@@ -2269,29 +2289,27 @@ fn mark_worker(k: usize, cyc: usize) {
         }
         crate::rt::atomic_add(&mut SCAN_DONE as *mut usize, bytes);
         crate::rt::atomic_add(&mut BG_CREDIT as *mut usize, bytes);
-        let mut idle = false;
-        let mut finish = false;
-        let len = stack_len(me);
-        if len > 2048 || len == 0 {
-            mark_lock();
-            if len > 2048 && stack_len(POOL) < 4096 {
-                // Share half.
-                let mut k2 = len / 2;
-                while k2 > 0 {
-                    stack_push(POOL, stack_pop(me));
-                    k2 -= 1;
-                }
-            } else if len == 0 && !take_work(me) {
-                IDLE_MARKERS += 1;
-                idle = true;
-            }
-            mark_unlock();
+        mark_lock();
+        if stack_len(me) > 0 {
+            move_all(me, POOL);
         }
+        BUSY_MARKERS -= 1;
+        let idle = n == 0;
+        if idle {
+            IDLE_MARKERS += 1;
+        }
+        mark_unlock();
         crate::rt::sched::preempt_on();
-        // Idle: waits a little for work, then leaves (the last marker to
-        // be idle finishes the cycle).
+        slow_marker();
+        if !idle {
+            continue;
+        }
+        // Idle: waits a little for work, else leaves (one of the last to
+        // be idle with nothing grey anywhere and no batch or assist under
+        // way finishes the cycle).
         let mut spins = 0;
-        while idle {
+        let mut finish = false;
+        loop {
             crate::rt::sched::cpu_relax();
             spins += 1;
             crate::rt::sched::preempt_off();
@@ -2299,39 +2317,29 @@ fn mark_worker(k: usize, cyc: usize) {
                 crate::rt::sched::preempt_on();
                 return;
             }
-            if !STACKS_DONE {
-                scan_stacks(4, me);
-                if stack_len(me) > 0 {
-                    mark_lock();
-                    IDLE_MARKERS -= 1;
-                    mark_unlock();
-                    crate::rt::sched::preempt_on();
-                    break;
-                }
-            }
             // A look without the lock first (a hint): nothing to take and
-            // not everyone idle (or an assist runs, or a stack is left), so
-            // keep waiting (the last marker waits for the assists).
-            if stack_len(POOL) == 0
+            // the mark not over, so keep waiting.
+            if STACKS_DONE
+                && stack_len(POOL) == 0
                 && stack_len(SHARED) == 0
-                && (IDLE_MARKERS != MARKERS || ASSISTING != 0 || !STACKS_DONE)
+                && (BUSY_MARKERS != 0 || ASSISTING != 0)
                 && (spins < 100 || MARKERS == 1)
             {
                 crate::rt::sched::preempt_on();
                 continue;
             }
             let mut leave = false;
+            let mut work = false;
             mark_lock();
-            if take_work(me) {
+            if !STACKS_DONE || stack_len(POOL) != 0 || stack_len(SHARED) != 0 {
                 IDLE_MARKERS -= 1;
-                idle = false;
-            } else if IDLE_MARKERS == MARKERS
+                work = true;
+            } else if BUSY_MARKERS == 0
                 && crate::rt::atomic_load(&mut ASSISTING as *mut usize) == 0
-                && STACKS_DONE
+                && no_grey()
             {
                 MARK_DONE = true;
                 finish = true;
-                idle = false;
             } else if spins >= 100 && MARKERS > 1 {
                 MARKERS -= 1;
                 IDLE_MARKERS -= 1;
@@ -2342,6 +2350,9 @@ fn mark_worker(k: usize, cyc: usize) {
             if leave {
                 return;
             }
+            if work || finish {
+                break;
+            }
         }
         if finish {
             crate::rt::sched::lock();
@@ -2351,6 +2362,24 @@ fn mark_worker(k: usize, cyc: usize) {
             crate::rt::sched::unlock();
             return;
         }
+    }
+}
+
+// NAVI_DEBUG=gcslowmarkers (debugging): a marker sleeps 5 ms after each
+// batch, as one the OS seldom runs (CI with every CPU busy): the assists
+// must end the mark then, before the heap is past its goal.
+static mut SLOW_MARKERS: u8 = 0; // 0 unknown, 1 off, 2 on
+
+fn slow_marker() {
+    if SLOW_MARKERS == 0 {
+        SLOW_MARKERS = if crate::rt::native::debug_on("gcslowmarkers") {
+            2
+        } else {
+            1
+        };
+    }
+    if SLOW_MARKERS == 2 {
+        crate::rt::sched::os_sleep_us(5000);
     }
 }
 
