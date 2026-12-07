@@ -46,7 +46,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | 定时器通道 | 没有（crossbeam-channel 的 `after`、`tick`；tokio 的 `select!` 加 `sleep`） | `std::time::after(d)`、`tick(d)`、`Ticker`（`stop()`、`reset(d)`），同 Go 1.23 的 `time.After`、`time.Tick`、`time.Ticker`，用在 `select` 里做超时和定时：运行时的定时器通道，不占线程，接收方来取时才产生值，没人引用的被 GC 回收（不必 `stop`），接收方没取走的那拍丢掉 |
 | `thread::available_parallelism` | `io::Result<NonZero<usize>>` | `io::Result<usize>`（调度器同时使用的 OS 线程数：`NAVI_MAXPROCS`，否则 CPU 数） |
 | —（navi 新增） | — | `thread::cpu_count() -> usize`：CPU 数，不受 `NAVI_MAXPROCS` 影响（同 Go 的 `runtime.NumCPU`） |
-| `thread::current()` 等 | `Thread` 有 name、unpark 等；`Builder`、`scope`、`park` | `current()` 只有 `id() -> ThreadId`；没有 `Builder`、`scope`、`park`/`unpark`，`JoinHandle` 只有 `join` |
+| `thread::current()` 等 | `Thread` 有 name、unpark 等；`Builder`、`scope`、`park` | `Thread` 有 `id() -> ThreadId` 和 `name() -> Option<&str>`（主线程是 "main"）；`Builder` 有 `new`、`name`、`stack_size`、`spawn`：`stack_size` 是栈最多能长到多大（栈从小的开始按需增长，同 Go；默认 1 GiB，至少 64 KiB），`spawn` 不会失败（绿色线程不需要 OS 线程），名字出现在 panic 的消息里（`thread 'NAME' panicked at`）；没有 `scope`、`park`/`unpark`，`JoinHandle` 只有 `join` |
 | `ThreadId::as_u64` | 不稳定，返回 `NonZero<u64>` | 稳定，返回 `u64`（不为 0） |
 | `sync::atomic` | 8 到 64 位的整数、`AtomicBool`、`AtomicPtr`；Ordering 按指定的语义；不能拷贝 | 只有 `AtomicBool`、`AtomicI32`/`U32`/`I64`/`U64`/`Isize`/`Usize`、`AtomicPtr`（没有 8、16 位的），`AtomicBool` 和 32 位的也占一个字；所有操作都是顺序一致的，`Ordering` 参数被忽略，`fence` 什么也不做；原子类型是值（不同于 `Mutex`）：拷贝得到另一个独立的原子变量，线程间共享用 `&` 或 `static`；`AtomicPtr` 只有 `new`、`load`、`store`、`swap`、`compare_exchange`、`into_inner` |
 | `Once`、`OnceLock`、`LazyLock`、`Barrier` | 不能拷贝（没有 move 时也只能借用） | 句柄（同 `Mutex`）：拷贝得到的是同一个；`OnceLock` 的 `clone()` 得到一个新的、装着值的克隆的格子；`Once`、`LazyLock`、`Barrier` 没有 `clone()`（同 Rust） |
