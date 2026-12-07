@@ -90,3 +90,14 @@
 | G | `lib/std2` 其余：http（异步）、tls、json、regex、log、cli…… | 原来的测试按新语义全部改写并通过 |
 | H | 编译器移植到新语义 | 第 1 步的编译器编出它，测试全过 |
 | I | 自举到 stage2 == stage3，删掉旧语义和 `lib/std`，发版 | CI 全绿，bootstrap-version 指向新版 |
+
+## 7. 阶段 B 的做法（2026-12-07）
+
+过渡期一个编译器同时做两种语义：编译它自己（旧语义，`lib/std`）和新语义的程序（`lib/std2`）。
+
+- **按程序选语义**：`lib/std2` 的根文件写 `#![ownership]`（只有 std 能写），用这个 std 编译的程序的所有 crate 都按新语义检查和生成代码（`NAVI_STD=lib/std2`）。没有给用户的版本开关；阶段 I 删掉旧语义时连同这个属性一起删掉。
+- **B1 语法**：生命周期（泛型参数 `<'a, T>`、`&'a T`、`&'a mut T`、约束 `T: 'a`、`'a: 'b`、`dyn Trait + 'a`、`impl Trait + 'a`、`for<'a>`、`'_`；`'a` 在泛型和类型的位置是生命周期，在 `loop`/`while`/`for`/块前面是标签）、`move` 闭包、`async fn`/`async {}`/`async move {}`、`.await`、`ref`/`ref mut` 模式、`union`、`unsafe trait`、`impl !Trait`。AST、导出数据的编码（`#[derive(Codec)]`）、`navi fmt`、`syntax::print` 跟着改。旧语义的程序里用到这些写法时报错（"需要所有权语义"）。
+- **B2 名字**：生命周期参数的作用域（条目的泛型、impl、`for<'a>`），未声明的生命周期报错；`'static`、`'_`。
+- **B3 类型**：引用类型带区域（命名的参数、`'static`、推断的变量）；泛型参数里有生命周期；代换包括区域；类型检查时区域不参与相等比较（区域的约束由阶段 C 的借用检查求解）；省略规则在签名里生成区域参数。
+- **B4 trait**：`Copy`、`Clone`、`Drop`、`Sized`（`?Sized`）、`Send`、`Sync`、`Unpin` 成为语言项；auto trait 按字段推导，`unsafe impl`、负 impl；`#[derive(Copy)]` 和它的合法性（字段都 `Copy`、没有 `Drop`）；`Drop` 的限制；闭包实现 `Fn`/`FnMut`/`FnOnce` 中的哪些由捕获方式推断。
+- **B5 测试和最小的 std2**：`lib/std2` 先只有前端测试需要的部分（`Option`、`Result`、`Copy`/`Clone`/`Drop`/`Send`/`Sync`/`Sized`、`Fn` 系列、运算符 trait）；`tests/own/` 放新语义的语法、名字和类型检查的对错用例（`navi types-dump`，同 tests/types）。
