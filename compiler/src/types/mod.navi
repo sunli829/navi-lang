@@ -58,6 +58,18 @@ pub const K_CONST: Kind = 19;
 /// bound: iter.map(parse)): def is the function, args its generic
 /// arguments then Self if it has one, len how many generic arguments.
 pub const K_CLOSURE: Kind = 20;
+/// A region (lifetime) in a type of a declaration (docs/ownership.md, B3),
+/// as a generic argument (first in args, as Rust writes them) or a
+/// reference's, dyn's or impl Trait's (in ret). int is its kind: R_STATIC,
+/// R_PARAM (def the lifetime parameter, a DEF_LIFETIME_PARAM) or R_BOUND
+/// (bound by the len-th binder out, de Bruijn as rustc's: a fn pointer
+/// type and a trait reference of a bound or predicate are binders; index
+/// its place in the binder).
+pub const K_REGION: Kind = 21;
+
+pub const R_STATIC: IntKind = 0;
+pub const R_PARAM: IntKind = 1;
+pub const R_BOUND: IntKind = 2;
 
 pub type IntKind = u8;
 pub const I8: IntKind = 0;
@@ -106,6 +118,123 @@ pub struct Type {
     pub bounds: Vec<&TraitRef>,
     pub index: i32,
     pub var: i32,
+    /// The type without its regions, if it has any (K_REGION arguments
+    /// left out, references', dyn's and impl Trait's dropped): what the type
+    /// checker and the later phases see.
+    pub erased: Option<&Type>,
+}
+
+/// t without regions.
+pub fn erased(t: &Type) -> &Type {
+    match t.erased {
+        Some(e) => e,
+        None => t,
+    }
+}
+
+/// Whether a type about to be interned has regions (its parts are interned:
+/// theirs are known).
+fn has_regions(t: &Type) -> bool {
+    match t.kind {
+        K_REF | K_DYN | K_OPAQUE => {
+            if t.ret.is_some() {
+                return true;
+            }
+        }
+        K_FN => {
+            if t.ret.unwrap().erased.is_some() {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    if let Some(e) = t.elem {
+        if e.erased.is_some() {
+            return true;
+        }
+    }
+    if list_has_regions(&t.elems) || list_has_regions(&t.args) {
+        return true;
+    }
+    if let Some(tr) = t.trait_ref {
+        if trait_ref_has_regions(tr) {
+            return true;
+        }
+    }
+    for b in t.bounds.iter() {
+        if trait_ref_has_regions(*b) {
+            return true;
+        }
+    }
+    false
+}
+
+fn list_has_regions(ts: &Vec<&Type>) -> bool {
+    for t in ts.iter() {
+        if t.kind == K_REGION || t.erased.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn trait_ref_has_regions(tr: &TraitRef) -> bool {
+    if let Some(s) = tr.self_ty {
+        if s.erased.is_some() {
+            return true;
+        }
+    }
+    if list_has_regions(&tr.args) {
+        return true;
+    }
+    for b in tr.bindings.iter() {
+        if b.ty.erased.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// ts without regions: K_REGION arguments left out, the others erased.
+pub fn erase_list(ts: &Vec<&Type>) -> Vec<&Type> {
+    let mut out = Vec::with_capacity(ts.len());
+    for t in ts.iter() {
+        if t.kind != K_REGION {
+            out.push(erased(*t));
+        }
+    }
+    out
+}
+
+/// tr without regions.
+pub fn erase_trait_ref(tr: &TraitRef) -> &TraitRef {
+    if !trait_ref_has_regions(tr) {
+        return tr;
+    }
+    let mut bindings = Vec::new();
+    for b in tr.bindings.iter() {
+        bindings.push(AssocBinding {
+            name: b.name.clone(),
+            ty: erased(b.ty),
+        });
+    }
+    &TraitRef {
+        tdef: tr.tdef,
+        self_ty: match tr.self_ty {
+            Some(s) => Some(erased(s)),
+            None => None,
+        },
+        args: erase_list(&tr.args),
+        bindings,
+    }
+}
+
+fn erase_bounds(bs: &Vec<&TraitRef>) -> Vec<&TraitRef> {
+    let mut out = Vec::with_capacity(bs.len());
+    for b in bs.iter() {
+        out.push(erase_trait_ref(*b));
+    }
+    out
 }
 
 pub fn same(a: &Type, b: &Type) -> bool {
@@ -172,6 +301,7 @@ fn blank(kind: Kind) -> Type {
         bounds: NO_BOUNDS,
         index: 0,
         var: 0,
+        erased: None,
     }
 }
 
@@ -265,7 +395,20 @@ fn hash_type(t: &Type) -> u64 {
     match t.kind {
         K_INT => mix(h, t.int as u64),
         K_FLOAT => mix(h, if t.f64 { 1 } else { 0 }),
-        K_REF | K_PTR => mix(mix(h, if t.is_mut { 1 } else { 0 }), t.el().id as u64),
+        K_REF | K_PTR => mix(
+            mix(mix(h, if t.is_mut { 1 } else { 0 }), t.el().id as u64),
+            match t.ret {
+                Some(r) => r.id as u64,
+                None => 0,
+            },
+        ),
+        K_REGION => mix(
+            mix(mix(mix(h, t.int as u64), t.len as u64), t.index as u64),
+            match t.def {
+                Some(d) => d.id as u64,
+                None => 0,
+            },
+        ),
         K_SLICE => mix(h, t.el().id as u64),
         K_ARRAY => {
             let ha = mix(mix(h, t.el().id as u64), t.len as u64);
@@ -302,6 +445,9 @@ fn hash_type(t: &Type) -> u64 {
         K_PROJ => hash_trait_ref(mix(h, t.d().id as u64), t.tr()),
         K_DYN | K_OPAQUE => {
             let mut hd = mix(h, t.index as u64);
+            if let Some(r) = t.ret {
+                hd = mix(hd, r.id as u64);
+            }
             if let Some(d) = t.def {
                 hd = mix(hd, d.id as u64);
             }
@@ -346,7 +492,17 @@ fn type_eq(a: &Type, b: &Type) -> bool {
     match a.kind {
         K_INT => a.int == b.int,
         K_FLOAT => a.f64 == b.f64,
-        K_REF | K_PTR => a.is_mut == b.is_mut && same(a.el(), b.el()),
+        K_REF | K_PTR => a.is_mut == b.is_mut && same(a.el(), b.el()) && same_opt(a.ret, b.ret),
+        K_REGION => {
+            a.int == b.int
+                && a.len == b.len
+                && a.index == b.index
+                && match (a.def, b.def) {
+                    (Some(x), Some(y)) => x.id == y.id,
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
         K_SLICE => same(a.el(), b.el()),
         K_ARRAY => a.len == b.len && same(a.el(), b.el()) && same_opt(a.ret, b.ret),
         K_CONST => a.len == b.len,
@@ -374,7 +530,7 @@ fn type_eq(a: &Type, b: &Type) -> bool {
         K_PARAM => a.d().id == b.d().id && a.is_self == b.is_self,
         K_PROJ => a.d().id == b.d().id && trait_ref_eq(a.tr(), b.tr()),
         K_DYN | K_OPAQUE => {
-            if a.index != b.index {
+            if a.index != b.index || !same_opt(a.ret, b.ret) {
                 return false;
             }
             let da = match a.def {
@@ -514,7 +670,12 @@ impl Ctx {
         if let Some(o) = found {
             return o;
         }
-        let r = &mut Type { id: 0, ..t };
+        let er = self.erase_new(&t);
+        let r = &mut Type {
+            id: 0,
+            erased: er,
+            ..t
+        };
         let fresh: Vec<&Type> = Vec::with_capacity(1);
         self.locks[sh].lock();
         if let Some(o) = self.lookup_in(sh, h, &t) {
@@ -548,9 +709,11 @@ impl Ctx {
         if let Some(o) = self.lookup_in(sh, h, &t) {
             return o;
         }
+        let er = self.erase_new(&t);
         self.counts[sh] += 1;
         let r = &Type {
             id: sh as u32 + (SHARDS as u32 + 1) * self.counts[sh],
+            erased: er,
             ..t
         };
         let mut types = self.shards[sh];
@@ -560,6 +723,40 @@ impl Ctx {
         let mut bucket = types[&h];
         bucket.push(r);
         r
+    }
+
+    // The erased form of a type about to be interned (None: it has no
+    // regions; its parts are interned, so theirs are known).
+    fn erase_new(&mut self, t: &Type) -> Option<&Type> {
+        if t.kind == K_REGION || !has_regions(t) {
+            return None;
+        }
+        Some(match t.kind {
+            K_REF => self.reference(t.is_mut, erased(t.el())),
+            K_PTR => self.ptr(t.is_mut, erased(t.el())),
+            K_SLICE => self.slice(erased(t.el())),
+            K_ARRAY => match t.ret {
+                Some(l) => self.array_n(erased(t.el()), l),
+                None => self.array(erased(t.el()), t.len),
+            },
+            K_TUPLE => self.tuple(erase_list(&t.elems)),
+            K_FN => self.func(erase_list(&t.elems), erased(t.ret.unwrap()), t.abi.as_str()),
+            K_CLOSURE => self.closure_like(t, erased(t.el()), erase_list(&t.args)),
+            K_ADT => self.adt(t.d(), erase_list(&t.args)),
+            K_PROJ => {
+                let tr = erase_trait_ref(t.tr());
+                self.proj(t.d(), tr)
+            }
+            K_DYN => self.dyn_(erase_bounds(&t.bounds)),
+            K_OPAQUE => {
+                if t.args.len() == 0 {
+                    self.opaque(t.d(), t.index, erase_bounds(&t.bounds))
+                } else {
+                    self.opaque_args(t.d(), t.index, erase_bounds(&t.bounds), erase_list(&t.args))
+                }
+            }
+            _ => return None,
+        })
     }
 
     pub fn int(&self, k: IntKind) -> &Type {
@@ -574,6 +771,38 @@ impl Ctx {
             is_mut,
             elem: Some(elem),
             ..blank(K_REF)
+        })
+    }
+    /// &'r T (region a K_REGION; None: none, as reference makes).
+    pub fn reference_r(&mut self, region: Option<&Type>, is_mut: bool, elem: &Type) -> &Type {
+        self.intern(Type {
+            is_mut,
+            elem: Some(elem),
+            ret: region,
+            ..blank(K_REF)
+        })
+    }
+    pub fn region_static(&mut self) -> &Type {
+        self.intern(Type {
+            int: R_STATIC,
+            ..blank(K_REGION)
+        })
+    }
+    /// The region of lifetime parameter def.
+    pub fn region_param(&mut self, def: &mut Def) -> &Type {
+        self.intern(Type {
+            int: R_PARAM,
+            def: Some(def),
+            ..blank(K_REGION)
+        })
+    }
+    /// The index-th region of the depth-th binder out.
+    pub fn region_bound(&mut self, depth: i32, index: i32) -> &Type {
+        self.intern(Type {
+            int: R_BOUND,
+            len: depth as i64,
+            index,
+            ..blank(K_REGION)
         })
     }
     pub fn ptr(&mut self, is_mut: bool, elem: &Type) -> &Type {
@@ -735,6 +964,14 @@ impl Ctx {
             ..blank(K_DYN)
         })
     }
+    /// dyn bounds + 'r (the object lifetime).
+    pub fn dyn_r(&mut self, bounds: Vec<&TraitRef>, region: Option<&Type>) -> &Type {
+        self.intern(Type {
+            bounds,
+            ret: region,
+            ..blank(K_DYN)
+        })
+    }
     pub fn opaque(&mut self, f: &mut Def, index: i32, bounds: Vec<&TraitRef>) -> &Type {
         self.intern(Type {
             def: Some(f),
@@ -816,11 +1053,23 @@ pub fn write_type(b: &mut String, t: &Type) {
         }
         K_REF => {
             b.push('&');
+            if let Some(r) = t.ret {
+                write_type(b, r);
+                b.push(' ');
+            }
             if t.is_mut {
                 b.push_str("mut ");
             }
             write_type(b, t.el());
         }
+        K_REGION => match t.int {
+            R_STATIC => b.push_str("'static"),
+            R_PARAM => {
+                b.push('\'');
+                b.push_str(t.d().name.as_str());
+            }
+            _ => b.push_str(&`'^${t.len}_${t.index}`.to_string()),
+        },
         K_PTR => {
             b.push_str(if t.is_mut { "*mut " } else { "*const " });
             write_type(b, t.el());
@@ -893,6 +1142,10 @@ pub fn write_type(b: &mut String, t: &Type) {
         K_DYN => {
             b.push_str("dyn ");
             write_bounds(b, &t.bounds);
+            if let Some(r) = t.ret {
+                b.push_str(" + ");
+                write_type(b, r);
+            }
         }
         K_CLOSURE => {
             if t.is_self {
@@ -908,6 +1161,10 @@ pub fn write_type(b: &mut String, t: &Type) {
         K_OPAQUE => {
             b.push_str("impl ");
             write_bounds(b, &t.bounds);
+            if let Some(r) = t.ret {
+                b.push_str(" + ");
+                write_type(b, r);
+            }
         }
         K_INFER => b.push_str(&`?${t.var}`.to_string()),
         _ => {}
@@ -981,6 +1238,17 @@ pub struct Generics {
     pub params: Vec<&mut TypeParam>,
     pub preds: Vec<&Pred>,
     pub self_trait: Option<&mut Def>,
+    /// The lifetime parameters (DEF_LIFETIME_PARAM), written ones then the
+    /// ones elision made (a function's or an impl's), and what they and
+    /// types outlive ('a: 'b, T: 'a): ownership semantics only.
+    pub lifetimes: Vec<&mut Def>,
+    pub outlives: Vec<&Outlives>,
+}
+
+/// ty: bound, ty a type or a K_REGION, bound a K_REGION.
+pub struct Outlives {
+    pub ty: &Type,
+    pub bound: &Type,
 }
 
 pub struct TypeParam {
@@ -989,9 +1257,11 @@ pub struct TypeParam {
     pub default: Option<&Type>,
 }
 
-/// A where-clause predicate `Type: Trait<...>`.
+/// A where-clause predicate `Type: Trait<...>`; with ownership semantics
+/// the trait reference with regions too (its binder: for<'a>).
 pub struct Pred {
     pub trait_ref: &TraitRef,
+    pub rtrait_ref: Option<&TraitRef>,
 }
 
 impl Generics {
@@ -1038,6 +1308,8 @@ pub struct Field {
     pub ty: &Type,
     pub vis: Visibility,
     pub pos: Pos,
+    /// ty with regions (ownership semantics).
+    pub rty: Option<&Type>,
 }
 
 pub struct AdtInfo {
@@ -1068,12 +1340,23 @@ pub struct FnSig {
     pub has_body: bool,
     pub opaques: Vec<&Type>,
     pub variadic: bool,
+    /// The signature with regions (ownership semantics).
+    pub rsig: Option<&RegionSig>,
+}
+
+/// A signature's types with regions (docs/ownership.md, B3).
+pub struct RegionSig {
+    pub self_ty: Option<&Type>,
+    pub params: Vec<&Type>,
+    pub ret: &Type,
 }
 
 pub struct TraitInfo {
     pub def: &mut Def,
     pub generics: &mut Generics,
     pub supers: Vec<&TraitRef>,
+    /// supers with regions (ownership semantics).
+    pub rsupers: Vec<&TraitRef>,
     pub items: HashMap<String, &mut Def>,
     pub order: Vec<&mut Def>,
 }
@@ -1083,6 +1366,9 @@ pub struct ImplInfo {
     pub generics: &mut Generics,
     pub trait_ref: Option<&TraitRef>,
     pub self_ty: &Type,
+    /// trait_ref and self_ty with regions (ownership semantics).
+    pub rtrait_ref: Option<&TraitRef>,
+    pub rself_ty: Option<&Type>,
     pub items: HashMap<String, &mut Def>,
 }
 
@@ -1090,16 +1376,22 @@ pub struct AssocTypeInfo {
     pub def: &mut Def,
     pub bounds: Vec<&TraitRef>,
     pub value: Option<&Type>,
+    /// value with regions (ownership semantics).
+    pub rvalue: Option<&Type>,
 }
 
 pub struct ConstInfo {
     pub def: &mut Def,
     pub ty: &Type,
     pub is_mut: bool,
+    /// ty with regions (ownership semantics).
+    pub rty: Option<&Type>,
 }
 
 pub struct AliasInfo {
     pub def: &mut Def,
     pub generics: &mut Generics,
     pub ty: &Type,
+    /// ty with regions (ownership semantics).
+    pub rty: Option<&Type>,
 }

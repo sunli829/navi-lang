@@ -106,5 +106,14 @@
   - `lib/std2` 现在只有根文件的 `#![ownership]`；`tests/own/resolve/{ok,err}` 用它跑（tools/test.sh），同 tests/resolve。
   - 生命周期的使用还没有记下指向哪个声明：B3 给类型加区域时在 lowering 里按同样的作用域找。
 - **B3 类型**：引用类型带区域（命名的参数、`'static`、推断的变量）；泛型参数里有生命周期；代换包括区域；类型检查时区域不参与相等比较（区域的约束由阶段 C 的借用检查求解）；省略规则在签名里生成区域参数。
+  - 做法：
+    - `types::Region`：`'static`、一个生命周期参数（每个参数一个 Def，`DEF_LIFETIME_PARAM`）、`for<'a>` 绑定的（de Bruijn 深度和序号，同 rustc：写在两处的 `for<'a> fn(&'a u8)` 是同一个类型）。
+    - `Type.regions`：引用的区域、结构体和枚举的区域实参、`dyn` 的对象生命周期；函数指针的 `for<>` 绑定几个；`Type.erased` 是去掉区域后的同一个类型（没有区域的类型是它自己）。`TraitRef` 也有区域实参和绑定数。类型的共享表按区域区分。
+    - 声明（签名、字段、impl 头、约束、关联类型、const/static）带区域地 lower 一次：原来的字段放去掉区域的（和现在一样），带区域的放进新字段（`FnSig.rsig`、`Field.rty`、`ImplInfo` 和 `Pred` 的），只有所有权语义的程序有。类型检查、MIR、单态化、代码生成只看去掉区域的，都不用改，"区域不参与相等比较"由此成立；阶段 C 的借用检查读带区域的（同 rustc：函数体里的区域先擦掉，借用检查时在 MIR 上重新编号）。
+    - `Generics.lifetimes`（参数）和 `Generics.outlives`（`'a: 'b`、`T: 'a`）。代换也换区域参数。
+    - 省略规则（同 Rust）：函数参数里没写的区域（`&T`、`'_`、`S<..>` 少写的）各是一个新的匿名参数；返回值里没写的：参数里恰好有一个区域时是它，有 `&self`/`&mut self` 时是 self 的，否则报 "missing lifetime specifier"；字段和类型别名里没写的报错；impl 头里没写的各是一个新的 impl 参数；const/static 里是 `'static`；函数体里的不带区域。没写对象生命周期的 `dyn Trait`：在 `&'a dyn Trait` 里是 `'a`，否则是 `'static`。区域实参的个数不对时报错。
+    - 测试：tests/own/types/{sigs,err}，签名带区域地显示。
+  - 已完成（2026-12-07），按上面的做法。区域就是一种类型 `K_REGION`（同 const 实参的 `K_CONST`）：泛型的区域实参放在 `args` 的最前面，引用、`dyn`、`impl Trait` 的放在 `ret`；生命周期参数的 Def 由类型检查建（`Generics.lifetimes`），代换按 Def 换区域。`Env.regions` 是 lowering 的模式（`RM_NONE` 是类型检查和旧语义的，不产生区域；`RM_FRESH`/`RM_OUTPUT`/`RM_STATIC`/`RM_ERROR`/`RM_BOUND` 是省略时怎么办），`Env.binders` 是外面的 `for<>`（函数指针类型、约束和谓词的 trait 各是一层，`Fn(&T)` 里省略的也绑在这一层）。省略得到的匿名参数按 rustc 借用检查的显示叫 `'1`、`'2`（impl 的和方法的接着编号）。tools/test.sh 现在也检查 `// sig:`（tests/types/sigs 原来就写着，没有查）。
+  - 还没做：`impl Trait` 捕获哪些区域（Rust 2024 捕获所有的，阶段 C/F 定）；`dyn` 对象生命周期默认规则里 `Box<dyn T + 'a>` 以外按结构体约束推的那条；`Self: Trait<'a>` 的带区域版本（`self_trait_ref` 只给类型检查用的）。
 - **B4 trait**：`Copy`、`Clone`、`Drop`、`Sized`（`?Sized`）、`Send`、`Sync`、`Unpin` 成为语言项；auto trait 按字段推导，`unsafe impl`、负 impl；`#[derive(Copy)]` 和它的合法性（字段都 `Copy`、没有 `Drop`）；`Drop` 的限制；闭包实现 `Fn`/`FnMut`/`FnOnce` 中的哪些由捕获方式推断。
 - **B5 测试和最小的 std2**：`lib/std2` 先只有前端测试需要的部分（`Option`、`Result`、`Copy`/`Clone`/`Drop`/`Send`/`Sync`/`Sized`、`Fn` 系列、运算符 trait）；`tests/own/` 放新语义的语法、名字和类型检查的对错用例（`navi types-dump`，同 tests/types）。

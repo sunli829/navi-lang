@@ -138,6 +138,8 @@ pub struct Collector {
     pub children: HashMap<u32, Vec<&mut Def>>,
     pub gens: HashMap<u32, &mut Generics>,
     pub impl_self: HashMap<u32, &Type>,
+    /// An impl's self type with regions (ownership semantics).
+    pub impl_rself: HashMap<u32, &Type>,
     pub busy: HashMap<u32, bool>,
     pub consts: HashMap<u32, i64>,
     pub lang_of: HashMap<u32, String>,
@@ -170,6 +172,7 @@ impl Collector {
             children: self.children,
             gens: self.gens,
             impl_self: self.impl_self,
+            impl_rself: self.impl_rself,
             busy: self.busy,
             consts: self.consts,
             lang_of: self.lang_of,
@@ -309,6 +312,7 @@ pub fn collect(res: &mut resolve::Info, errs: &mut Sink) -> &mut Info {
         children: HashMap::new(),
         gens: HashMap::new(),
         impl_self: HashMap::new(),
+        impl_rself: HashMap::new(),
         busy: HashMap::new(),
         consts: HashMap::new(),
         lang_of: HashMap::new(),
@@ -585,6 +589,8 @@ impl Collector {
             params: Vec::new(),
             preds: Vec::new(),
             self_trait: None,
+            lifetimes: Vec::new(),
+            outlives: Vec::new(),
         };
         if d.kind == resolve::DEF_TRAIT {
             g.self_trait = Some(d);
@@ -595,6 +601,18 @@ impl Collector {
             Some(x) => x,
             None => return g,
         };
+        if d.krate.ownership {
+            for lp in ag.lifetimes.iter() {
+                let ld = self.synth_def(
+                    resolve::DEF_LIFETIME_PARAM,
+                    lp.name.value.as_str(),
+                    d.krate,
+                    d.file,
+                    lp.name.pos,
+                );
+                g.lifetimes.push(ld);
+            }
+        }
         for gp in ag.params.iter() {
             let pd = match self.info.res.def_of.get(&gp.id) {
                 Some(p) => *p,
@@ -611,6 +629,7 @@ impl Collector {
         }
         let mut e = new_env(d.file, d.krate, g);
         e.impl_note = "generic bounds".to_string();
+        let own = d.krate.ownership;
         if d.kind == resolve::DEF_TRAIT {
             e.trait_owner = Some(d);
             e.self_ty = Some(self.ctx().self_param(d));
@@ -629,6 +648,11 @@ impl Collector {
         } else {
             e.ast_gen.push(Some(ag));
         }
+        // (Bounds with regions: Self too.)
+        let mut pe = e.with_regions(RM_ERROR);
+        if own && is_assoc(d) && d.parent.unwrap().kind == resolve::DEF_IMPL {
+            pe.self_ty = self.impl_rself_type(d.parent.unwrap());
+        }
         let mut i = 0;
         while i < ag.params.len() {
             let gp = ag.params[i];
@@ -642,29 +666,102 @@ impl Collector {
             }
             i += 1;
         }
+        for lp in ag.lifetimes.iter() {
+            for b in lp.bounds.iter() {
+                self.outlives_region(pe, g, lp.name, *b);
+            }
+        }
         i = 0;
         while i < ag.params.len() && i < g.params.len() {
-            for b in ag.params[i].bounds.iter() {
-                let Some(bp) = b.required() else { continue };
-                if let Some(tr) = self.lower_trait_ref(e, bp, Some(g.params[i].ty)) {
-                    g.preds.push(&Pred { trait_ref: tr });
-                }
-            }
+            let pt = g.params[i].ty;
+            self.lower_bounds(pe, g, &ag.params[i].bounds, Vec::new(), pt, None);
             i += 1;
         }
         for wp in ag.wheres.iter() {
-            let ast::WherePredicate::Type { ty, bounds, .. } = *wp else {
-                continue;
-            };
-            let self_ty = self.lower_type(e, *ty);
-            for b in bounds.iter() {
-                let Some(bp) = b.required() else { continue };
-                if let Some(tr) = self.lower_trait_ref(e, bp, Some(self_ty)) {
-                    g.preds.push(&Pred { trait_ref: tr });
+            match *wp {
+                ast::WherePredicate::Type { binder, ty, bounds } => {
+                    let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
+                    let self_ty = self.lower_type(pe.bind(names.clone()), *ty);
+                    self.lower_bounds(pe, g, bounds, names, self_ty, Some(*ty));
+                }
+                ast::WherePredicate::Lifetime { name, bounds } => {
+                    for b in bounds.iter() {
+                        self.outlives_region(pe, g, *name, *b);
+                    }
                 }
             }
         }
         g
+    }
+
+    // A predicate's bounds for self_ty: each trait a predicate (in a binder
+    // of the predicate's names and its own: self_ty, lowered in the
+    // predicate's, again in both when the trait has names of its own: ty),
+    // each lifetime an outlives (ownership semantics).
+    fn lower_bounds(
+        &mut self,
+        pe: Env,
+        g: &mut Generics,
+        bounds: &Vec<&ast::Bound>,
+        names: Vec<String>,
+        self_ty: &Type,
+        ty: Option<&ast::Type>,
+    ) {
+        for b in bounds.iter() {
+            match *b {
+                ast::Bound::Trait {
+                    binder,
+                    maybe: false,
+                    path,
+                } => {
+                    let mut all = names.clone();
+                    for n in binder.iter() {
+                        all.push(n.value.clone());
+                    }
+                    let be = pe.bind(all);
+                    let st = match ty {
+                        Some(t) if binder.len() > 0 => {
+                            self.quiet += 1;
+                            let x = self.lower_type(be, t);
+                            self.quiet -= 1;
+                            x
+                        }
+                        _ => self_ty,
+                    };
+                    if let Some(tr) = self.lower_trait_ref(be, *path, Some(st)) {
+                        g.preds.push(new_pred(pe, tr));
+                    }
+                }
+                ast::Bound::Lifetime(l) => {
+                    if let Some(r) = self.lower_region(pe, Some(*l), l.pos) {
+                        g.outlives.push(&Outlives {
+                            ty: self_ty,
+                            bound: r,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 'a: 'b (ownership semantics).
+    fn outlives_region(&mut self, pe: Env, g: &mut Generics, a: &ast::Name, b: &ast::Name) {
+        let ra = self.lower_region(pe, Some(a), a.pos);
+        let rb = self.lower_region(pe, Some(b), b.pos);
+        if let (Some(x), Some(y)) = (ra, rb) {
+            g.outlives.push(&Outlives { ty: x, bound: y });
+        }
+    }
+
+    /// The lowering of a declaration's type t as mode says (RM_*): the type
+    /// the checker uses, and with ownership semantics the one with regions.
+    pub fn lower_decl(&mut self, e: Env, t: &ast::Type, mode: u8) -> (&Type, Option<&Type>) {
+        if !e.krate.ownership {
+            return (self.lower_type(e, t), None);
+        }
+        let r = self.lower_type(e.with_regions(mode), t);
+        (erased(r), Some(r))
     }
 
     /// `Self: Trait<P1, ...>` inside trait d.
@@ -822,7 +919,7 @@ impl Collector {
         let mut i = 0;
         while i < fs.len() {
             let f = fs[i];
-            let ty = self.lower_type(e, f.ty);
+            let (ty, rty) = self.lower_decl(e, f.ty, RM_ERROR);
             let (name, pos) = match f.name {
                 Some(n) => (n.value.clone(), n.pos),
                 None => (itoa(i), f.ty.pos()),
@@ -832,6 +929,7 @@ impl Collector {
                 ty,
                 vis: self.field_vis(d, f),
                 pos,
+                rty,
             });
             i += 1;
         }
@@ -878,6 +976,7 @@ impl Collector {
             def: d,
             generics: g,
             supers: Vec::new(),
+            rsupers: Vec::new(),
             items: HashMap::new(),
             order: Vec::new(),
         };
@@ -885,9 +984,10 @@ impl Collector {
         self.info.traits.insert(d.id, ti);
         let mut e = self.env_for(d);
         e.impl_note = "supertraits".to_string();
+        let se = e.with_regions(RM_ERROR);
         for s in n.supers.iter() {
             let Some(sp) = s.required() else { continue };
-            if let Some(tr) = self.lower_trait_ref(e, sp, e.self_ty) {
+            if let Some(tr) = self.lower_trait_ref(se, sp, e.self_ty) {
                 if tr.trait_def().id == d.id {
                     self.errorf(
                         d.file,
@@ -896,7 +996,10 @@ impl Collector {
                     );
                     continue;
                 }
-                ti.supers.push(tr);
+                ti.supers.push(erase_trait_ref(tr));
+                if d.krate.ownership {
+                    ti.rsupers.push(tr);
+                }
             }
         }
         for ch in self.children_of(d).iter() {
@@ -926,10 +1029,22 @@ impl Collector {
         let mut e = new_env(d.file, d.krate, g);
         e.impl_note = "impl headers".to_string();
         e.ast_gen.push(Some(n.generics));
-        let t = self.lower_type(e, n.ty);
+        let (t, rt) = self.lower_decl(e, n.ty, RM_FRESH);
         self.sealed("impl_self");
         self.impl_self.insert(d.id, t);
+        if let Some(r) = rt {
+            self.impl_rself.insert(d.id, r);
+        }
         t
+    }
+
+    /// An impl's self type with regions (ownership semantics).
+    pub fn impl_rself_type(&mut self, d: &mut Def) -> Option<&Type> {
+        if !d.krate.ownership {
+            return None;
+        }
+        self.impl_self_type(d);
+        self.impl_rself.get(&d.id).map(|t| *t)
     }
 
     pub fn impl_info(&mut self, d: &mut Def) -> &mut ImplInfo {
@@ -944,17 +1059,28 @@ impl Collector {
             generics: g,
             trait_ref: None,
             self_ty: err,
+            rtrait_ref: None,
+            rself_ty: None,
             items: HashMap::new(),
         };
         self.sealed("impls");
         self.info.impls.insert(d.id, ii);
         ii.self_ty = self.impl_self_type(d);
+        ii.rself_ty = self.impl_rself_type(d);
         let key = match n.trait_path {
             Some(tp) => {
                 let mut e = new_env(d.file, d.krate, g);
                 e.impl_note = "impl headers".to_string();
                 e.ast_gen.push(Some(n.generics));
-                ii.trait_ref = self.lower_trait_ref(e, tp, Some(ii.self_ty));
+                if let Some(rs) = ii.rself_ty {
+                    ii.rtrait_ref = self.lower_trait_ref(e.with_regions(RM_FRESH), tp, Some(rs));
+                    ii.trait_ref = match ii.rtrait_ref {
+                        Some(r) => Some(erase_trait_ref(r)),
+                        None => None,
+                    };
+                } else {
+                    ii.trait_ref = self.lower_trait_ref(e, tp, Some(ii.self_ty));
+                }
                 match ii.trait_ref {
                     Some(tr) => tr.trait_def().id,
                     None => 0,
@@ -1005,21 +1131,22 @@ impl Collector {
         let g = self.generics_of(d);
         let mut e = self.env_for(d);
         e.impl_note = "type aliases".to_string();
-        let ty = match n.ty {
+        let (ty, rty) = match n.ty {
             None => {
                 self.errorf(
                     d.file,
                     d.pos,
                     `type alias ${d.name} needs a type`.to_string(),
                 );
-                self.ctx().err
+                (self.ctx().err, None)
             }
-            Some(t) => self.lower_type(e, t),
+            Some(t) => self.lower_decl(e, t, RM_ERROR),
         };
         let ai = &mut AliasInfo {
             def: d,
             generics: g,
             ty,
+            rty,
         };
         self.sealed("aliases");
         self.info.aliases.insert(d.id, ai);
@@ -1046,6 +1173,7 @@ impl Collector {
             has_body: n.body.is_some(),
             opaques: Vec::new(),
             variadic: n.variadic,
+            rsig: None,
         };
         if d.kind == resolve::DEF_EXTERN_FN {
             fs.abi = "C".to_string();
@@ -1054,16 +1182,33 @@ impl Collector {
         self.info.fns.insert(d.id, fs);
         let mut e = self.env_for(d);
         e.fn_def = Some(d);
+        let own = d.krate.ownership;
+        if own && is_assoc(d) && d.parent.unwrap().kind == resolve::DEF_IMPL {
+            e.self_ty = self.impl_rself_type(d.parent.unwrap());
+        }
+        // Parameters: a lifetime left out is a new parameter; the result's
+        // follow the elision rules (ownership semantics).
+        let mut seen: Vec<(&Type, i32)> = Vec::new();
+        let mut arg_env = e.with_regions(RM_FRESH);
+        if own {
+            arg_env.seen = Some(&mut seen);
+        }
+        let mut self_region: Option<(&Type, i32)> = None;
         if let Some(sp) = n.self_param {
-            if let Some(st) = e.self_ty {
+            if let Some(t) = sp.ty {
+                fs.self_ty = Some(self.lower_type(arg_env, t));
+            } else if let Some(st) = e.self_ty {
                 fs.self_ty = Some(if sp.is_ref {
-                    self.ctx().reference(sp.is_mut, st)
+                    let r = self.lower_region(arg_env, sp.lifetime, sp.pos);
+                    if let Some(x) = r {
+                        self_region = Some((x, 0));
+                    }
+                    self.ctx().reference_r(r, sp.is_mut, st)
                 } else {
                     st
                 });
             }
         }
-        let mut arg_env = e;
         arg_env.impl_arg = Some(g.params);
         if fs.abi == "C" {
             arg_env.impl_arg = None;
@@ -1076,7 +1221,7 @@ impl Collector {
             };
             fs.params.push(t);
         }
-        let mut ret_env = e;
+        let mut ret_env = self.output_env(e.with_regions(RM_FRESH), &seen, self_region);
         ret_env.impl_ret = Some(fs.opaques);
         if fs.abi == "C" {
             ret_env.impl_ret = None;
@@ -1086,6 +1231,19 @@ impl Collector {
             Some(r) => self.lower_type(ret_env, r),
             None => unit,
         };
+        if own {
+            fs.rsig = Some(&RegionSig {
+                self_ty: fs.self_ty,
+                params: fs.params.clone(),
+                ret: fs.ret,
+            });
+            fs.self_ty = match fs.self_ty {
+                Some(s) => Some(erased(s)),
+                None => None,
+            };
+            fs.params = erase_list(&fs.params);
+            fs.ret = erased(fs.ret);
+        }
         let in_trait =
             d.kind == resolve::DEF_ASSOC_FN && d.parent.unwrap().kind == resolve::DEF_TRAIT;
         if in_trait && fs.opaques.len() > 0 {
@@ -1155,6 +1313,7 @@ impl Collector {
             def: d,
             bounds: Vec::new(),
             value: None,
+            rvalue: None,
         };
         self.sealed("assoc");
         self.info.assoc.insert(d.id, ai);
@@ -1178,7 +1337,13 @@ impl Collector {
             );
         }
         if let Some(t) = n.ty {
-            ai.value = Some(self.lower_type(e, t));
+            let mut ve = e;
+            if d.krate.ownership && parent.kind == resolve::DEF_IMPL {
+                ve.self_ty = self.impl_rself_type(parent);
+            }
+            let (v, rv) = self.lower_decl(ve, t, RM_ERROR);
+            ai.value = Some(v);
+            ai.rvalue = rv;
         } else if parent.kind == resolve::DEF_IMPL {
             self.errorf(
                 d.file,
@@ -1198,6 +1363,7 @@ impl Collector {
             def: d,
             ty: err,
             is_mut: false,
+            rty: None,
         };
         self.sealed("consts");
         self.info.consts.insert(d.id, ci);
@@ -1205,7 +1371,9 @@ impl Collector {
         e.impl_note = "constants and statics".to_string();
         match &d.node {
             Node::Item(Item::Const(n)) => {
-                ci.ty = self.lower_type(e, n.ty);
+                let (t, rt) = self.lower_decl(e, n.ty, RM_STATIC);
+                ci.ty = t;
+                ci.rty = rt;
                 if n.value.is_none()
                     && !(d.kind == resolve::DEF_ASSOC_CONST
                         && d.parent.unwrap().kind == resolve::DEF_TRAIT)
@@ -1218,7 +1386,9 @@ impl Collector {
                 }
             }
             Node::Item(Item::Static(n)) => {
-                ci.ty = self.lower_type(e, n.ty);
+                let (t, rt) = self.lower_decl(e, n.ty, RM_STATIC);
+                ci.ty = t;
+                ci.rty = rt;
                 ci.is_mut = n.is_mut;
             }
             _ => {}

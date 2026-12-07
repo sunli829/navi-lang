@@ -251,10 +251,15 @@ front() {
 	"$navi" "$1" "$2" > "$tmp/front.out" 2>&1
 	grep '^error ' "$tmp/front.out" | diags > "$tmp/diag.got"
 	annotations "$2" > "$tmp/diag.want"
-	if match_diags; then
-		echo "ok   $2"
-	else
+	# "// sig: text": an item's signature (types-dump's sig lines) is text.
+	grep -o '// sig: .*' "$2" | sed 's#// sig: ##' > "$tmp/sig.want"
+	grep '^sig ' "$tmp/front.out" | sed -E 's/^sig [0-9]+ //' > "$tmp/sig.got"
+	if ! match_diags; then
 		echo "FAIL $2 ($1)"; head -20 "$tmp/diag.diff"; fail=1
+	elif grep -Fxv -f "$tmp/sig.got" "$tmp/sig.want" > "$tmp/sig.diff"; then
+		echo "FAIL $2 (signatures)"; sed 's/^/missing: /' "$tmp/sig.diff" | head -20; fail=1
+	else
+		echo "ok   $2"
 	fi
 }
 for f in tests/syntax/*.navi; do
@@ -266,6 +271,7 @@ for f in tests/resolve/*/*.navi; do front resolve-dump "$f"; done
 old_std=${NAVI_STD-}
 export NAVI_STD="$root/lib/std2"
 for f in tests/own/resolve/*/*.navi; do front resolve-dump "$f"; done
+for f in tests/own/types/*/*.navi; do front types-dump "$f"; done
 if [ -n "$old_std" ]; then NAVI_STD=$old_std; else unset NAVI_STD; fi
 # Dependencies (see compiler/src/deps.navi): app needs foo (a path, as f)
 # and bar v1.0.0 (git); foo needs util (a path) and bar v1.1.0, so both

@@ -37,6 +37,44 @@ pub struct Env {
     /// becoming a fresh variable (`Vec<_>`, `(i32, _)`). None in an item's
     /// signature, where `_` is an error (as Rust's).
     pub holes: Option<&mut Infer>,
+    /// Whether the lowered type has regions and what a lifetime not
+    /// written is (RM_*; docs/ownership.md, B3): RM_NONE, the type checker's
+    /// and old semantics', makes none.
+    pub regions: u8,
+    /// The for<...> binders around (innermost first).
+    pub binders: Option<&mut Binder>,
+    /// The regions met so far in a function's parameters (with the binder
+    /// level each was made at), for the elision of its result's.
+    pub seen: Option<&mut Vec<(&Type, i32)>>,
+    /// RM_OUTPUT: what a lifetime not written is (and its binder level);
+    /// None: an error.
+    pub elided: Option<(&Type, i32)>,
+}
+
+/// No regions.
+pub const RM_NONE: u8 = 0;
+/// A lifetime not written is a new lifetime parameter of the item (a
+/// function's parameters, an impl's header).
+pub const RM_FRESH: u8 = 1;
+/// One not written is Env.elided (a function's result).
+pub const RM_OUTPUT: u8 = 2;
+/// One not written is 'static (a const's or static's type).
+pub const RM_STATIC: u8 = 3;
+/// One not written is an error (a field, a type alias, a bound).
+pub const RM_ERROR: u8 = 4;
+/// One not written is bound by the innermost binder (the parameters of a
+/// fn pointer type or of Fn(...)).
+pub const RM_BOUND: u8 = 5;
+
+/// A for<'a, ...> level: a fn pointer type and a trait reference of a
+/// bound or predicate are one each (de Bruijn, as rustc's).
+pub struct Binder {
+    pub names: Vec<String>,
+    /// How many regions not written it bound (after the names).
+    pub anon: i32,
+    /// How many binders are around it, it included.
+    pub level: i32,
+    pub outer: Option<&mut Binder>,
 }
 
 pub fn new_env(file: Option<&File>, krate: &mut Crate, gen: &mut Generics) -> Env {
@@ -53,10 +91,48 @@ pub fn new_env(file: Option<&File>, krate: &mut Crate, gen: &mut Generics) -> En
         impl_ret: None,
         impl_note: String::new(),
         holes: None,
+        regions: RM_NONE,
+        binders: None,
+        seen: None,
+        elided: None,
     }
 }
 
 impl Env {
+    /// A copy making regions as mode says (with ownership semantics; none
+    /// otherwise).
+    pub fn with_regions(self, mode: u8) -> Env {
+        let mut n = self;
+        n.regions = if n.krate.ownership { mode } else { RM_NONE };
+        n.seen = None;
+        n.elided = None;
+        n
+    }
+
+    /// A copy inside one more binder, binding names.
+    pub fn bind(self, names: Vec<String>) -> Env {
+        let mut n = self;
+        let level = match self.binders {
+            Some(b) => b.level + 1,
+            None => 1,
+        };
+        n.binders = Some(&mut Binder {
+            names,
+            anon: 0,
+            level,
+            outer: self.binders,
+        });
+        n
+    }
+
+    /// How many binders are around.
+    pub fn level(&self) -> i32 {
+        match self.binders {
+            Some(b) => b.level,
+            None => 0,
+        }
+    }
+
     /// A copy where impl Trait is not allowed (with the reason).
     pub fn no_impl(self, note: &str) -> Env {
         let mut n = self;
@@ -64,6 +140,15 @@ impl Env {
         n.impl_ret = None;
         n.impl_note = note.to_string();
         n
+    }
+}
+
+/// A predicate of trait reference tr (lowered in e: with regions, kept as
+/// rtrait_ref with ownership semantics).
+pub fn new_pred(e: Env, tr: &TraitRef) -> &Pred {
+    &Pred {
+        trait_ref: erase_trait_ref(tr),
+        rtrait_ref: if e.krate.ownership { Some(tr) } else { None },
     }
 }
 
@@ -84,13 +169,21 @@ pub fn pad_err(ctx: &Ctx, n: usize) -> Vec<&Type> {
 /// A substitution of type parameters (keyed by definition id).
 pub type ParamMap = HashMap<u32, &Type>;
 
-/// Maps the parameters of g to args.
+/// Maps the parameters of g to args (region arguments, first, to its
+/// lifetime parameters).
 pub fn param_map(g: Option<&mut Generics>, args: &Vec<&Type>) -> ParamMap {
     let mut m: ParamMap = HashMap::new();
     if let Some(gen) = g {
+        let mut r = 0;
+        while r < args.len() && args[r].kind == K_REGION {
+            if r < gen.lifetimes.len() {
+                m.insert(gen.lifetimes[r].id, args[r]);
+            }
+            r += 1;
+        }
         let mut i = 0;
-        while i < gen.params.len() && i < args.len() {
-            m.insert(gen.params[i].def.id, args[i]);
+        while i < gen.params.len() && r + i < args.len() {
+            m.insert(gen.params[i].def.id, args[r + i]);
             i += 1;
         }
     }
@@ -116,9 +209,19 @@ pub fn subst(ctx: &mut Ctx, t: &Type, m: &ParamMap, self_ty: Option<&Type>) -> &
                 None => t,
             }
         }
+        K_REGION => {
+            if t.int != R_PARAM {
+                return t;
+            }
+            match m.get(&t.d().id) {
+                Some(r) => *r,
+                None => t,
+            }
+        }
         K_REF => {
             let e = subst(ctx, t.el(), m, self_ty);
-            ctx.reference(t.is_mut, e)
+            let r = subst_opt(ctx, t.ret, m, self_ty);
+            ctx.reference_r(r, t.is_mut, e)
         }
         K_PTR => {
             let e = subst(ctx, t.el(), m, self_ty);
@@ -162,7 +265,8 @@ pub fn subst(ctx: &mut Ctx, t: &Type, m: &ParamMap, self_ty: Option<&Type>) -> &
         }
         K_DYN => {
             let bs = subst_bounds(ctx, &t.bounds, m, self_ty);
-            ctx.dyn_(bs)
+            let r = subst_opt(ctx, t.ret, m, self_ty);
+            ctx.dyn_r(bs, r)
         }
         K_OPAQUE => {
             let bs = subst_bounds(ctx, &t.bounds, m, self_ty);
@@ -250,7 +354,11 @@ fn fold_type_dyn(ctx: &mut Ctx, t: &Type, f: &mut dyn FnMut(&Type) -> Option<&Ty
     match t.kind {
         K_REF => {
             let e = fold_type_dyn(ctx, t.el(), f);
-            ctx.reference(t.is_mut, e)
+            let r = match t.ret {
+                Some(x) => Some(fold_type_dyn(ctx, x, f)),
+                None => None,
+            };
+            ctx.reference_r(r, t.is_mut, e)
         }
         K_PTR => {
             let e = fold_type_dyn(ctx, t.el(), f);
@@ -294,7 +402,11 @@ fn fold_type_dyn(ctx: &mut Ctx, t: &Type, f: &mut dyn FnMut(&Type) -> Option<&Ty
         }
         K_DYN => {
             let bs = fold_bounds(ctx, &t.bounds, f);
-            ctx.dyn_(bs)
+            let r = match t.ret {
+                Some(x) => Some(fold_type_dyn(ctx, x, f)),
+                None => None,
+            };
+            ctx.dyn_r(bs, r)
         }
         K_OPAQUE => {
             let bs = fold_bounds(ctx, &t.bounds, f);
@@ -491,9 +603,19 @@ impl Collector {
     pub fn lower_type(&mut self, e: Env, t: &ast::Type) -> &Type {
         match &t.kind {
             TypeKind::Path(p) => self.lower_path_type(e, *p),
-            TypeKind::Ref { is_mut, elem, .. } => {
-                let el = self.lower_type(e, *elem);
-                self.ctx().reference(*is_mut, el)
+            TypeKind::Ref {
+                amp,
+                lifetime,
+                is_mut,
+                elem,
+            } => {
+                let r = self.lower_region(e, *lifetime, *amp);
+                // (&'a dyn Trait: the object lifetime is 'a.)
+                let el = match &elem.kind {
+                    TypeKind::Dyn { pos, bounds } => self.lower_dyn(e, *pos, bounds, r),
+                    _ => self.lower_type(e, *elem),
+                };
+                self.ctx().reference_r(r, *is_mut, el)
             }
             TypeKind::Ptr { is_mut, elem, .. } => {
                 let el = self.lower_type(e, *elem);
@@ -535,36 +657,37 @@ impl Collector {
                 self.ctx().tuple(out)
             }
             TypeKind::Fn {
+                binder,
                 abi,
                 params,
                 result,
                 ..
             } => {
-                let inner = e.no_impl("function pointer types");
+                // A binder of its own: for<'a> and the lifetimes its
+                // parameters leave out; its result's left out follow the
+                // elision rules among them.
+                let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
+                let inner = e.no_impl("function pointer types").bind(names);
+                let mut seen: Vec<(&Type, i32)> = Vec::new();
+                let mut pe = inner;
+                if inner.regions != RM_NONE {
+                    pe.regions = RM_BOUND;
+                    pe.seen = Some(&mut seen);
+                }
                 let mut ps = Vec::new();
                 for p in params.iter() {
-                    ps.push(self.lower_type(inner, *p));
+                    ps.push(self.lower_type(pe, *p));
                 }
                 let ret = match result {
-                    Some(r) => self.lower_type(inner, *r),
+                    Some(r) => {
+                        let re = self.output_env(inner, &seen, None);
+                        self.lower_type(re, *r)
+                    }
                     None => self.ctx().unit,
                 };
                 self.ctx().func(ps, ret, abi.as_str())
             }
-            TypeKind::Dyn { pos, bounds } => {
-                let mut bs = Vec::new();
-                for b in bounds.iter() {
-                    let Some(bp) = b.required() else { continue };
-                    if let Some(tr) = self.lower_trait_ref(e, bp, None) {
-                        bs.push(tr);
-                    }
-                }
-                if bs.len() == 0 {
-                    return self.ctx().err;
-                }
-                self.check_dyn(e.file, *pos, &bs);
-                self.ctx().dyn_(bs)
-            }
+            TypeKind::Dyn { pos, bounds } => self.lower_dyn(e, *pos, bounds, None),
             TypeKind::Impl { .. } => self.lower_impl_trait(e, t),
             TypeKind::Never(_) => self.ctx().never,
             TypeKind::Const(x) => {
@@ -589,6 +712,199 @@ impl Collector {
                 self.ctx().err
             }
         }
+    }
+
+    // dyn bounds: each trait a binder; the object lifetime the + 'a written,
+    // else outer's (&'a dyn Trait), else 'static (as Rust's defaults).
+    fn lower_dyn(
+        &mut self,
+        e: Env,
+        pos: Pos,
+        bounds: &Vec<&ast::Bound>,
+        outer: Option<&Type>,
+    ) -> &Type {
+        let mut bs = Vec::new();
+        let mut region: Option<&Type> = None;
+        for b in bounds.iter() {
+            match *b {
+                ast::Bound::Trait {
+                    binder,
+                    maybe: false,
+                    path,
+                } => {
+                    let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
+                    if let Some(tr) = self.lower_trait_ref(e.bind(names), *path, None) {
+                        bs.push(tr);
+                    }
+                }
+                ast::Bound::Lifetime(l) => {
+                    if region.is_some() {
+                        self.errorf(
+                            e.file,
+                            l.pos,
+                            "only a single explicit lifetime bound is permitted".to_string(),
+                        );
+                    }
+                    region = self.lower_region(e, Some(*l), l.pos);
+                }
+                _ => {}
+            }
+        }
+        if bs.len() == 0 {
+            return self.ctx().err;
+        }
+        self.check_dyn(e.file, pos, &bs);
+        if e.regions != RM_NONE && region.is_none() {
+            region = match outer {
+                Some(r) => Some(r),
+                None => Some(self.ctx().region_static()),
+            };
+        }
+        self.ctx().dyn_r(bs, region)
+    }
+
+    /// The region of a lifetime written (l) or left out (None, or '_), as
+    /// e.regions says; None with no regions. pos: where it is (or would be).
+    pub fn lower_region(&mut self, e: Env, l: Option<&ast::Name>, pos: Pos) -> Option<&Type> {
+        if e.regions == RM_NONE {
+            return None;
+        }
+        let r = match l {
+            Some(n) if n.value != "_" => {
+                if n.value == "static" {
+                    self.ctx().region_static()
+                } else {
+                    self.named_region(e, n)?
+                }
+            }
+            _ => self.elided_region(e, l.is_some(), pos)?,
+        };
+        if let Some(mut s) = e.seen {
+            s.push((r, e.level()));
+        }
+        Some(r)
+    }
+
+    // A lifetime by name: bound by a binder around (de Bruijn), else a
+    // parameter of the item or its parents. (resolve reported the
+    // undeclared.)
+    fn named_region(&mut self, e: Env, n: &ast::Name) -> Option<&Type> {
+        let mut depth = 0;
+        let mut b = e.binders;
+        while let Some(bd) = b {
+            let mut i = 0;
+            while i < bd.names.len() {
+                if bd.names[i] == n.value {
+                    return Some(self.ctx().region_bound(depth, i as i32));
+                }
+                i += 1;
+            }
+            depth += 1;
+            b = bd.outer;
+        }
+        let mut g = Some(e.gen);
+        while let Some(gg) = g {
+            for l in gg.lifetimes.iter() {
+                if l.name == n.value {
+                    return Some(self.ctx().region_param(*l));
+                }
+            }
+            g = gg.parent;
+        }
+        None
+    }
+
+    // A lifetime left out (or written '_: underscore).
+    fn elided_region(&mut self, e: Env, underscore: bool, pos: Pos) -> Option<&Type> {
+        match e.regions {
+            RM_FRESH => {
+                // A new anonymous parameter, named by number as rustc's
+                // borrow checker shows them ('1, '2).
+                // (Numbered on from the parents': an impl's and its
+                // methods' differ.)
+                let mut n = 1;
+                let mut g = Some(e.gen);
+                while let Some(gg) = g {
+                    for l in gg.lifetimes.iter() {
+                        if l.name.as_bytes()[0] >= b'0' && l.name.as_bytes()[0] <= b'9' {
+                            n += 1;
+                        }
+                    }
+                    g = gg.parent;
+                }
+                let d = self.synth_def(
+                    resolve::DEF_LIFETIME_PARAM,
+                    crate::types::collect::itoa(n).as_str(),
+                    e.krate,
+                    e.file,
+                    pos,
+                );
+                e.gen.lifetimes.push(d);
+                Some(self.ctx().region_param(d))
+            }
+            RM_BOUND => match e.binders {
+                Some(b) => {
+                    let i = b.names.len() as i32 + b.anon;
+                    b.anon += 1;
+                    Some(self.ctx().region_bound(0, i))
+                }
+                None => None,
+            },
+            RM_OUTPUT => match e.elided {
+                Some((r, level)) => {
+                    // (Bound by a binder: as many more binders out as are
+                    // around here and not there.)
+                    if r.int == R_BOUND && e.level() > level {
+                        return Some(
+                            self.ctx()
+                                .region_bound(r.len as i32 + e.level() - level, r.index),
+                        );
+                    }
+                    Some(r)
+                }
+                None => {
+                    self.errorf(e.file, pos, "missing lifetime specifier: the result borrows from no parameter, or from more than one; name the lifetime".to_string());
+                    None
+                }
+            },
+            RM_STATIC => Some(self.ctx().region_static()),
+            _ => {
+                if underscore {
+                    self.errorf(e.file, pos, "'_ cannot be used here".to_string());
+                } else {
+                    self.errorf(e.file, pos, "missing lifetime specifier".to_string());
+                }
+                None
+            }
+        }
+    }
+
+    /// The environment of a function's (or fn type's) result: a lifetime
+    /// left out in it is self's (a method's &self) if given, else the one
+    /// region met in the parameters, else an error (Rust's elision).
+    pub fn output_env(
+        &mut self,
+        e: Env,
+        seen: &Vec<(&Type, i32)>,
+        self_region: Option<(&Type, i32)>,
+    ) -> Env {
+        let mut re = e;
+        if e.regions == RM_NONE {
+            return re;
+        }
+        re.regions = RM_OUTPUT;
+        re.seen = None;
+        re.elided = match self_region {
+            Some(s) => Some(s),
+            None => {
+                if seen.len() == 1 {
+                    Some(seen[0])
+                } else {
+                    None
+                }
+            }
+        };
+        re
     }
 
     pub fn lower_opt_type(&mut self, e: Env, t: Option<&ast::Type>) -> &Type {
@@ -622,9 +938,17 @@ impl Collector {
             self.sealed("param_owner");
             self.param_owner.insert(def.id, e.gen);
             for b in bounds.iter() {
-                let Some(bp) = b.required() else { continue };
-                if let Some(tr) = self.lower_trait_ref(e, bp, Some(p.ty)) {
-                    e.gen.preds.push(&Pred { trait_ref: tr });
+                let ast::Bound::Trait {
+                    binder,
+                    maybe: false,
+                    path,
+                } = *b
+                else {
+                    continue;
+                };
+                let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
+                if let Some(tr) = self.lower_trait_ref(e.bind(names), *path, Some(p.ty)) {
+                    e.gen.preds.push(new_pred(e, tr));
                 }
             }
             return p.ty;
@@ -632,8 +956,16 @@ impl Collector {
         if let Some(mut list) = e.impl_ret {
             let mut bs = Vec::new();
             for b in bounds.iter() {
-                let Some(bp) = b.required() else { continue };
-                if let Some(tr) = self.lower_trait_ref(e, bp, None) {
+                let ast::Bound::Trait {
+                    binder,
+                    maybe: false,
+                    path,
+                } = *b
+                else {
+                    continue;
+                };
+                let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
+                if let Some(tr) = self.lower_trait_ref(e.bind(names), *path, None) {
                     bs.push(tr);
                 }
             }
@@ -726,7 +1058,11 @@ impl Collector {
                             p.pos(),
                         );
                         let m = param_map(Some(ai.generics), &args);
-                        subst(self.ctx(), ai.ty, &m, None)
+                        let aty = match ai.rty {
+                            Some(r) if e.regions != RM_NONE => r,
+                            _ => ai.ty,
+                        };
+                        subst(self.ctx(), aty, &m, None)
                     }
                     resolve::DEF_TYPE_PARAM => self.ctx().param(d),
                     _ => {
@@ -964,8 +1300,31 @@ impl Collector {
             None => return None,
         };
         let last = p.segments[p.segments.len() - 1];
-        let args =
-            self.lower_generic_args(e, trait_def, Some(ti.generics), last.args, self_ty, p.pos());
+        // Fn(&T) -> &U: the lifetimes its parameters leave out are bound by
+        // the bound's binder, its result's follow the elision rules.
+        let paren = match last.args {
+            Some(ga) => ga.paren,
+            None => false,
+        };
+        let mut seen: Vec<(&Type, i32)> = Vec::new();
+        let mut ae = e;
+        if paren && e.regions != RM_NONE && e.binders.is_some() {
+            ae.regions = RM_BOUND;
+            ae.seen = Some(&mut seen);
+        }
+        let args = self.lower_generic_args(
+            ae,
+            trait_def,
+            Some(ti.generics),
+            last.args,
+            self_ty,
+            p.pos(),
+        );
+        let be = if paren && ae.regions == RM_BOUND {
+            self.output_env(e, &seen, None)
+        } else {
+            e
+        };
         let tr = &mut TraitRef {
             tdef: Some(trait_def),
             self_ty,
@@ -974,7 +1333,7 @@ impl Collector {
         };
         if let Some(ga) = last.args {
             for b in ga.bindings.iter() {
-                let ty = self.lower_type(e.no_impl("associated type bindings"), b.ty);
+                let ty = self.lower_type(be.no_impl("associated type bindings"), b.ty);
                 if self
                     .find_assoc_type_in_supers(tr, b.name.value.as_str())
                     .is_none()
@@ -1007,6 +1366,11 @@ impl Collector {
         self_ty: Option<&Type>,
         pos: Pos,
     ) -> Vec<&Type> {
+        let nl = match g {
+            Some(x) => x.lifetimes.len(),
+            None => 0,
+        };
+        let regions = self.region_args(e, d, nl, args, pos);
         let params: Vec<&mut TypeParam> = match g {
             Some(x) => x.params.clone(),
             None => Vec::new(),
@@ -1032,7 +1396,7 @@ impl Collector {
             self.errorf(e.file, pos, `${kind} ${d.name} takes ${params.len()} generic argument${plural(params.len())} but ${given.len()} were supplied`.to_string());
             return pad_err(self.ctx(), params.len());
         }
-        let mut out: Vec<&Type> = Vec::new();
+        let mut out: Vec<&Type> = regions;
         let mut m: ParamMap = HashMap::new();
         let mut i = 0;
         while i < params.len() {
@@ -1059,6 +1423,49 @@ impl Collector {
             let t = subst(self.ctx(), dflt, &m, self_ty);
             out.push(t);
             m.insert(p.def.id, t);
+            i += 1;
+        }
+        out
+    }
+
+    // The region arguments for an item with nl lifetime parameters: those
+    // written, else nl left out (with ownership semantics; with no regions
+    // none, the count checked still).
+    fn region_args(
+        &mut self,
+        e: Env,
+        d: &Def,
+        nl: usize,
+        args: Option<&ast::GenericArgs>,
+        pos: Pos,
+    ) -> Vec<&Type> {
+        let mut out: Vec<&Type> = Vec::new();
+        if !e.krate.ownership {
+            return out;
+        }
+        let written: Vec<&ast::Name> = match args {
+            Some(ga) => ga.lifetimes.clone(),
+            None => Vec::new(),
+        };
+        if written.len() > 0 && written.len() != nl {
+            let kind = resolve::def_kind_name(d.kind);
+            self.errorf(e.file, written[0].pos, `${kind} ${d.name} takes ${nl} lifetime argument${plural(nl)} but ${written.len()} were supplied`.to_string());
+            return out;
+        }
+        if e.regions == RM_NONE {
+            return out;
+        }
+        let mut i = 0;
+        while i < nl {
+            let r = if written.len() > 0 {
+                self.lower_region(e, Some(written[i]), written[i].pos)
+            } else {
+                self.lower_region(e, None, pos)
+            };
+            out.push(match r {
+                Some(x) => x,
+                None => self.ctx().region_static(),
+            });
             i += 1;
         }
         out
