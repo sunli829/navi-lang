@@ -584,6 +584,32 @@ printf 'v2\n' > "$pj/incl/src/banner.txt"
 [ "$(pr incl run)" = "v2 hello hello/1" ] || p_fail "a program's included file changed: $(pr incl run)"
 printf 'bye\n' > "$pj/incl/src/msg.txt"
 [ "$(pr incl run)" = "v2 bye bye/1" ] || p_fail "a library's included file changed: $(pr incl run)"
+# A build script (tests/packages/gen's build.navi, with a
+# build-dependency): it makes a module the library declares with
+# #[path = "$OUT_DIR/..."] and a file the program includes; it runs again
+# only when what it said it reads changes (input.txt, GEN_EXTRA, GEN_FAIL),
+# and its warning shows when it runs; a failure shows its output.
+cp -R tests/packages/gen tests/packages/genhelp "$pj/"
+r=$(pr gen run)
+[ "$(echo "$r" | tail -1)" = "7 0 gen 0.3.0 true" ] || p_fail "a build script's output: $r"
+case "$r" in *"warning: gen (build.navi): generated N = 7"*) ;; *) p_fail "a build script's warning: $r" ;; esac
+echo note > "$pj/gen/notes.txt"
+r=$(pr gen run)
+[ "$r" = "7 0 gen 0.3.0 true" ] || p_fail "a build script ran again for a file it does not read: $r"
+echo 9 > "$pj/gen/input.txt"
+r=$(pr gen run)
+case "$r" in *"generated N = 9"*"9 0 gen 0.3.0 true") ;; *) p_fail "a build script's input changed: $r" ;; esac
+[ "$(GEN_EXTRA=5 pr gen run | tail -1)" = "9 5 gen 0.3.0 true" ] || p_fail "a build script's variable changed"
+case "$(GEN_FAIL=1 pr gen run)" in *"build.navi failed"*"asked to fail"*) ;; *) p_fail "a build script failing: $(GEN_FAIL=1 pr gen run)" ;; esac
+pr gen test > /dev/null || p_fail "navi test with a build script: $(pr gen test)"
+# #[path] to a module outside src/ (tests/packages/pathmod), which
+# declares one beside it: a change to either is seen (the library's cache
+# key hashes them).
+cp -R tests/packages/pathmod "$pj/"
+[ "$(pr pathmod run)" = "hello world" ] || p_fail "#[path] outside src/: $(pr pathmod run)"
+printf 'pub mod inner;\n\npub fn hello() -> &str {\n    "hi"\n}\n' > "$pj/pathmod/shared/greet.navi"
+printf 'pub fn who() -> &str {\n    "there"\n}\n' > "$pj/pathmod/shared/inner.navi"
+[ "$(pr pathmod run)" = "hi there" ] || p_fail "#[path] modules changed: $(pr pathmod run)"
 [ "$p_ok" = 1 ] && echo "ok   projects"
 # The linker keeps a vtable's method only if something calls it through
 # dyn (crate::merge, as Go's): the string only the uncalled method uses is

@@ -89,7 +89,15 @@
    - 要编的目标多于一个（工作区的成员、一个包的库和程序），并且 `-j` 大于 1 时，`navi build` 先用构建图把它们的程序要的 crate 各编一次（`build_parallel`：`graph::plan`、`run`），再给每个目标开一个子进程（隐藏的 `navi build 路径 --part K`，带上 `-s`、`-c`、`-a`、`-p`、`--bin`、`--target`、`--linker`、`--var`），最多同时 `-j` 个，按目标顺序打印各自的输出（`run_children`，原来 `navi test` 的 `test_children` 推广成可以跑 `build`）。只有一个目标时照旧在本进程编。
    - 量：kit（一个库、三个程序），冷缓存下 2.52 s（`-j 1`）对 2.17 s。大头是它们共用的 std，先编一次；程序之间并行。
    - 测试：`tools/test.sh` 的 projects，kit 一个接一个编（`-a -j 1`）和同时编（`-a`），三个程序逐字节相同；两个程序都有错时，报错各一行、按顺序。
-7. 构建脚本（只生成代码）。测试：生成一个 `.navi` 模块并使用，生成一个数据文件用 `include_str` 读；包里文件不变时不重跑，变了重跑；`rerun-if-changed` 只看声明的文件，`rerun-if-env-changed` 的变量变了重跑；`warning` 打印；用了 `[build-dependencies]`；失败时的报错。
+7. 构建脚本（只生成代码）。测试：生成一个 `.navi` 模块并使用，生成一个数据文件用 `include_str` 读；包里文件不变时不重跑，变了重跑；`rerun-if-changed` 只看声明的文件，`rerun-if-env-changed` 的变量变了重跑；`warning` 打印；用了 `[build-dependencies]`；失败时的报错。（2026-12-07 完成，做法如下。）
+   - `manifest` 读 `[build-dependencies]`；`project::Member::build`：包目录里有 `build.navi`（有构建依赖却没有脚本是错误）。`deps::load_project` 记下加载到的每个带脚本的包（成员和依赖包，同 Cargo），最后加载各自的构建依赖（`Graph::deps_list` 的第三种表），放进 `Loaded::scripts`。
+   - `load_project` 的最后运行它们（`crate::buildscript::run_all`），所以 build、run、test、doc 都在读任何 crate 之前；离线加载（语言服务器）不运行，只用上次的输出（`use_existing`）；`navi update` 不运行。
+   - 运行一个脚本：先运行它的程序用到的包的脚本；用 `navi macro-build` 把 std、构建依赖和 `build.navi`（crate 名 `包名__build`）编成宿主平台的程序（派生宏程序的那套，带程序缓存）；工作目录是包目录，设 `NAVI_OUT_DIR`、`NAVI_MANIFEST_DIR`、`NAVI_TARGET`、`NAVI_PKG_NAME`、`NAVI_PKG_VERSION`。输出目录在缓存目录的 `build/<包目录和目标的哈希>/out`（没有缓存时在临时目录），同一个包、同一个目标总是同一个目录，不清空（同 Cargo）。
+   - 是否重跑：同目录下的 `state` 记着程序的哈希、目标、声明的 `rerun-if-changed`（没有时是包里除 `target/` 和点开头的文件外的全部文件）和 `rerun-if-env-changed`、这些输入的哈希、输出目录的哈希；都没变就不运行。`navi:warning` 只在运行时打印（同 Cargo），不认识的 `navi:` 指令是错误。失败时报错带上它的标准输出和标准错误。
+   - 包的各个 crate 的缓存键加上输出目录的哈希（`buildscript::key_line`），并把输出目录里的文件记进程序缓存的清单：库常在另一个进程里编，那里读到的文件主进程看不到，不记的话程序缓存会给出旧的可执行文件。
+   - 子进程（compile-crate、`build --part`、`macro-build`、测试的子进程）从环境变量 `NAVI_OUT_DIRS` 拿到各包的输出目录和哈希，不再运行脚本；运行脚本时把它去掉。
+   - `#[path]`（同 Rust，`resolve::load` 的 `mod_path_attr`）：写在文件顶层时相对于文件所在的目录，写在内联模块里时相对于那个模块的目录（`Module::path_dir`），绝对路径照用（`in_crate`）；`#[path]` 指向的文件当作 mod.navi，它声明的模块在它旁边。`$OUT_DIR/` 开头是输出目录里的文件；`include_str("$OUT_DIR/...")` 同样展开（`include::path_of`）。没有构建脚本时用 `$OUT_DIR` 报错。crate 的缓存键用 `resolve::load::module_paths` 扫描源文件里的 `#[path]`（按同样的规则，跟踪内联模块），把 `src/` 以外的文件（和它们声明的模块文件）的哈希加进键。
+   - 测试：`tools/test.sh` 的 projects 用 `tests/packages/gen`（构建依赖 `tests/packages/genhelp`）：库用生成的模块，程序用 `include_str` 读生成的文件；改了无关文件不重跑；改了 `input.txt`、`GEN_EXTRA` 重跑；`GEN_FAIL` 时报错带输出；`navi test`。`tests/resolve/err/paths.navi`：`#[path]` 的文件不存在、没有构建脚本。`tests/run/path_attr.navi`：顶层、内联模块里的 `#[path]`，`#[path]` 文件旁边的子模块。`tests/packages/pathmod`：库的模块在 `src/` 外，改了它和它声明的模块都重编。
 
 ## 第 3 步的实现要点（2026-12-05）
 

@@ -33,6 +33,7 @@ impl Resolver {
         let rm = new_module(c, None, c.name.as_str());
         c.root = Some(rm);
         rm.dir = util::path_dir(root);
+        rm.path_dir = rm.dir.clone();
         let root_def = self.new_def(
             DEF_MOD,
             c.name.as_str(),
@@ -60,7 +61,7 @@ impl Resolver {
         dir: &str,
         files: &mut HashMap<String, &SourceFile>,
     ) {
-        let full = util::path_join(c.fs_root.as_str(), p);
+        let full = in_crate(c.fs_root.as_str(), p);
         let src = match crate::cache::read_source(full.as_str()) {
             Ok(s) => s,
             Err(e) => {
@@ -73,7 +74,7 @@ impl Resolver {
             }
         };
         crate::cache::note(full.as_str(), &src);
-        let f = File::new(util::path_join(c.dir.as_str(), p).as_str(), src);
+        let f = File::new(in_crate(c.dir.as_str(), p).as_str(), src);
         let (sf, errs) = parser::parse_file(f);
         for d in errs.diags.iter() {
             self.errorf(Some(sf.file), d.pos, d.msg.clone());
@@ -83,7 +84,7 @@ impl Resolver {
             return;
         }
         let mut found: Vec<(String, String)> = Vec::new();
-        self.find_mod_files(c, &sf.items, dir, &mut found);
+        self.find_mod_files(c, &sf.items, dir, util::path_dir(p).as_str(), &mut found);
         for (child, child_dir) in found.iter() {
             if !files.contains_key(child) {
                 self.parse_tree(c, child.as_str(), child_dir.as_str(), files);
@@ -111,7 +112,7 @@ impl Resolver {
             let mut paths: Vec<(String, String)> = Vec::new();
             let mut bases: Vec<u32> = Vec::new();
             for (p, d) in level.iter() {
-                let full = util::path_join(c.fs_root.as_str(), p.as_str());
+                let full = in_crate(c.fs_root.as_str(), p.as_str());
                 let src = match crate::cache::read_source(full.as_str()) {
                     Ok(s) => s,
                     Err(_) => {
@@ -127,7 +128,7 @@ impl Resolver {
                 let base = next_id();
                 set_next_id(base + id_bound(src.len()));
                 srcs.push(File::new(
-                    util::path_join(c.dir.as_str(), p.as_str()).as_str(),
+                    in_crate(c.dir.as_str(), p.as_str()).as_str(),
                     src,
                 ));
                 paths.push((p.clone(), d.clone()));
@@ -151,7 +152,13 @@ impl Resolver {
                     continue;
                 }
                 let mut found: Vec<(String, String)> = Vec::new();
-                self.find_mod_files(c, &sf.items, d.as_str(), &mut found);
+                self.find_mod_files(
+                    c,
+                    &sf.items,
+                    d.as_str(),
+                    util::path_dir(p.as_str()).as_str(),
+                    &mut found,
+                );
                 for (child, child_dir) in found.iter() {
                     if queued.contains_key(child) {
                         continue;
@@ -164,11 +171,15 @@ impl Resolver {
         }
     }
 
+    // The module files items declare (and their modules' directories):
+    // dir is the directory of the modules declared there, path_dir what a
+    // #[path] there is relative to (Module::path_dir).
     fn find_mod_files(
         &self,
         c: &Crate,
         items: &Vec<Item>,
         dir: &str,
+        path_dir: &str,
         found: &mut Vec<(String, String)>,
     ) {
         for it in items.iter() {
@@ -177,12 +188,17 @@ impl Resolver {
                     continue;
                 }
                 if m.inline {
-                    self.find_mod_files(
-                        c,
-                        &m.items,
-                        util::path_join(dir, m.name.value.as_str()).as_str(),
-                        found,
-                    );
+                    let d = util::path_join(dir, m.name.value.as_str());
+                    self.find_mod_files(c, &m.items, d.as_str(), d.as_str(), found);
+                    continue;
+                }
+                if let Some(r) = mod_path_attr(c, &m.base.attrs, path_dir) {
+                    if let Ok(p) = r {
+                        if file_exists(c, p.as_str()) {
+                            let cd = child_dir(p.as_str(), true);
+                            found.push((p, cd));
+                        }
+                    }
                     continue;
                 }
                 let (p, _) = mod_file(c, dir, m.name.value.as_str());
@@ -399,23 +415,49 @@ impl Resolver {
                 d.module = Some(child);
                 if md.inline {
                     child.dir = util::path_join(m.dir.as_str(), md.name.value.as_str());
+                    child.path_dir = child.dir.clone();
                     self.collect_items(child, file, &md.items, files);
                     return;
                 }
-                let (p, candidates) = mod_file(c, m.dir.as_str(), md.name.value.as_str());
-                if p.len() == 0 {
-                    if candidates.len() == 2 && file_exists(c, candidates[0].as_str()) {
-                        self.errorf(Some(file), md.name.pos, `module ${md.name.value} is defined in both ${candidates[0]} and ${candidates[1]}`.to_string());
-                    } else {
-                        self.errorf(Some(file), md.name.pos, `file not found for module ${md.name.value} (looked for ${candidates[0]} and ${candidates[1]})`.to_string());
+                let attr = mod_path_attr(c, &md.base.attrs, m.path_dir.as_str());
+                // (A file #[path] names is as a mod.navi: its modules are
+                // beside it, as Rust's.)
+                let by_attr = attr.is_some();
+                let p = match attr {
+                    Some(Ok(p)) => {
+                        if !file_exists(c, p.as_str()) {
+                            self.errorf(
+                                Some(file),
+                                md.name.pos,
+                                `file not found for module ${md.name.value}: ${p}`.to_string(),
+                            );
+                            return;
+                        }
+                        p
                     }
-                    return;
-                }
+                    Some(Err(e)) => {
+                        self.errorf(Some(file), md.name.pos, e);
+                        return;
+                    }
+                    None => {
+                        let (p, candidates) = mod_file(c, m.dir.as_str(), md.name.value.as_str());
+                        if p.len() == 0 {
+                            if candidates.len() == 2 && file_exists(c, candidates[0].as_str()) {
+                                self.errorf(Some(file), md.name.pos, `module ${md.name.value} is defined in both ${candidates[0]} and ${candidates[1]}`.to_string());
+                            } else {
+                                self.errorf(Some(file), md.name.pos, `file not found for module ${md.name.value} (looked for ${candidates[0]} and ${candidates[1]})`.to_string());
+                            }
+                            return;
+                        }
+                        p
+                    }
+                };
                 let pf = match files.get(&p) {
                     Some(f) => *f,
                     None => return,
                 };
-                child.dir = child_dir(p.as_str(), false);
+                child.dir = child_dir(p.as_str(), by_attr);
+                child.path_dir = util::path_dir(p.as_str());
                 child.file = Some(pf.file);
                 c.files.push(pf);
                 if self.cfg_enabled(pf.file, &pf.attrs) {
@@ -739,7 +781,149 @@ pub fn is_trait_impl(d: &Def) -> bool {
 }
 
 fn file_exists(c: &Crate, p: &str) -> bool {
-    std::path::Path::new(util::path_join(c.fs_root.as_str(), p).as_str()).exists()
+    std::path::Path::new(in_crate(c.fs_root.as_str(), p).as_str()).exists()
+}
+
+// A crate's file p: under base (its directory), unless p is absolute (a
+// file of its package's build output).
+fn in_crate(base: &str, p: &str) -> String {
+    let b = p.as_bytes();
+    if p.starts_with("/") || b.len() > 2 && b[1] == b':' && b[2] == b'/' {
+        return p.to_string();
+    }
+    util::path_join(base, p)
+}
+
+/// The files the #[path = "..."] of modules in source file `file` name
+/// (relative ones, by the rules mod_path_attr follows: at the file's top
+/// level from its directory, in an inline module from that module's
+/// directory), for a crate's cache key, made before its files are read: a
+/// file outside the crate's src/ changes the key too. root: file is the
+/// crate's root, or a file a #[path] names (whose modules are beside it,
+/// as a mod.navi's). decls: the files `mod name;` may be in too (both
+/// mod_file looks for).
+pub fn module_paths(file: &str, src: &str, root: bool, decls: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if !decls && !src.contains("path") {
+        return out;
+    }
+    let top = util::path_dir(file);
+    let base = util::path_base(file);
+    let children = if root || base == "mod.navi" {
+        top.clone()
+    } else {
+        util::path_join(top.as_str(), &base[0..base.len().saturating_sub(5)])
+    };
+    let f = File::new(file, String::new());
+    let mut lx = crate::syntax::lexer::Lexer::new(src, 0, Errors::new(f));
+    let mut toks: Vec<crate::syntax::token::Token> = Vec::new();
+    loop {
+        let t = lx.next();
+        if t.kind == crate::syntax::token::EOF {
+            break;
+        }
+        toks.push(t);
+    }
+    use crate::syntax::token::{KW_MOD, L_BRACE, L_BRACKET, POUND, R_BRACE, SEMI};
+    // The inline modules open: (the brace depth inside, the name).
+    let mut inline: Vec<(usize, String)> = Vec::new();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.kind == KW_MOD
+            && i + 2 < toks.len()
+            && toks[i + 1].kind == IDENT
+            && toks[i + 2].kind == L_BRACE
+        {
+            depth += 1;
+            inline.push((depth, toks[i + 1].text.to_string()));
+            i += 3;
+            continue;
+        }
+        if decls
+            && t.kind == KW_MOD
+            && i + 2 < toks.len()
+            && toks[i + 1].kind == IDENT
+            && toks[i + 2].kind == SEMI
+        {
+            let mut d = children.clone();
+            for (_, n) in inline.iter() {
+                d = util::path_join(d.as_str(), n.as_str());
+            }
+            let name = toks[i + 1].text;
+            out.push(util::path_join(
+                d.as_str(),
+                `${name}.navi`.to_string().as_str(),
+            ));
+            out.push(util::path_join(
+                util::path_join(d.as_str(), name).as_str(),
+                "mod.navi",
+            ));
+        }
+        if t.kind == L_BRACE {
+            depth += 1;
+        } else if t.kind == R_BRACE {
+            if inline
+                .last()
+                .map(|x: &(usize, String)| -> bool { x.0 == depth })
+                .unwrap_or(false)
+            {
+                inline.pop();
+            }
+            depth = depth.saturating_sub(1);
+        } else if t.kind == POUND
+            && i + 4 < toks.len()
+            && toks[i + 1].kind == L_BRACKET
+            && toks[i + 2].kind == IDENT
+            && toks[i + 2].text == "path"
+            && toks[i + 3].kind == EQ
+            && toks[i + 4].kind == STRING
+        {
+            let v = String::from_utf8_lossy(crate::mir::expr::unquote(toks[i + 4].text).as_slice());
+            if !v.starts_with("$OUT_DIR/") {
+                let mut d = if inline.len() == 0 {
+                    top.clone()
+                } else {
+                    children.clone()
+                };
+                for (_, n) in inline.iter() {
+                    d = util::path_join(d.as_str(), n.as_str());
+                }
+                out.push(util::path_clean(in_crate(d.as_str(), v.as_str()).as_str()));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+// A module's #[path = "..."] (as Rust's): the file, relative to path_dir
+// (Module::path_dir) unless absolute; $OUT_DIR/ is the package's build
+// output (crate::buildscript). None without #[path]; the error for one
+// that is not a string, or $OUT_DIR without a build script.
+fn mod_path_attr(c: &Crate, attrs: &Vec<&Attr>, path_dir: &str) -> Option<Result<String, String>> {
+    for a in attrs.iter() {
+        if a.path.segments.len() != 1 || a.path.segments[0].name.value != "path" {
+            continue;
+        }
+        let Some(v) = crate::resolve::expand::section_name(*a) else {
+            return Some(Err(
+                "#[path] takes a string: #[path = \"file.navi\"]".to_string()
+            ));
+        };
+        let Some(rest) = v.strip_prefix("$OUT_DIR/") else {
+            return Some(Ok(util::path_clean(
+                in_crate(path_dir, v.as_str()).as_str(),
+            )));
+        };
+        let in_pkg = util::path_join(c.fs_root.as_str(), "build.navi");
+        return Some(match crate::buildscript::out_dir(in_pkg.as_str()) {
+            Some(o) => Ok(util::path_join(o.as_str(), rest)),
+            None => Err("#[path = \"$OUT_DIR/...\"]: the package has no build script (build.navi) to make $OUT_DIR".to_string()),
+        });
+    }
+    None
 }
 
 // mod_file returns the file holding module name declared in a module whose

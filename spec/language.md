@@ -579,6 +579,7 @@ let s: String = p.to_string();
 | `#[cfg(...)]`、`#![cfg(...)]` | 条件编译 |
 | `#[inline]`、`#[inline(never)]`、`#[cold]` | 内联提示 |
 | `#[track_caller]` | 隐式传入调用位置 |
+| `#[path = "文件"]`（写在 `mod 名字;` 上） | 模块的文件（同 Rust）：写在文件顶层时相对于这个文件所在的目录，写在内联模块里时相对于那个模块的目录；指向的文件当作 mod.navi（它声明的模块在它旁边）。`$OUT_DIR/` 开头是包的构建脚本（`build.navi`，docs/packages.md）输出目录里的文件 |
 | `#[caller_args]` | 和 `#[track_caller]` 一起用：传入的调用位置还带着调用处参数的原文（`Location::args()`，连续的空白算一个空格；从导出数据读入、没有源码的 crate 里的调用为空）。只对直接按路径调用（`f(...)`、`Type::f(...)`）生效，经函数指针调用时为空。`assert` 用它打印 `assertion failed: 条件`（同 Rust 的 `assert!`） |
 | `#[repr(C)]`、`#[repr(u8)]` | 内存布局 |
 | `#[link(name = "...", kind = "...")]` | `extern` 块的函数来自哪个动态库（见 1.16） |
