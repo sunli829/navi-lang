@@ -131,6 +131,14 @@ Rust 走得更远：`const` 和 `static` 的初值必须能在编译期求出，
   - 下游把这些函数体当作模板（同 `#[inline]` 的：`build_reachable` 只在用到时建 MIR，类型检查也是用到时才做），只用来内联和求值，从不生成代码（代码在定义它的 crate 的目标文件里）。内联用普通函数的大小上限（`MAX_SIZE`），不是 `#[inline]` 的上限。
   - 求值：解释器调用别的 crate 的函数时，有模板就执行模板。
 - 量：导出数据大小（std 的 `.navih`）、编译器自举时间（下游多做的类型检查和建 MIR）、编译器大小（多内联了多少），以及用户 crate 里多少 static 变成数据。若编译时间明显变长，就收紧预算。
+- 做法（2026-12-07）：
+  - `navih::keep_items` 也留语法树节点（表达式、语句、模式）不超过 80 个的函数体（`small_body`；`#[inline(never)]` 的不留）。
+  - 量过两种用法：
+    - 把这些函数体都建成模板、也拿来内联：编译器冷编译（含 std）的 user 时间多约 15%（建模板约 6%，多内联约 7%），可执行文件大 120 KB，跑起来看不出更快。
+    - 所以只有 `#[inline]` 的照旧建模板、拿来内联（`build_reachable`、`func`），别的只在求值时用到才建（`Program::eval_template`）。
+  - 求值：解释器调用别的 crate 的函数时执行它的模板，放在一个不登记在 plan 里的实例里（`Interp::eval_inst`），里面的调用用到时才解析（`target`、`eval_target`：单态化做的实例、后端生成的内建函数、这个 crate 的函数、别的 crate 的模板，trait 的方法经具体类型到 impl 的那个；泛型的用单态化已有的实例）；解析不了的（vtable、模板里读关联常量、做 dyn 值）照旧退回代码。
+  - 量（三次取平均）：编译器冷编译的 user 时间多约 2%（预算 40 时一样）；std 的导出数据 2.98 MB → 4.02 MB（预算 40 时 3.62 MB）；编译器大小不变。
+  - 测试：`tools/test.sh` 的 `tests/packages/smallfn`：库单独编译（自己的缓存目录）时，程序里调用库的小函数（返回结构体的、`Mutex::new()`）的 static 是数据，调用 `#[inline(never)]` 函数的退回代码，程序输出正确。`tests/run/static_data.navi` 的 `MU`（`Mutex::new()`）现在也是数据。
 
 ### 校验
 

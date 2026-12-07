@@ -261,6 +261,11 @@ struct Interp {
     vtables: Vec<&mut Vtable>,
     // The objects the static being evaluated allocated.
     heap_now: Vec<usize>,
+    // The interpreter's instances of functions the plan has none of (by
+    // function id: Interp::eval_inst), and what their calls call (by the
+    // instance's key and the site).
+    eval_insts: HashMap<u32, &mut Inst>,
+    eval_targets: HashMap<String, &mut Target>,
     steps: usize,
     depth: usize,
 }
@@ -280,6 +285,8 @@ pub fn evaluate(p: &mut Plan) {
         fns: Vec::new(),
         vtables: Vec::new(),
         heap_now: Vec::new(),
+        eval_insts: HashMap::new(),
+        eval_targets: HashMap::new(),
         steps: 0,
         depth: 0,
     };
@@ -812,7 +819,7 @@ impl Interp {
             }
             mir::C_UNIT | mir::C_ZERO => zero_val(n),
             mir::C_FN => {
-                let t = self.p.site_target(fr.inst, c);
+                let t = self.target(fr, c)?;
                 let id = self.fn_id(t)?;
                 let p = Ptr {
                     kind: PK_FN,
@@ -828,6 +835,15 @@ impl Interp {
                 }
             }
             mir::C_STATIC => {
+                // (An associated constant read in a template: its instance
+                // is not resolved.)
+                if c.fn_ref.is_some() && !fr.inst.static_sites.contains_key(&codegen::const_site(c))
+                {
+                    return Err(
+                        `reads ${c.static_def.unwrap().name} in another crate's function`
+                            .to_string(),
+                    );
+                }
                 let k = self.p.static_key(fr.inst, c);
                 let a = self.static_alloc(k.as_str(), c.static_def.unwrap().name.as_str());
                 ptr_val(Ptr {
@@ -885,8 +901,15 @@ impl Interp {
         if f.has_defer {
             return Err(`calls ${f.name}, which defers`.to_string());
         }
-        // (A function compiled with another crate: no body here.)
+        // (A function compiled with another crate: its body if that crate's
+        // export data has it (a template), run in an instance of its own.)
         if f.blocks.len() == 0 || f.locals.len() <= f.nargs {
+            if let Some(d) = inst.def {
+                if let Some(t) = self.p.mir.eval_template(d) {
+                    let ti = self.eval_inst(d, t);
+                    return self.call(ti, args);
+                }
+            }
             return Err(`calls ${f.name}, whose body is not here`.to_string());
         }
         if args.len() != f.nargs {
@@ -926,6 +949,114 @@ impl Interp {
                 }
             }
         }
+    }
+
+    // The target of function constant c in frame fr: its instance's, which
+    // the plan resolved, or (an instance of the interpreter's: a template's,
+    // or one it reaches) resolved now, the first time.
+    fn target(&mut self, fr: &Frame, c: &mir::Const) -> Result<&mut Target, String> {
+        let k = codegen::const_site(c);
+        if let Some(t) = fr.inst.targets.get(&k) {
+            return Ok(*t);
+        }
+        let ek = `${fr.inst.key}/${k}`.to_string();
+        if let Some(t) = self.eval_targets.get(&ek) {
+            return Ok(*t);
+        }
+        let Some(r) = c.fn_ref else {
+            return Err("a function constant with no reference".to_string());
+        };
+        let t = self.eval_target(r)?;
+        self.eval_targets.insert(ek, t);
+        Ok(t)
+    }
+
+    // What r calls, for code only the interpreter runs (no instance of the
+    // plan's): a function monomorphizing made, an intrinsic the backends
+    // generate, or a function with a body here (this crate's, or a
+    // template of another crate's); a trait's method through a concrete
+    // type is its impl's.
+    fn eval_target(&mut self, r: &mir::FnRef) -> Result<&mut Target, String> {
+        let Some(d0) = r.def else {
+            return Err("calls a function with no definition".to_string());
+        };
+        if r.closure.is_some() || r.ctor {
+            return Err(`calls ${d0.name} as a value`.to_string());
+        }
+        if let Some(g) = r.inst {
+            if g.shim {
+                return Err(`calls the shim ${g.name}`.to_string());
+            }
+            return Ok(eval_target_of(self.eval_inst(d0, g), d0));
+        }
+        if codegen::fn_has_attr(d0, "intrinsic") {
+            if !codegen::is_inline(d0.name.as_str()) {
+                return Err(`calls the intrinsic ${d0.name}`.to_string());
+            }
+            return Ok(&mut Target {
+                kind: codegen::T_INTRINSIC,
+                inst: None,
+                intrinsic: d0.name.clone(),
+                type_args: r.args.clone(),
+                method: 0,
+                def: d0,
+            });
+        }
+        let mut d = d0;
+        if let Some(p) = d0.parent {
+            if p.kind == resolve::DEF_TRAIT {
+                let Some(s) = r.self_ty else {
+                    return Err(`calls ${d0.name} with no self type`.to_string());
+                };
+                let Some(res) = self.p.info.resolve_method(d0, s, &r.args) else {
+                    return Err(`calls ${d0.name}, not implemented`.to_string());
+                };
+                if res.is_virtual || res.builtin.len() > 0 || res.args.len() > 0 {
+                    return Err(`calls ${d0.name} through its trait`.to_string());
+                }
+                d = res.def;
+            }
+        }
+        // A generic one: the instance monomorphizing made for these
+        // arguments, if any did.
+        if self.p.info.generics_of(d).all().len() > 0 {
+            if let Some(g) = crate::mir::mono::find(self.p.mir, d, &r.args, r.self_ty) {
+                return Ok(eval_target_of(self.eval_inst(d, g), d));
+            }
+            return Err(`calls ${d.name}, generic, with no instance for these types`.to_string());
+        }
+        if let Some(t) = self.p.mir.eval_template(d) {
+            return Ok(eval_target_of(self.eval_inst(d, t), d));
+        }
+        if let Some(f) = self.p.mir.funcs.get(&d.id) {
+            return Ok(eval_target_of(self.eval_inst(d, *f), d));
+        }
+        Err(`calls ${d.name}, whose body is not here`.to_string())
+    }
+
+    // The interpreter's instance of f (d's body): no type arguments, its
+    // targets resolved as they are reached (target).
+    fn eval_inst(&mut self, d: &mut Def, f: &mut Func) -> &mut Inst {
+        if let Some(i) = self.eval_insts.get(&f.id) {
+            return *i;
+        }
+        let i = &mut Inst {
+            key: `eval${f.id}`.to_string(),
+            func: f,
+            def: Some(d),
+            args: Vec::new(),
+            subst: HashMap::new(),
+            self_ty: None,
+            group: None,
+            track_caller: codegen::fn_has_attr(d, "track_caller"),
+            targets: HashMap::new(),
+            vtables: HashMap::new(),
+            sites: Vec::new(),
+            statics: Vec::new(),
+            static_sites: HashMap::new(),
+        };
+        self.eval_insts.insert(f.id, i);
+        i
     }
 
     // Runs the frame's function: its result.
@@ -1019,7 +1150,7 @@ impl Interp {
                 None => return Err("calls a null function".to_string()),
             }
         } else {
-            self.p.site_target(fr.inst, fn_op.constant())
+            self.target(fr, fn_op.constant())?
         };
         let mut vals: Vec<Val> = Vec::new();
         let mut tys: Vec<&Type> = Vec::new();
@@ -1273,9 +1404,11 @@ impl Interp {
             }
             Rvalue::MakeDyn { x, .. } => {
                 let (v, _) = self.operand(fr, x)?;
-                let vt = self
-                    .p
-                    .site_vtable(fr.inst, &codegen::dyn_site(fr.f, bi, si));
+                let site = codegen::dyn_site(fr.f, bi, si);
+                if !fr.inst.vtables.contains_key(&site) {
+                    return Err("makes a dyn value in another crate's function".to_string());
+                }
+                let vt = self.p.site_vtable(fr.inst, &site);
                 self.vtables.push(vt);
                 let mut w = zero_val(16);
                 put(&mut w, 0, &part(&v, 0, 8));
@@ -1634,4 +1767,16 @@ fn mul_hi(a: u64, b: u64) -> u64 {
     let p11 = a1 * b1;
     let mid = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff);
     p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+}
+
+// A target calling instance i of d.
+fn eval_target_of(i: &mut Inst, d: &mut Def) -> &mut Target {
+    &mut Target {
+        kind: codegen::T_INST,
+        inst: Some(i),
+        intrinsic: String::new(),
+        type_args: Vec::new(),
+        method: 0,
+        def: d,
+    }
 }

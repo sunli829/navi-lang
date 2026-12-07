@@ -619,6 +619,17 @@ for s in NAMES:read-only SOME:read-only SHOWN:read-only GREETING:read-only BOXED
 	l=$(NAVI_CACHE=off "$navi" test --no-run -d staticdata=$n tests/run/static_data.navi 2>&1 | grep "^staticdata $n: data" | grep -v "objects$" | head -1)
 	case "$s:$l" in *:read-only:*read-only) ;; *:written:) ;; *) p_fail "read-only data: $n: $l" ;; esac
 done
+# Small functions' bodies are in a library's export data
+# (tests/packages/smallfn): a program's statics calling them are data, one
+# calling an #[inline(never)] function is left to its initializer.
+cp -R tests/packages/smallfn "$pj/"
+[ "$(pr smallfn run)" = "abc 6 42" ] || p_fail "statics calling a library's small functions: $(pr smallfn run)"
+# (A cache of its own: the library compiled alone, read from its export
+# data; without a cache everything is compiled together, every body there.)
+r=$(cd "$pj/smallfn" && NAVI_CACHE="$tmp/smallfn-cache" "$navi" build -d staticdata= 2>&1)
+for w in "CFG: data" "LOCK: data" "OPAQUE: code"; do
+	echo "$r" | grep -q "^staticdata $w" || p_fail "statics calling a library's small functions: no $w in $(echo "$r" | grep -E 'staticdata (CFG|LOCK|OPAQUE):')"
+done
 [ "$p_ok" = 1 ] && echo "ok   projects"
 # The linker keeps a vtable's method only if something calls it through
 # dyn (crate::merge, as Go's): the string only the uncalled method uses is
