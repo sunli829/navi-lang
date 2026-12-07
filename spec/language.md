@@ -536,6 +536,7 @@ let s: String = p.to_string();
    - `println!` 系列 → `std::io::{print, println, eprint, eprintln}`
    - `panic!` → `std::panic::panic`
    - `assert!` 系列 → `std::panic::{assert, assert_eq, assert_ne}`
+   - `include_str!`、`include_bytes!` → `std::{include_str, include_bytes}`（编译器认识的 std 函数：参数必须是字符串字面量，路径相对于调用所在的文件；调用编译成文件内容的常量，被包含的文件计入缓存键）
    - 以上都在 prelude 里；`format!` 就是模板字符串本身
 8. **GC 语言特有的功能**放在新模块 `std::gc`，比如 `gc::collect()`、弱引用 `gc::Weak<T>`、finalizer。这一版不做
    - 元编程用派生（`#[derive(...)]`，见 docs/derive.md），没有运行时反射；序列化照搬 serde（`std::serde`），`std::json`、`std::csv` 建在它上面

@@ -574,6 +574,16 @@ pr wsinherit build > /dev/null || p_fail "build at a root with default-members: 
 [ "$(pr wsinherit run -p extra)" = "extra 0.1.0" ] || p_fail "-p a member that is not a default: $(pr wsinherit run -p extra)"
 printf 'description.workspace = true\n' >> "$pj/wsinherit/app/navi.toml"
 case "$(pr wsinherit build)" in *"description.workspace = true, but"*"has no description in [workspace.package]"*) ;; *) p_fail "a key the workspace does not give: $(pr wsinherit build)" ;; esac
+# include_str (tests/packages/incl): the library's file (in a generic
+# function too, which the program compiles from the library's export data)
+# and the program's; a change to either is seen by the next run (the
+# crates' cache keys hash the files their source names).
+cp -R tests/packages/incl "$pj/"
+[ "$(pr incl run)" = "v1 hello hello/1" ] || p_fail "include_str: $(pr incl run)"
+printf 'v2\n' > "$pj/incl/src/banner.txt"
+[ "$(pr incl run)" = "v2 hello hello/1" ] || p_fail "a program's included file changed: $(pr incl run)"
+printf 'bye\n' > "$pj/incl/src/msg.txt"
+[ "$(pr incl run)" = "v2 bye bye/1" ] || p_fail "a library's included file changed: $(pr incl run)"
 [ "$p_ok" = 1 ] && echo "ok   projects"
 # The linker keeps a vtable's method only if something calls it through
 # dyn (crate::merge, as Go's): the string only the uncalled method uses is

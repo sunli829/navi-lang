@@ -55,7 +55,7 @@
 - navi 没有宏，做成编译器认识的 std 函数：std 里声明 `#[intrinsic] pub fn include_str(path: &str) -> &str;`、`#[intrinsic] pub fn include_bytes(path: &str) -> &[u8];`，放进 prelude。编译器认的是这两个定义（`#[intrinsic]` 只许在 std 里用，同现有的内建函数），不是名字：用户自己的同名函数、遮住它的局部名字照常是用户的；`use std::include_str as inc;` 改名后照样能用。名字解析和类型检查把它当普通调用（签名来自声明），只多两处：类型检查要求参数是字符串字面量，生成 MIR 时把调用换成文件内容的常量。路径相对于调用所在的文件（同 Rust），可以以 `$OUT_DIR/` 开头（构建脚本的输出）。
 - 编译时把文件内容读进来，成为只读数据（同字符串字面量）；文件不存在、不是 UTF-8（`include_str`）在调用处报错。
 - 缓存键：算 crate 的键时（读 crate 之前，`libcache::key`）文本扫描源文件里的 `include_str(` / `include_bytes(` 加字面量（同现在扫描 `build` 的做法；只有这一步按名字，扫多了只是多算一个文件的哈希），把这些文件的内容哈希加进键；扫描不到的写法（参数不是字面量）类型检查时本来就报错。参照 Go：`//go:embed` 的文件在算 action ID 之前由 go list 收集。
-- 导出数据：读进来的 crate 不需要再读这些文件（内容在目标文件的数据里）；泛型函数体里的调用在下游实例化时要内容，所以导出数据里记下每个调用处的内容（或者限制：泛型函数里不能用，先这样做）。
+- 导出数据：读进来的 crate 不需要再读这些文件（内容在目标文件的数据里）。泛型函数体里的调用在下游实例化时要内容：导出数据存的是语法树，下游重新做类型检查和生成 MIR，这时按导出数据里的文件路径（crate 现在所在的目录）再读一次。这个 crate 的缓存键要读它的全部源文件才算得出，所以它能用时文件就在；它的键带着文件的哈希，下游的键带着它的键，文件改了两边都重编（原先打算记下内容或禁止在泛型函数里用，都不需要）。
 
 ## 7. 基准的内存统计（Go 的 -benchmem）
 
@@ -66,7 +66,13 @@
 ## 分步计划
 
 1. 基准的内存统计（最小，先做）。测试：一个每次迭代分配一个 `Vec` 的基准报出非零的 B/iter 和 allocs/iter，不分配的报 0。（2026-12-02 完成：计数在 `gc::alloc0`，多线程时记在当前 M 上（`sched::count_alloc`，同 Go 的 mcache 统计），只有一个线程时记在全局；`gc::alloc_totals` 加起来，字节数是请求的大小。`tests/harness` 的 `bench_alloc`：128 B/iter、1 allocs/iter；分配的快路径没有可见的变慢（每次 25～26 ns，同原来）。）
-2. `include_str` / `include_bytes`。测试：内容正确；改了被包含的文件，程序重编（缓存键变）；路径错误、非 UTF-8 的报错位置。
+2. `include_str` / `include_bytes`。测试：内容正确；改了被包含的文件，程序重编（缓存键变）；路径错误、非 UTF-8 的报错位置。（2026-12-07 完成，做法如下。）
+   - std 的根模块声明 `#[intrinsic] pub fn include_str(path: &str) -> &str;`、`include_bytes(path: &str) -> &[u8];`，放进 prelude；编译器按定义认（`crate::include::kind`：std 里带 `#[intrinsic]` 的这两个），用户的同名函数照常是用户的。
+   - 类型检查（`check_include`）：参数必须是字符串字面量；读文件（`include::read`，路径相对于调用所在的文件，绝对路径照用），读不到、`include_str` 读到的不是 UTF-8 时在参数处报错。泛型函数和 trait 的默认方法里也能用：下游从导出数据重新检查函数体时再读一次（见第 6 节）。
+   - MIR：调用换成 `C_STR` / `C_BYTES` 常量，和字面量一样进只读数据。
+   - 缓存：`libcache::key` 用 `include::scan` 扫描每个源文件里 `include_str(` / `include_bytes(` 后面的字面量，把文件内容的哈希（不存在时记 missing）加进键；读到的文件记进程序缓存的清单（`cache::READ` 改成存字节，`note_bytes`）。
+   - `$OUT_DIR/` 开头的路径等第 7 步（构建脚本）再做。
+   - 测试：`tests/run/include.navi`（文本、字节、`..` 路径、用户的同名函数、泛型函数、trait 默认方法）；`tests/types/err/include.navi`（非字面量、文件不存在、非 UTF-8）；`tools/test.sh` 的 projects 用 `tests/packages/incl`（库和程序各包含一个文件，库的泛型函数也包含，程序经导出数据编译它），改了哪个文件，下次运行就看到新内容。
 3. 多个目标（lib + main、`src/bin`）和 `--bin`。测试：`tools/test.sh` 的 projects 加一个有库、两个程序、`tests/` 的包；`navi run --bin`；`NAVI_BIN_EXE_*`；文档测试。
 4. `[dev-dependencies]`。测试：开发依赖只在测试里可用，普通构建不拉取；开发依赖反过来依赖本包。（2026-12-05 完成，做法如下。）
    - `manifest` 读 `[dev-dependencies]`；`deps::load_project` 只在 `dev` 时（`navi test` / `bench`、`navi update`）加载每个成员的开发依赖（`Loaded::dev_deps`）。普通构建不读也不拉取；写 `navi.lock` 时保留已有的条目，测试锁下的开发依赖不会被构建删掉。

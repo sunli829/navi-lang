@@ -76,6 +76,7 @@ navi 的标准库默认照搬 Rust std（模块路径、类型名、trait 名、
 | `std::hash::hash_one<T: Hash>(v: &T) -> u64` | 用 `DefaultHasher` 哈希一个值（Rust 的 `BuildHasher::hash_one`，navi 没有 `BuildHasher`） |
 | `std::js`（只在 js-wasm32 上） | 同 Go 的 syscall/js：`global()`、`Value`（`get`、`set`、`call`、`invoke`、`new` 等）、`Func::new` 让 navi 的闭包能被 JS 调用；调用是同步的，JS 异常变成 panic |
 | `Location::args()` | 调用处参数的原文：调用的是带 `#[caller_args]`（spec 1.15）的函数时才有，否则是 `""`。Rust 的 `assert!` 是宏，直接拿到表达式的记号，`Location` 没有这个方法 |
+| `include_str(path)`、`include_bytes(path)` | Rust 的 `include_str!`、`include_bytes!`，做成编译器认识的函数（prelude 里）：参数是字符串字面量，路径相对于调用所在的文件；`include_bytes` 返回 `&[u8]`（Rust 是 `&'static [u8; N]`） |
 | `std::any::type_name` | 和 Rust 一样，但名字不带模块路径（`Vec<i32>`，Rust 是 `alloc::vec::Vec<i32>`）；`TypeId`、`Any` 不提供 |
 
 ## 5. M7 补充标准库时新增的偏离
