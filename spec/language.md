@@ -1,13 +1,12 @@
 # Navi 语言规范（草案）
 
-> 状态：M0 草案。本文件是 M1 的 parser 和 sema 的依据；修改语法时先改这里。
+> 状态：按 [docs/ownership.md](../docs/ownership.md) 改写的目标语言（2026-12-07，阶段 A）。所有权、借用、生命周期、没有 GC、没有运行时、`async`/`await`。在阶段 I 完成之前，编译器实现的仍是旧语义（带 GC，见 git 历史里的本文件）。
 > 和 Rust std 的差异单独记录在 [std-diff.md](std-diff.md)。
 
-总原则：**写法尽量和 Rust 一致**，Rust 程序员不用查文档就能读懂；**但要符合 GC 语言的实际情况**，Rust 里只因为没有 GC 才存在的东西不照搬。和 Rust 不同的地方有四类：
-- 删掉为所有权和借用服务的部分
-- 加入 GC 和并发需要的部分
-- 用模板字符串和普通函数代替宏
-- 为了编译速度做的简化
+总原则：**语义和 Rust 一致**。所有权和借用、生命周期、`Drop`、`Send`/`Sync`、`async`/`await` 的规则都同 Rust；Rust 程序员不用查文档就能读懂 navi，也能把 Rust 代码改动不多地搬过来。和 Rust 不同的地方只有这几类：
+- 用模板字符串和普通函数代替宏（`format!`、`println!`、`assert!` 等）；没有 `macro_rules!`，元编程用派生宏和属性宏
+- 为了编译速度和工具链的简单做的取舍：只有一种构建模式、只链接动态库、自己的后端和链接器
+- 标准库带一个最小的异步执行器，以及 Go 标准库那样的网络、HTTP、TLS、编码等模块
 
 ## 1.1 词法
 
@@ -15,74 +14,97 @@
 - **注释**：`//`、`/* */`（可嵌套）；文档注释 `///`（写在条目前面）、`//!`（写在 crate 或模块开头）
   - 行号指令（同 Go）：行首的 `//line 路径:行:列` 表示下一行是该文件的第几行、从第几列开始（`//line 路径:行` 不改列号）；之后的报错、panic 和 `#[track_caller]` 的位置都按它换算。供生成代码用（如 doctest）
 - **标识符**：`[A-Za-z_][A-Za-z0-9_]*`，暂不支持 Unicode 标识符；原始标识符 `r#match`
-- **关键字**：
-  `as break const continue crate defer dyn else enum extern false fn for if impl in let loop match mod mut pub return select self Self static struct super trait true type unsafe use where while`
+- **关键字**（同 Rust 2021，加上 `async`、`await`、`dyn`）：
+  `as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while`
 - **保留字**（现在不用，留给以后）：
-  `async await box macro move try yield`（`union` 同 Rust，不是关键字，可以作名字，如 `HashSet::union`）
+  `abstract become box do final macro override priv try typeof unsized virtual yield`（`union` 同 Rust，只在 `union` 条目开头是关键字，别处可以作名字，如 `HashSet::union`）
 - **整数字面量**：`42`、`1_000_000`、`0xff`、`0o17`、`0b1010`；带后缀的写法如 `10u8`、`3i64`、`7usize`
 - **浮点字面量**：`1.5`、`2e10`、`1.0e-3f32`
 - **字符**：`'a'`、`'\n'`、`'\u{1F600}'`，类型是 `char`（Unicode 标量值）
 - **字节**：`b'a'`，类型是 `u8`
-- **普通字符串**：`"hello\n"`，**不做插值**，类型是 `&str`
+- **普通字符串**：`"hello\n"`，**不做插值**，类型是 `&'static str`
   - 原始字符串：`r"C:\path"`、`r#"含 "引号""#`
-  - 字节串：`b"abc"`，类型是 `&[u8]`
+  - 字节串：`b"abc"`，类型是 `&'static [u8; 3]`（同 Rust）
 - **模板字符串**：`` `hello ${name}` ``，详见 1.13
 - **转义**：`\n \r \t \\ \0 \' \" \x7f \u{...}`；模板字符串里另外有 `` \` `` 和 `\${`
-- **标签**：`'outer`（只用于循环标签；navi 没有生命周期）
+- **生命周期和标签**：`'a`、`'static`、`'_`（生命周期，见 1.3）；`'outer:`（循环标签）。两者写法相同，按位置区分（同 Rust）
 
 ## 1.2 基本类型
 
 | 类型 | 说明 |
 |---|---|
-| `i8 i16 i32 i64 isize i128` / `u8 u16 u32 u64 usize u128` | 整数；它们的字面量最大到 `u64::MAX`，更大的值用运算得到（如 `u128::MAX`、`1 << 100`）；对齐是 8 字节 |
+| `i8 i16 i32 i64 isize i128` / `u8 u16 u32 u64 usize u128` | 整数；它们的字面量最大到 `u64::MAX`，更大的值用运算得到（如 `u128::MAX`、`1 << 100`） |
 | `f32 f64` | 浮点 |
 | `bool` | `true` / `false` |
 | `char` | 4 字节的 Unicode 标量值 |
 | `()` | 单元类型 |
 | `!` | never 类型（`panic(..)`、`loop {}`、`return` 的类型） |
 
+- 以上都是 `Copy`（见 1.3）
 - 无后缀的整数字面量默认推断为 `i32`，浮点默认为 `f64`，与 Rust 相同
 - **整数溢出**：一律检查，溢出就 panic（同 Swift；Rust 只在 debug 构建检查）；要回绕时显式用 `wrapping_*`，另外有 `checked_*`、`saturating_*`、`overflowing_*` 方法
 - **只有一种构建模式**（同 Go）：没有 debug / release 之分，也没有 `cfg(debug_assertions)`，`debug_assert` 和 `assert` 一样一直生效；可执行文件总是带调试信息（DWARF），`navi build -s` 去掉它（同 Go 的 `-ldflags=-s`）
 - **类型转换**只能用 `as`，没有隐式的数值转换
 
-## 1.3 复合类型与引用（和 Rust 差别最大的部分）
+## 1.3 所有权、借用与生命周期（同 Rust）
 
 ```rust
-let t: (i32, &str) = (1, "a");      // 元组
-let a: [u8; 4] = [0; 4];            // 定长数组，值类型
-let s: &[u8] = &a[1..3];            // 切片：GC 管理的 (ptr, len)
-let p: &Point = &Point { x: 1.0, y: 2.0 };   // 引用：GC 指针
-let q: &mut Point = &mut pt;        // 可写引用
-let r: *const u8 = s.as_ptr();      // 原始指针，只能在 unsafe 中解引用
-let f: fn(i32) -> i32 = |x| x + 1;  // 函数类型（内部是 (代码指针, 环境指针)；闭包见 1.6）
-let cb: extern "C" fn(i32) -> i32 = callback;   // C 函数指针：只能指向 extern "C" fn，不能是闭包
-let d: &dyn Display = &pt;          // trait 对象：(数据指针, vtable)
+let t: (i32, &str) = (1, "a");          // 元组
+let a: [u8; 4] = [0; 4];                // 定长数组
+let s: &[u8] = &a[1..3];                // 切片：借用 a 的一段
+let b: Box<Point> = Box::new(Point { x: 1.0, y: 2.0 });   // 堆上的值，b 拥有它
+let p: &Point = &b;                     // 共享借用
+let q: &mut Point = &mut pt;            // 独占借用
+let r: *const u8 = s.as_ptr();          // 原始指针，只能在 unsafe 中解引用
+let f: fn(i32) -> i32 = double;         // 函数指针（不带捕获）
+let cb: extern "C" fn(i32) -> i32 = callback;   // C 函数指针
+let d: &dyn Display = &pt;              // trait 对象：(数据指针, vtable)
 ```
 
-- **所有类型都按值拷贝**（浅拷贝，和 Go 一样）。没有 move，赋值以后原变量仍然可以用；没有 `Copy` trait，需要深拷贝时调用 `.clone()`
-- **`&T` / `&mut T` 都是 GC 指针**：
-  - 可以随意存放、返回、跨线程传递，没有生命周期
-  - 对局部变量取 `&` 时，由逃逸分析决定变量放在栈上还是堆上（和 Go 一样）
-  - **`&T` 是浅只读**，只禁止"通过这条路径直接写"：
-    - 不能给 `r.field` 赋值，不能通过 `r` 调用 `&mut self` 方法，不能对 `r.field` 取 `&mut`
-    - 通过 `&T` 读到的 `&mut U` 字段，类型会降级成 `&U`
-    - **但拷贝出来的值不受限制**：比如 `let mut c = r.items;`（`items: Vec<i32>`）以后，`c.push(1)` 会改到原来的容器，因为集合是引用语义。spec 和文档里要写明这一点
-  - **不保证别人没有在写**：允许 `&T` 和 `&mut T` 同时指向同一个对象，不做别名检查
-  - **没有内部可变性**（没有 `Cell`、`RefCell`，锁也不带数据，见 1.14 第 5 条）：`&self` 方法不能改标量字段，要改状态的方法收 `&mut self`；共享可变状态就是多个线程持有同一个 `&mut T`（同 Go 共享指针）。集合字段是唯一的例外：上一条说的拷出句柄后的修改会作用到原容器，所以 `&self` 方法也能往集合字段里增删。也就是说，`&self` 只表示"不通过这条路径直接写"，不表示对象不变
-  - **可变的全局状态**：直接写 `static mut X: T = init();`（静态变量的初始值可以是任意代码，在 `main` 之前执行），用和它放在一起的锁保护；要等第一次使用才初始化（代价大或可能失败）时，写成 `static mut X: LazyLock<T> = LazyLock::new(init);`，用 `LazyLock::force_mut(&mut X)` 拿到 `&mut T`（只初始化一次，多线程安全）。运行中才确定、只设一次的值用 `OnceLock`
-- **在堆上分配**：直接写 `&Node { .. }` 或 `&mut Node { .. }`（相当于 Go 的 `&T{}`）。没有 `Box`、`Rc`、`Arc`、`Cell`、`RefCell`、`Pin`，它们在 Rust 里只是为了在没有 GC 的情况下管理所有权。从 Rust 迁移时这样改：
-  - `Box<T>` / `Box<dyn Trait>` → `&mut T` / `&dyn Trait`
-  - `Rc<RefCell<T>>` → `&mut T`
-  - `Arc<Mutex<T>>` → `&mut T`，锁和数据放在一起（`struct S { mu: Mutex, data: T }`，见 1.14 第 5 条）
-- **可空**：没有 null。`Option<&T>` 的 `None` 在内存里就是空指针，不额外占空间
-- **字符串**：
-  - `&str`：不可变的 UTF-8 切片，可以随意保存
-  - `String`：可增长的字符串
-  - 普通字符串字面量的类型是 `&str`；模板字符串的类型总是 `fmt::Arguments`，要 `String` 时显式写 `.to_string()`（见 1.13）
-- **集合**：`Vec<T>`、`String`（以及以后的 `HashMap`、`HashSet`、`VecDeque`、`BTreeMap`）内部是指向堆对象的引用，所以**拷贝以后共享同一个容器**（类似 Go 的 map、Java 的 ArrayList），要独立副本时用 `.clone()`。这样避免了 Go 切片那种"共享底层数组、长度却各自独立"的陷阱
-- **引用上的 `.clone()` 克隆的是被引用的值**（同 Rust）：`x: &T` 或 `x: &mut T` 时 `x.clone()` 调用 `T::clone`，得到一个 `T`；`T` 没有实现 `Clone` 时是编译错误（Rust 里 `&mut T` 不能克隆，`&T` 会得到引用的拷贝并给出警告，navi 两种都报错）。要复制引用本身，直接赋值。引用本身仍然实现 `Clone`，用于泛型约束和 `#[derive(Clone)]` 里的引用字段，拷贝的是引用
-- 不支持 `union`；FFI 用 `#[repr(C)] struct`
+**所有权**
+- 每个值有唯一的所有者（一个变量、一个字段、容器里的一个元素）。赋值、传参、返回把值 **move** 给新的所有者，原来的变量之后不能再用（编译错误：使用了已移动的值）
+- 实现了 `Copy` 的类型按位拷贝，原变量仍可用：基本类型、`&T`、原始指针、函数指针，以及元素都是 `Copy` 的元组和数组；自己的类型用 `#[derive(Clone, Copy)]`（所有字段都是 `Copy`，且没有实现 `Drop`）
+- 需要深拷贝时显式 `.clone()`（`Clone` trait）
+- 部分移动：可以 move 走结构体的某个字段，之后不能再整体使用这个结构体，其余字段仍可用；实现了 `Drop` 的类型不能部分移动
+- 控制流各分支的移动状态取并集（某个分支 move 了，之后就算"可能已移动"，不能用）
+
+**`Drop`**
+- 所有者离开作用域时，值被 drop：先调用它的 `Drop::drop`（如果实现了），再依次 drop 各个字段（按声明顺序）
+- 一个作用域里的变量按声明的**逆序** drop；临时值在所在语句结束时 drop（`let` 的初始化表达式里，被借用后绑定的临时值延长到变量的作用域，同 Rust 2024）
+- 被 move 走的值不再在原处 drop；只在部分分支里 move 的，由编译器生成的 drop 标志决定是否 drop
+- 提前释放用 `std::mem::drop(x)`；不想 drop 用 `std::mem::forget` 或 `ManuallyDrop`
+- 资源（文件、套接字、锁）在 `Drop` 里释放，没有 `defer` 和 `close()`
+
+**借用**
+- `&T`：共享借用，同时可以有多个；`&mut T`：独占借用，存在期间不能有别的借用，也不能通过所有者访问
+- 借用不能比被借用的值活得长；借用存在期间不能 move 或 drop 被借用的值
+- 借用的范围按实际使用推断（NLL：借用在最后一次使用之后结束，不是在作用域结束时）
+- 方法调用自动借用（`v.len()` 是 `Vec::len(&v)`）；`&mut` 的再借用（把 `&mut T` 传给收 `&mut T` 的函数后，原引用还能继续用）；两阶段借用（`v.push(v.len())` 合法）
+- **内部可变性**：通过 `&T` 修改，只能经过 `Cell`、`RefCell`、`Mutex`、`RwLock`、原子类型、`OnceCell`/`OnceLock`（它们都建在 `UnsafeCell` 上）
+
+**生命周期**
+- 引用类型带生命周期：`&'a T`、`&'a mut T`；函数和类型可以有生命周期参数：`fn longest<'a>(x: &'a str, y: &'a str) -> &'a str`、`struct Parser<'a> { src: &'a str }`
+- **省略规则**（同 Rust）：参数里每个省略的生命周期各是一个新参数；只有一个输入生命周期时，输出的省略生命周期就是它；有 `&self` / `&mut self` 时，输出用 `self` 的
+- `'static`：活到程序结束（字符串字面量、`static`、`Box::leak` 的结果）；`'_` 是让编译器推断的匿名生命周期
+- 约束：`T: 'a`（`T` 里的引用都至少活到 `'a`）、`'a: 'b`；隐含约束（`&'a T` 蕴含 `T: 'a`）
+- 方差（协变、逆变、不变）按类型的结构推导，同 Rust（`&'a T` 对 `'a` 和 `T` 协变，`&'a mut T` 对 `T` 不变，`Cell<T>` 对 `T` 不变，函数参数逆变）
+- 高阶约束：`for<'a> Fn(&'a T) -> &'a U`（闭包参数里的引用省略时就是这个意思）
+- `dyn Trait` 和 `impl Trait` 的生命周期：`Box<dyn Trait>` 默认 `+ 'static`，`&'a dyn Trait` 默认 `+ 'a`；返回位置的 `impl Trait` 捕获作用域里的所有生命周期参数（同 Rust 2024）
+
+**堆和共享**
+- `Box<T>`：独占地拥有堆上的值；`Box<dyn Trait>`、`Box<[T]>`、`Box<str>`
+- `Rc<T>`（单线程引用计数）、`Arc<T>`（原子引用计数，可跨线程），`Weak<T>` 打破环；`Rc<RefCell<T>>`、`Arc<Mutex<T>>` 是共享可变状态的常用写法
+- **没有 GC**：环形的 `Rc` 引用会泄漏（同 Rust）
+
+**大小未知的类型**
+- `str`、`[T]`、`dyn Trait` 是动态大小类型，只能放在指针后面（`&str`、`Box<[T]>`、`Arc<dyn Trait>`）
+- 泛型参数默认 `T: Sized`，要接受它们时写 `T: ?Sized`
+
+**字符串和集合**
+- `&str` 借用一段 UTF-8；`String` 拥有自己的缓冲区
+- `Vec<T>`、`String`、`HashMap` 等拥有自己的元素，赋值是 move，`.clone()` 得到独立的副本；`drop` 时释放元素和缓冲区
+- **可空**：没有 null。`Option<&T>`、`Option<Box<T>>` 的 `None` 在内存里就是空指针，不额外占空间
+- `union`（同 Rust）：给 FFI 用，读字段要 `unsafe`
 
 ## 1.4 条目（item）
 
@@ -95,12 +117,16 @@ fn main() -> Result<(), Error> { ... }      // main 也可以返回 Result
 // 常量与全局变量
 const MAX: usize = 1024;
 const TABLE: [u32; 4] = make_table();       // 调用 const fn，在编译期求值
-static mut COUNTER: i64 = 0;                // 可变全局变量，不需要 unsafe（数据竞争由用户负责，同 Go）
+static GREETING: &str = "hello";            // 只读的全局变量：类型必须是 Sync
+static COUNTER: AtomicUsize = AtomicUsize::new(0);   // 可变的全局状态用内部可变性
+static CONFIG: LazyLock<Config> = LazyLock::new(load_config);   // 第一次使用时初始化
+static mut RAW: i64 = 0;                    // 读写要 unsafe（同 Rust）
 
 // 结构体
 struct Point { x: f64, y: f64 }
 struct Meters(f64);                         // 元组结构体
 struct Unit;                                // 单元结构体
+struct Parser<'a> { src: &'a str, pos: usize }   // 带生命周期参数
 
 // 枚举（代数数据类型）
 enum Shape {
@@ -109,6 +135,10 @@ enum Shape {
     Empty,
 }
 enum Color { Red = 1, Green = 2 }           // 显式判别值
+
+// 联合（FFI 用）
+#[repr(C)]
+union IntOrFloat { i: u32, f: f32 }
 
 // 类型别名
 type Result<T> = std::result::Result<T, Error>;
@@ -130,8 +160,9 @@ extern "C" fn callback(x: i32) -> i32 { x }
 ```
 
 - **可见性**：同 Rust，`pub`、`pub(crate)`、`pub(super)`；不写就是对当前模块及其子模块可见
-- `const fn`：只允许纯计算，不能分配 GC 对象、不能做 IO；求值有步数上限
-- `static` 的初始值可以是任意代码（同 Go 的包级变量）：在 `main` 之前、运行时启动之后，在主绿色线程上按依赖顺序执行，所以可以读命令行参数和环境变量、启动线程、等待锁和 channel。编译器能在编译期算出的初始值（字面量、字符串、地址、`const fn` 调用和循环等，不分配、不调用 C、不 panic、只读不会再变的 static）直接成为数据，不运行代码，结果相同（docs/staticdata.md）
+- `const` 和 `static` 的初始值必须能在编译期求出（同 Rust）：字面量、`const fn` 调用、引用别的常量和 static。`const fn` 只允许纯计算：不能分配堆内存、不能做 IO、不能调用非 `const fn`；求值有步数上限。运行时才能算出的全局值用 `LazyLock`（第一次使用时）或 `OnceLock`（运行中设一次）
+- `static` 的类型必须实现 `Sync`；`static mut` 的读写和取引用都要 `unsafe`，由程序员保证没有数据竞争（同 Rust；通常应该用原子类型或 `Mutex` 代替）
+- 常量每次使用都是一份新的值（同 Rust）；`static` 是唯一的一个地址
 
 ## 1.5 impl 与 trait
 
@@ -140,7 +171,7 @@ impl Point {
     pub fn new(x: f64, y: f64) -> Self { Point { x, y } }   // 关联函数
     pub fn len(&self) -> f64 { (self.x * self.x + self.y * self.y).sqrt() }
     pub fn scale(&mut self, k: f64) { self.x *= k; self.y *= k; }
-    pub fn into_tuple(self) -> (f64, f64) { (self.x, self.y) }  // 按值接收 = 拷贝
+    pub fn into_tuple(self) -> (f64, f64) { (self.x, self.y) }  // 拿走 self
 }
 
 pub trait Figure: Debug {                   // 超 trait
@@ -156,17 +187,24 @@ impl Figure for Circle {
     fn area(&self) -> f64 { 3.14159 * self.r * self.r }
 }
 
-impl<T: Display> ToString for T {           // blanket impl
+impl<T: Display + ?Sized> ToString for T {  // blanket impl
     fn to_string(&self) -> String { `${self}`.to_string() }
+}
+
+impl Drop for TempFile {                    // 析构
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
 }
 ```
 
-- 方法调用会自动取引用和自动解引用（`p.len()` 对 `Point`、`&Point`、`&mut Point` 都能用）；调用 `&mut self` 方法时，接收者必须是 `let mut` 绑定或者 `&mut` 引用
+- 方法的接收者：`self`、`&self`、`&mut self`、`self: Box<Self>`、`self: Rc<Self>`、`self: Arc<Self>`、`self: Pin<&mut Self>`（同 Rust）；方法调用自动取引用和自动解引用
 - 固有 impl（`impl Point`）只能写在定义这个类型的 crate 里
-- trait impl 遵守孤儿规则（同 Rust 的 RFC 2451）：trait 是本 crate 定义的；或者按 self 类型、trait 的类型参数的顺序，至少有一个本地类型（本 crate 的 struct、enum，`&` / `&mut` 本地类型，`dyn` 本地 trait），并且在第一个本地类型之前不出现没被别的类型包住的类型参数（`T`、`&T` 不行，`Vec<T>` 可以）。所以 `impl<T> ForeignTrait<Local> for T` 不允许，`impl<T> ForeignTrait<T> for Local` 和 `impl<T> ForeignTrait<Local> for Vec<T>` 允许
-- **impl 不允许重叠**；不支持特化、负 impl、auto trait
-- **trait 对象**：`&dyn Trait`。navi 没有 `Sized`，所以规则和 Rust 稍有不同：任何 trait 都能做成 `dyn`，但只有"可经 dyn 调用"的方法进入 vtable——接收者是 `&self` / `&mut self`、没有自己的类型参数、参数和返回值里不出现 `Self`。其余方法（如 `Iterator::map`）不能通过 `dyn` 调用，效果等同 Rust 给它们加了 `where Self: Sized`。`dyn` 类型必须写出 trait 的全部关联类型（`dyn Iterator<Item = u8>`）
-- **没有 `Drop`**，资源释放用 `defer`（见 1.8）
+- trait impl 遵守孤儿规则（同 Rust 的 RFC 2451）：trait 是本 crate 定义的；或者按 self 类型、trait 的类型参数的顺序，至少有一个本地类型（本 crate 的 struct、enum，`&` / `&mut` / `Box` 包住的本地类型，`dyn` 本地 trait），并且在第一个本地类型之前不出现没被别的类型包住的类型参数
+- **impl 不允许重叠**；不支持特化
+- **`Drop`**：不能直接调用 `x.drop()`（用 `std::mem::drop(x)`）；实现了 `Drop` 的类型不能是 `Copy`；泛型类型的 `Drop` 不能比类型本身多出约束（同 Rust）
+- **auto trait**（同 Rust）：`Send`（可以把所有权交给别的线程）、`Sync`（`&T` 可以给别的线程）、`Unpin`（可以从 `Pin` 里移出）按类型的字段自动推导；原始指针、`Rc`、`Cell` 等让包含它们的类型不实现相应的 trait。手动声明：`unsafe impl Send for T {}`；负 impl `impl !Send for T {}` 只有 std 能写
+- **`Copy` 和 `Clone`**：`Copy` 是标记 trait（要求同时实现 `Clone`），只能给所有字段都是 `Copy` 的类型实现
+- **trait 对象**：`dyn Trait`，只有"可做成 dyn"的 trait 才能用（同 Rust 的 dyn compatibility）：方法没有自己的类型参数、接收者是 `&self`/`&mut self`/`Box<Self>` 等、不按值使用 `Self`，或者标了 `where Self: Sized`（这样的方法不能经 dyn 调用）
+- trait 里可以写 `async fn` 和返回 `impl Trait` 的方法（同 Rust 1.75）
 
 ## 1.6 泛型
 
@@ -175,28 +213,22 @@ fn largest<T: PartialOrd>(xs: &[T]) -> &T { ... }
 fn print_all<I>(it: I) where I: Iterator, I::Item: Display { ... }
 struct Stack<T> { items: Vec<T> }
 impl<T: Clone> Stack<T> { fn peek(&self) -> Option<T> { ... } }
-enum Tree<K: Ord, V> { Leaf, Node(&Tree<K, V>, K, V, &Tree<K, V>) }
+enum Tree<K: Ord, V> { Leaf, Node(Box<Tree<K, V>>, K, V, Box<Tree<K, V>>) }
+fn first_word<'a>(s: &'a str) -> &'a str { ... }
+fn apply<F>(f: F) where F: for<'a> Fn(&'a str) -> &'a str { ... }
 
-fn evens(v: &[i32]) -> impl Iterator<Item = i32> { ... }   // 返回位置的 impl Trait
-fn sum(it: impl Iterator<Item = i32>) -> i32 { ... }       // 参数位置的 impl Trait
-trait Shape { fn parts(&self) -> impl Iterator<Item = i32>; }  // trait 方法返回 impl Trait
+fn evens(v: &[i32]) -> impl Iterator<Item = i32> + '_ { ... }   // 返回位置的 impl Trait
+fn sum(it: impl Iterator<Item = i32>) -> i32 { ... }             // 参数位置的 impl Trait
 
 let v = parse::<i64>("42");                 // turbofish
 let n = <T as Figure>::SIDES;               // 完全限定路径
 ```
 
 - 泛型函数体**在定义处只检查一次**，只能使用约束里 trait 提供的方法和运算符；报错位置就在写错的地方
-- 自举前支持：trait 约束、`where`、`+` 组合约束、默认方法、关联类型和关联常量、blanket impl、`impl Trait`、带自己类型参数的方法（如 `Iterator::map<B>`）、默认类型参数（`trait PartialEq<Rhs = Self>`，有默认值的参数必须排在最后，同 Rust）
-- const 泛型（M9 起，只有 navi）：`struct Matrix<const R: usize, const C: usize>`、`fn sum<const N: usize>(xs: [i32; N])`、`impl<T, const N: usize> From<[T; N]> for Vec<T>`。参数的类型是整数、`bool` 或 `char`；实参是字面量、`{ 常量表达式 }` 或别的 const 参数，也可以从数组类型推断；函数体里 `N` 是值，`[x; N]` 可用。关联常量也可以做数组长度：`[u8; T::N]`、`[u8; Self::LEN]`（`T` 的约束里声明了 `N` 的 trait；`T` 确定后取 impl 里的值）。还不支持含参数的常量表达式（如 `[T; N + 1]`）
-- trait 方法可以返回 `impl Trait`（M9 起，只有 navi；同 Rust 1.75）：每个 impl 的方法决定实际类型（可以写自己的 `impl Trait`，也可以写具体类型），经泛型调用时按 Self 找到那个 impl。`impl Trait` 必须是整个返回类型，trait 里的这种方法不能有默认方法体
-- 不做：GAT、高阶 trait bound（`for<'a>`）、特化
-- **闭包用 `Fn` / `FnMut` 约束**（同 Rust，没有 `FnOnce`）：`fn map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> Map<Self, F>`。`Fn(A, B) -> C` 是 `Fn<(A, B), Output = C>` 的写法
-  - 传给这种类型参数的闭包有自己的类型，泛型按闭包各生成一份代码，闭包调用可以内联（docs/mono.md）
-  - 闭包和函数指针都实现这两个 trait。修改了捕获变量（赋值、取 `&mut`、调用 `&mut self` 方法）的闭包只实现 `FnMut`：通过 `&` 调用时它捕获的变量读出来是 `&`，同 1.3 的降级规则。所以调用 `FnMut` 的值要用可变的位置（`let mut f`、`&mut F`）
-  - 没有 `FnOnce`：没有 move，调用闭包不会拿走任何东西；Rust 写 `FnOnce` 的地方写 `FnMut`
-  - 要擦除具体闭包时用 `&dyn Fn(A) -> B` 或 `&mut dyn FnMut(A) -> B`
-  - `fn(A) -> B` 也可以装带捕获的闭包，这是过渡做法：以后它只是函数指针（docs/mono.md）
-- 泛型全量单态化：每组具体类型实参各生成一份代码（同 Rust；docs/mono.md）
+- 支持：trait 约束、生命周期参数和约束、`where`、`+` 组合约束、`?Sized`、默认方法、关联类型和关联常量、blanket impl、`impl Trait`（参数、返回、trait 方法的返回）、带自己类型参数的方法、默认类型参数、const 泛型（`struct Matrix<const R: usize, const C: usize>`，参数类型是整数、`bool` 或 `char`；还不支持含参数的常量表达式，如 `[T; N + 1]`）、高阶约束 `for<'a>`
+- 以后再做：泛型关联类型（GAT）、特化
+- **闭包和 `Fn` trait**（同 Rust）：`Fn`、`FnMut`、`FnOnce`。只读捕获变量的闭包实现 `Fn`，修改捕获变量的实现 `FnMut`，把捕获的值 move 走（比如返回它、传给收所有权的函数）的只实现 `FnOnce`；要擦除具体闭包时用 `&dyn Fn(A) -> B`、`Box<dyn FnMut(A) -> B>`；`fn(A) -> B` 是函数指针，只能装不带捕获的函数和闭包
+- 泛型全量单态化：每组具体类型实参各生成一份代码（同 Rust；docs/mono.md）。生命周期不参与单态化
 
 ## 1.7 表达式
 
@@ -205,7 +237,7 @@ let n = <T as Figure>::SIDES;               // 完全限定路径
 ```rust
 // 字面量与构造
 Point { x: 1.0, y }                         // 字段简写
-Point { x: 0.0, ..origin }                  // 结构体更新语法
+Point { x: 0.0, ..origin }                  // 结构体更新语法（origin 中没写出的字段被 move 或拷贝过来）
 Shape::Rect(1.0, 2.0)
 [1, 2, 3]   [0u8; 256]   (a, b)   ()
 `(${p.x}, ${p.y})`                          // 模板字符串，类型是 fmt::Arguments（见 1.13）
@@ -219,6 +251,7 @@ x as u64
 a..b  a..=b  ..b  a..  ..                   // 区间
 x = y   x += 1   x -= 1   x *= 2   x /= 2   x %= 3   x &= m   x |= m   x ^= m   x <<= 1   x >>= 1
 f()?                                        // 错误传播
+fut.await                                   // 等待 Future（只能在 async 里，见 1.11）
 
 // 访问
 p.x   t.0   v[i]   s[1..3]   obj.method(a)   Type::assoc(a)   crate::path::func()
@@ -230,27 +263,33 @@ let w = loop { if done() { break 42; } };
 'outer: for i in 0..10 { for j in 0..10 { if j == i { continue 'outer; } } }
 while n > 0 { n -= 1; }
 for (i, x) in v.iter().enumerate() { ... }
-for x in &mut v { *x += 1; }                // 得到指向元素的 &mut（GC 支持内部指针）
+for x in &mut v { *x += 1; }                // 独占借用每个元素
+for s in names { ... }                      // 拿走 names 的每个元素（names 被 move）
 if let Some(x) = opt { ... } else { ... }
 while let Some(x) = stack.pop() { ... }
 let Some(x) = opt else { return; };         // let-else
 if let Some(x) = a && let Ok(y) = f(x) && y > 0 { ... }   // let 链（同 Rust 2024），while 里也可以用
 
-// 闭包（按引用捕获，被捕获的变量会逃逸到堆上，同 Go；没有 move 关键字）
+// 闭包
 let add = |a: i32, b: i32| -> i32 { a + b };
 let inc = |x| x + 1;
+let print_it = || println(`${s}`);          // 借用 s
+let push_it = || v.push(1);                 // 独占借用 v（闭包是 FnMut）
+let owned = move || consume(s);             // move 进闭包（FnOnce）
+
+// 异步
+let f = async { fetch(url).await };         // async 块，类型实现 Future
+let g = async move { use_it(s).await };     // move 捕获
 
 // unsafe
 let b = unsafe { *raw_ptr };
 ```
 
-- **循环变量每次迭代都是新的一份**（同 Go 1.22 之后）：闭包按引用捕获，`for i in 0..n { thread::spawn(|| work(i)); }` 里每个闭包拿到的是各自那一轮的 `i`
+- **闭包的捕获**（同 Rust 2021）：按使用方式捕获每个用到的路径（`a.b.c` 而不是整个 `a`）：只读的共享借用、修改的独占借用、被 move 走的按值捕获；写了 `move` 时一律按值捕获（`Copy` 的拷贝）。传给别的线程的闭包通常要 `move`（`thread::spawn` 要求 `F: 'static + Send`）
 - `?` 用于 `Result<T, E>` 和 `Option<T>`，错误值通过 `From` trait 自动转换（同 Rust）
-- 运算符重载通过 `std::ops` 里的 trait：`Add Sub Mul Div Rem Neg Not BitAnd BitOr BitXor Shl Shr` 和对应的 `*Assign`、`Index IndexMut`；比较用 `std::cmp` 的 `PartialEq PartialOrd`
-- `==` 比较的是值（通过 `PartialEq`）；比较是不是同一个对象用 `std::ptr::eq(a, b)`
-- **`Deref` / `DerefMut`**（同 Rust）：
-  - 方法调用时，沿 `Deref` 链自动解引用，所以 `String` 可以直接调用 `str` 的方法，`Vec<T>` 可以直接调用切片的方法
-  - 解引用强制转换：期望 `&str` 的地方可以传 `&String`，期望 `&[T]` 的地方可以传 `&Vec<T>`
+- 运算符重载通过 `std::ops` 里的 trait：`Add Sub Mul Div Rem Neg Not BitAnd BitOr BitXor Shl Shr` 和对应的 `*Assign`、`Index IndexMut`；比较用 `std::cmp` 的 `PartialEq PartialOrd`。二元运算符的 trait 按值收参数（同 Rust），非 `Copy` 的操作数会被 move
+- `==` 比较的是值（通过 `PartialEq`）；比较地址用 `std::ptr::eq(a, b)`
+- **`Deref` / `DerefMut`**（同 Rust）：方法调用时沿 `Deref` 链自动解引用；解引用强制转换（期望 `&str` 的地方可以传 `&String`，期望 `&[T]` 的地方可以传 `&Vec<T>`、`&Box<[T]>`）
 - 没有 `++` / `--`，没有三元运算符
 
 ## 1.8 语句与绑定
@@ -258,18 +297,18 @@ let b = unsafe { *raw_ptr };
 ```rust
 let x = 5;                  // 不可变绑定
 let mut y: i64 = 0;         // 可变绑定
-let (a, b) = pair;          // 解构
+let (a, b) = pair;          // 解构（pair 的非 Copy 部分被 move 进 a、b）
 let x = x * 2;              // 允许遮蔽（shadowing）
 (a, b) = (b, a);            // 解构赋值（同 Rust）：元组、数组/切片、结构体、元组结构体，可以嵌套，可以用 _ 和 ..
 P { x, y: v[i], .. } = p;   // 目标可以是变量、字段、下标、*p；先求右边，再从左到右赋值
-defer file.close();         // 所在的块结束时执行（按 LIFO 顺序；panic 时也会执行）
-defer { log("exit"); }
+let _guard = lock.lock().unwrap();   // 在作用域结束时 drop（这里是解锁）
+let _ = f();                // _ 不绑定：f() 的结果在这条语句结束时就 drop
 ```
 
 - 语句以 `;` 结束；`if`、`match`、`loop`、`for`、`while` 和块作为语句时可以不写分号
-- `defer` 绑定在**块**上（同 Swift、Zig；Go 的绑定在函数上）：在它所在的块结束时执行，离开块的所有方式都算——走到块尾、`return`、`break`、`continue`、`?`、panic 展开。块包括函数体、`{ .. }`、`if`/`else` 和 `match` 的分支、循环体
-- 同一个块里的 `defer` 按 LIFO 顺序执行，离开多层块时先执行内层的；循环体里的 `defer` 在每一轮结束时执行，不会在函数里累积
-- `defer expr.method(args)` 的接收者和参数**在执行 `defer` 语句时就求值**，块结束时才调用（同 Go）；`defer { .. }` 块里的代码则全部推迟到那时才执行
+- 给变量重新赋值时，旧值先被 drop
+- 变量在声明它的块结束时 drop（逆序，见 1.3）；`let _x = ...` 绑定，`let _ = ...` 不绑定（立即 drop）
+- 使用前必须初始化（`let x; if c { x = 1 } else { x = 2 }` 合法）
 
 ## 1.9 模式匹配
 
@@ -286,18 +325,19 @@ match p {
     Point { x: 0.0, y } => ...,             // 结构体模式，字段简写
     Point { x, .. } => ...,                 // 忽略其余字段
 }
-match e {
-    Shape::Circle { r } => ...,
+match &shape {                              // 匹配引用：绑定是引用（match ergonomics）
+    Shape::Circle { r } => ...,             // r: &f64
     Shape::Rect(w, h) => ...,
     Shape::Empty => ...,
 }
 match t { (0, _) => ..., (x, y) => ... }
 match s { [] => ..., [first, .., last] => ..., [x] => ... }   // 切片模式
-match opt_ref { Some(&Point { x, .. }) => ..., None => ... }
+match opt { Some(ref name) => ..., None => ... }   // ref：借用而不 move
 match name { "admin" => ..., _ => ... }     // 字符串字面量模式
 ```
 
 - `match` 必须穷尽，编译器做穷尽性检查；前面的分支已经覆盖的分支给出警告 `unreachable pattern`（不影响编译，同 Rust）。有守卫的分支不算覆盖；或模式只要有一个分支可达就不警告。std 里的警告不显示；命中构建缓存时照样再打印一遍
+- **绑定方式**（同 Rust 2021）：按值匹配时，绑定 move 或拷贝被匹配的部分（被 move 的部分在原值里不能再用）；匹配引用时，绑定自动变成引用（`&` 或 `&mut`，match ergonomics）；`ref`、`ref mut` 显式借用
 - 模式可以用在 `let`、函数参数、`if let`、`while let`、`let-else`、`for` 里
 - 没有 `matches!`，判断"是否匹配"用 `if let` 或 `match`
 
@@ -387,48 +427,80 @@ pub use crate::parser::Ast;                 // 重新导出
   - 后端按函数并行
   - M9 加上 crate 内以函数为粒度的增量缓存
 
-## 1.11 并发
 
-API 照着 Rust std，底层是绿色线程（G-M-P 调度）：
+## 1.11 并发与异步
+
+**线程**（同 Rust，OS 线程）：
 
 ```rust
-use std::thread;
-use std::sync::mpmc::{channel, sync_channel};
+use std::{sync::{mpsc, Arc, Mutex}, thread};
 
-let h = thread::spawn(|| heavy(42));        // 启动绿色线程，h: JoinHandle<i32>
-let r = h.join().unwrap();                  // 等它结束并拿到返回值
+let h = thread::spawn(move || heavy(42));   // 一个 OS 线程，h: JoinHandle<i32>
+let r = h.join().unwrap();                  // 等它结束并拿到返回值（它 panic 时是 Err）
 
-let (tx, rx) = sync_channel::<i32>(16);     // 有界 channel；sync_channel(0) 是无缓冲的
-let (tx2, rx2) = channel::<String>();       // 无界 channel
-thread::spawn(|| { tx.send(1).unwrap(); tx.close(); });   // 闭包直接捕获，不需要 move
-let v: Result<i32, RecvError> = rx.recv();  // 阻塞；channel 关闭且取空后返回 Err
-for v in rx.iter() { ... }                  // 一直接收到 channel 关闭为止
+let counter = Arc::new(Mutex::new(0));
+let c = Arc::clone(&counter);
+thread::spawn(move || { *c.lock().unwrap() += 1; });   // guard drop 时解锁
 
-select {
-    v = rx.recv()  => println(`got ${v:?}`),   // v: Result<T, RecvError>
-    tx2.send(s)    => {},
-    w = rx3.recv() if !paused => {},        // 守卫：条件为假时这个分支不参加
-    default        => {},                   // 可选；有 default 就不阻塞
+let (tx, rx) = mpsc::channel::<String>();   // 无界；mpsc::sync_channel(n) 有界
+let tx2 = tx.clone();
+thread::spawn(move || tx2.send("hi".to_string()).unwrap());
+drop(tx);                                   // 所有 Sender 都 drop 后，接收端收完就结束
+for msg in rx { println(msg); }
+
+thread::scope(|s| {                         // 作用域线程：可以借用外面的局部变量
+    s.spawn(|| sum(&data[..half]));
+    s.spawn(|| sum(&data[half..]));
+});
+```
+
+- `thread::spawn` 要求闭包 `F: FnOnce() -> T + Send + 'static`、`T: Send + 'static`；`thread::scope` 的线程可以借用作用域外的变量，作用域结束前全部 join
+- **数据竞争在编译期排除**：跨线程共享要 `Sync`（`&T` 给别的线程），转移所有权要 `Send`。`Rc`、`Cell`、`RefCell`、原始指针不是 `Send`/`Sync`，跨线程用 `Arc`、`Mutex`、`RwLock`、原子类型
+- 同步原语（同 Rust）：`Mutex<T>`、`RwLock<T>`（`lock()` 返回 guard，guard drop 时解锁；持有锁的线程 panic 后锁被"毒化"，`lock()` 返回 `Err`）、`Condvar`、`Barrier`、`Once`、`OnceLock`、`LazyLock`、`atomic`、`mpsc`（`Sender` 可以 `clone`，`Receiver` 只有一个；所有 `Sender` drop 后 channel 关闭）
+- **线程里的 panic 只结束这个线程**：`join()` 返回 `Err`；主线程 panic 时进程以退出码 101 结束（同 Rust）
+- 没有绿色线程、没有调度器、没有 `select` 关键字
+
+**异步**（同 Rust 的 `async`/`.await`）：
+
+```rust
+use std::{future::Future, task, time::Duration, net::aio::TcpListener};
+
+async fn handle(mut s: TcpStream) -> std::io::Result<()> {
+    let mut buf = [0u8; 1024];
+    let n = s.read(&mut buf).await?;
+    s.write_all(&buf[..n]).await
+}
+
+fn main() -> std::io::Result<()> {
+    task::block_on(async {                  // 在 std 的执行器上运行一个 Future
+        let l = TcpListener::bind("127.0.0.1:8080").await?;
+        loop {
+            let (s, _) = l.accept().await?;
+            task::spawn(handle(s));         // 并发运行，不等它结束
+        }
+    })
 }
 ```
 
-- **分支守卫**（写法同 `match` 的守卫）：`if 条件` 为假的分支本次不参加选择，相当于 Go 里把通道设成 `nil`、tokio `select!` 的前置条件。所有守卫先按顺序求值，再求各分支的通道和要发送的值（被关掉的分支也照常求值，只是不选）；所有分支都被关掉又没有 `default` 时一直阻塞
-
-- **为什么用 `mpmc` 而不是 Rust 常用的 `mpsc`**：Rust 的 `Receiver` 只能有一个，靠的是它不能被拷贝；navi 的值都能拷贝，所以 Receiver 天然可以被多个线程共享，`mpmc`（Rust std 里也有这个模块）的语义正好对得上
-- **显式 `close()`**：Rust 靠"所有 `Sender` 都被 drop"来关闭 channel，navi 没有 Drop，所以加一个 `Sender::close()`。这是相对 Rust std 的少数新增 API 之一
-- `Sender` / `Receiver` / `JoinHandle` 都是引用语义
-- `select` 是 navi 新增的关键字（Rust std 没有对应的东西）
-- 没有 `Send` / `Sync`：不做 auto trait，数据竞争由用户负责（同 Go）
-- **线程里的 panic 只结束这个线程**（同 Rust，M9 起）：`join()` 返回 `Err(PanicPayload)`。早先的版本里它会结束整个进程（同 Go）
-- 定时器是通道（同 Go）：`std::time::after(d)` 到时收到一个时刻，`tick(d)` 和 `Ticker` 每隔 d 一个，放进 `select` 做超时：`t = std::time::after(Duration::from_secs(1)).recv() => ...`
-- 不提供 `async` / `await`
+- `async fn f() -> T` 的类型是 `fn f() -> impl Future<Output = T>`；`async { .. }`、`async move { .. }` 块是 Future；`.await` 只能写在 `async` 函数和块里，等待一个 `IntoFuture`
+- Future 是惰性的：不被 poll 就不运行；编译器把 `async` 的函数体变换成状态机，跨 `.await` 存活的局部变量放在状态机里，状态机的地址在被 poll 之后不能变（`Pin`）
+- `std::future`：`Future`、`IntoFuture`、`ready`、`pending`、`poll_fn`；`std::task`：`Context`、`Poll`、`Waker`、`RawWaker`、`Wake`；`std::pin`：`Pin`、`pin!` 的函数版本 `pin::pin`
+- **std 带一个最小的执行器**（和 Rust 不同：Rust 的 std 不带，靠 tokio 这样的库）：
+  - `task::block_on(fut)`：在当前线程上运行 fut 直到完成，返回它的结果；第一次调用时启动执行器
+  - `task::spawn(fut)`：在执行器的工作线程上并发运行（`fut: Future + Send + 'static`），返回 `JoinHandle`（它本身也是 Future）；`task::spawn_blocking(f)` 把阻塞的调用放到单独的线程池
+  - 多线程的工作窃取调度，工作线程数默认是 CPU 数（`NAVI_WORKERS` 可改）；反应器用 epoll（Linux）、kqueue（macOS）、IOCP（Windows）
+  - 异步 IO 在 `std::net::aio`（`TcpListener`、`TcpStream`、`UdpSocket`）、`std::time::aio`（`sleep`、`timeout`、`interval`），同步的阻塞 API（`std::net`、`std::io`、`std::fs`）照样有
+  - 组合：`future::join(a, b)`、`future::select(a, b)`（先完成的那个，另一个被 drop）
+- `async` 的 trait 方法：trait 里可以写 `async fn`（同 Rust 1.75）
 
 ## 1.12 错误处理与 panic
 
 - 可恢复的错误用 `Result<T, E>` 和 `?`；`Option<T>` 也可以用 `?`
-- ``panic(`bad value ${x}`)``：类型是 `!`，展开当前线程的栈并依次执行 `defer`；没有被捕获就打印栈回溯并结束进程
-- 捕获 panic 用 Rust 的 `std::panic::catch_unwind(f)`（相当于 Go 的 recover）：返回 `Result<R, PanicPayload>`，`f` 里的 `defer` 在返回 `Err` 之前都已执行；`resume_unwind(payload)` 重新抛出
-- 数组越界、除以零、debug 构建下的整数溢出、`unwrap()` 失败，都会 panic
+- ``panic(`bad value ${x}`)``：类型是 `!`。默认**展开**当前线程的栈（同 Rust）：逐帧 drop 各帧里活着的值；没有被捕获就打印消息和栈回溯，结束这个线程（主线程时结束进程，退出码 101）
+- 捕获 panic 用 `std::panic::catch_unwind(f)`（`f: FnOnce() -> R + UnwindSafe`）：返回 `Result<R, PanicPayload>`；`resume_unwind(payload)` 重新抛出
+- **`panic = "abort"`**：在 navi.toml 的 `[profile]` 里写 `panic = "abort"`，panic 时打印消息后直接结束进程，不展开、不 drop（同 Rust）；代码更小
+- drop 过程中再次 panic 时进程中止（同 Rust）；panic 不能穿过 `extern "C"` 函数的边界，到那里进程中止
+- 数组越界、除以零、整数溢出、`unwrap()` 失败、`RefCell` 的重复可变借用，都会 panic
 
 ## 1.13 模板字符串（字符串插值，JS 写法）
 
@@ -449,19 +521,12 @@ let e = `价格 \${price}，反引号 \``;        // 转义
 - 编译器在编译期把模板展开成对 `fmt::Formatter` 的直接调用，运行时不再解析格式
 - 标签模板（JS 的 `` tag`...` ``）只有 `` quote`...` ``（`std::macros::quote`，写派生宏时生成代码用，见 docs/derive.md）：模板的文字是代码，`${x}` 插入 `x` 的代码（`std::macros::ToCode`），不能带格式说明；编译器检查模板的括号是否配对
 
-**模板字符串的类型总是 `fmt::Arguments`**，不随上下文变化（相当于 Rust 的 `format_args!`）：
-- `fmt::Arguments` 实现了 `Display`，是一个**惰性格式化对象**：`${}` 里的表达式在创建时就求值，值按 navi 的规则拷贝进去，但要等写入时才格式化
-- 打印、断言、panic 这类函数的参数是 `impl Display`，所以 ``println(`x=${x}`)`` 和 ``f.write_fmt(`...`)`` 都直接写到输出，不会先构造中间的 `String`
-- **要 `String` 时显式转换**：``let s = `...`.to_string();``（相当于 Rust 的 `format!`）。没有隐式转换，期望 `String` 的地方写模板字符串是类型错误。和 Rust 一样，除了解引用（`Deref` 强制转换）以外的操作都是显式的
-- 因为是惰性的，集合这类引用语义的值在创建之后、写出之前的修改会体现在结果里：
-  ```rust
-  let mut v = Vec::from([1]);
-  let a = `v = ${v:?}`;      // 拷贝的是 v 这个句柄，不是内容
-  v.push(2);
-  println(a);                // v = [1, 2]
-  let s = a.to_string();     // 在这一刻格式化，之后 v 再变 s 也不变
-  ```
-  需要固定下当时的内容就立即 `.to_string()`
+
+**模板字符串的类型总是 `fmt::Arguments<'a>`**，不随上下文变化（相当于 Rust 的 `format_args!`）：
+- 它是一个**惰性格式化对象**：`${}` 里的表达式在创建时就求值，`Arguments` **借用**这些值（不 move 也不拷贝），写入时才格式化。所以它活不过被借用的值，借用期间这些值也不能被修改（借用检查保证）
+- `fmt::Arguments` 实现了 `Display`。打印、断言、panic 这类函数的参数是 `impl Display`，所以 ``println(`x=${x}`)`` 和 ``f.write_fmt(`...`)`` 都直接写到输出，不会先构造中间的 `String`
+- **要 `String` 时显式转换**：``let s = `...`.to_string();``（相当于 Rust 的 `format!`）。没有隐式转换，期望 `String` 的地方写模板字符串是类型错误
+- 临时值的生命周期按 Rust 2024 的规则：``let a = `${f()}`;`` 里 `f()` 的结果被延长到 `a` 的作用域
 
 **每种格式说明对应一个 trait**，给自己的类型实现对应的 trait 就能用在插值里（同 Rust）：
 
@@ -515,117 +580,76 @@ let s: String = p.to_string();
 - Debug 辅助：`debug_struct`、`debug_tuple`、`debug_list`、`debug_set`、`debug_map`
 - `fmt::Result` 就是 `Result<(), fmt::Error>`，可以用 `?`
 
-## 1.14 标准库：向 Rust std 看齐，并结合 GC 调整
+## 1.14 标准库：照搬 Rust std
 
-没有单独的 `core`，只有一个 `std` crate。runtime 也在 std 里面，是私有模块 `std::rt`（见 [docs/plan.md](../docs/plan.md) 第 4 节），所以不存在 std 和 runtime 互相依赖的问题。
+没有单独的 `core` 和 `alloc`，只有一个 `std` crate（`core`、`alloc` 里的东西都在 `std` 的同名路径下）。没有运行时：程序从系统的入口启动，`main` 之前只设置命令行参数和 panic 的处理。
 
-**设计规则**（这一版和以后补全标准库时都按这个来）：
+**设计规则**：
 
-1. **默认照搬 Rust std**：模块路径、类型名、trait 名、方法名、参数顺序和返回类型都和 Rust 一样，比如 `Option::ok_or`、`Vec::extend_from_slice`、`str::split_whitespace`、`HashMap::entry`。Rust 文档里查得到的东西，在 navi 里写法相同
-2. **签名里的生命周期全部去掉**：`fn iter(&self) -> Iter<'_, T>` 变成 `fn iter(&self) -> Iter<T>`
-3. **闭包参数**：`F: FnMut(T) -> U` 变成 `fn(T) -> U`
-4. **只因为没有 GC 才存在的东西不提供**：
-   - 所有权和借用相关：`Box`、`Rc`、`Arc`、`Weak`（Rust 版）、`Cell`、`RefCell`、`Cow`、`Pin`、`ManuallyDrop`、`mem::drop`
-   - auto trait：`Copy`、`Send`、`Sync`
-5. **依赖 Drop 的 API 改成显式写法**：
-   - 需要释放的资源（文件、socket 等）提供 `close()`，配合 `defer` 使用
-   - 锁同 Go 的：`Mutex`、`RwLock` 不带数据，也不返回 guard，`lock()` / `unlock()` 由调用者配对（通常用 `defer`）；被保护的数据放在锁旁边（通常在同一个结构体里）。通过 `&self` 修改内部状态（Rust 的内部可变性）没有对应写法：需要改状态的方法收 `&mut self`，共享时多个线程持有同一个 `&mut T`（同 Go 共享指针）
-   - channel 加 `close()`
-6. **消费 `self` 的方法保留名字**（如 `into_iter`、`into_bytes`），因为没有 move，语义变成"拷贝或共享"；和 `Box` 有关的方法（如 `into_boxed_slice`）不提供
-7. **宏改成函数**：
-   - `println!` 系列 → `std::io::{print, println, eprint, eprintln}`
-   - `panic!` → `std::panic::panic`
-   - `assert!` 系列 → `std::panic::{assert, assert_eq, assert_ne}`
-   - `include_str!`、`include_bytes!` → `std::{include_str, include_bytes}`（编译器认识的 std 函数：参数必须是字符串字面量，路径相对于调用所在的文件；调用编译成文件内容的常量，被包含的文件计入缓存键）
-   - 以上都在 prelude 里；`format!` 就是模板字符串本身
-8. **GC 语言特有的功能**放在新模块 `std::gc`，比如 `gc::collect()`、弱引用 `gc::Weak<T>`、finalizer。这一版不做
-   - 元编程用派生（`#[derive(...)]`，见 docs/derive.md），没有运行时反射；序列化照搬 serde（`std::serde`），`std::json`、`std::csv` 建在它上面
-9. **每一处和 Rust 不同的地方**，都在 `spec/std-diff.md` 里列出来
-10. **约束的写法同 Rust std 的习惯**：一个类型参数只有一个约束时写在参数上（`fn max<T: Ord>`、`I: IntoIterator<Item = T>`）；有参数带多个约束（`T: Hash + Eq`），或约束里用到同一条目的另一个类型参数（`A: PartialEq<B>`）时，这个函数或 impl 的约束全部写到 `where` 里，和签名写在同一行：`pub fn assert_eq<A, B>(left: A, right: B) where A: PartialEq<B> + Debug, B: Debug {`
-
-**这一版只实现语言和测试离不开的子集**，用的都是 Rust 的路径：
-
-| 模块 | 内容 | 依赖它的语言特性 |
-|---|---|---|
-| `std::option` / `std::result` | `Option<T>`、`Result<T, E>` 及常用方法 | `?`、`let-else` |
-| `std::str` / `std::string` | `str` 的基本方法、`String` | 字符串字面量、模板字符串 |
-| `std::vec` / `std::slice` | `Vec<T>`、切片方法 | `for`、切片、`Deref` |
-| `std::fmt` | 格式化 trait、`Formatter`、`Arguments`、`fmt::Write` | 模板字符串、`#[derive(Debug)]` |
-| `std::iter` | `Iterator`、`IntoIterator`、`Peekable` 和常用适配器 | `for` 循环 |
-| `std::ops` / `std::cmp` | 运算符 trait、`Deref` / `DerefMut`、`Range*`、比较 trait | 运算符、区间、解引用 |
-| `std::clone` / `std::default` / `std::hash` / `std::convert` | `Clone`、`Default`、`Hash` / `Hasher`、`From` / `Into` / `TryFrom` / `AsRef` | `derive`、`?` 的错误转换 |
-| `std::mem` / `std::ptr` | `size_of`、`swap`、`replace`、`take`；`ptr::eq` 和原始指针方法 | unsafe |
-| `std::thread` | `spawn`、`JoinHandle` | 并发 |
-| `std::sync::mpmc` | `channel`、`sync_channel`、`Sender`、`Receiver` | `select` |
-| `std::io`（仅打印） | `print`、`println`、`eprint`、`eprintln` | 测试输出 |
-| `std::panic` | `panic`、`assert`、`assert_eq`、`assert_ne`、`Location` | 断言 |
-| `std::intrinsics` | 编译器内建函数（见 1.16） | runtime |
-| `std::prelude` | 同 Rust 的 prelude，加上上面的打印和断言函数 | 自动导入 |
-
-- 这一版不做：`std::collections`（`HashMap` 等）、`fs`、`io` 的读写、`env`、`process`、`path`、`net`、`time`、`sync` 里除 mpmc 以外的部分。这些到自举之前单独做计划
-- ``println(`x = ${x}`)``：参数类型是 `impl Display`，所以 `println("hi")` 也可以
-- `panic`、`assert` 系列带 `#[track_caller]` 属性，编译器会自动传入调用者的文件和行号
-- runtime 的汇编写在单独的 `*_arm64.s` / `*_amd64.s` 文件里，由 navi 内置的汇编器处理；navi 代码里用 `#[asm] fn name(..);`（没有函数体）声明（同 Go）
+1. **照搬 Rust std**：模块路径、类型名、trait 名、方法名、参数顺序、返回类型、生命周期都和 Rust 一样，比如 `Option::ok_or`、`Vec::extend_from_slice`、`str::split_whitespace`、`HashMap::entry`、`Mutex::lock`。Rust 文档里查得到的东西，在 navi 里写法相同
+2. **宏改成函数**：
+   - `println!` 系列 → `std::io::{print, println, eprint, eprintln}`（参数是 `impl Display`，所以 `println("hi")` 也可以）
+   - `panic!` → `std::panic::panic`；`assert!` 系列 → `std::panic::{assert, assert_msg, assert_eq, assert_ne}`；`todo!`、`unimplemented!`、`unreachable!` → 同名函数
+   - `format!` → 模板字符串加 `.to_string()`；`format_args!` → 模板字符串本身；`write!` → `w.write_fmt(`...`)`
+   - `vec![..]` → `Vec::from([..])`；`include_str!`、`include_bytes!` → `std::{include_str, include_bytes}`（编译器认识的 std 函数：参数必须是字符串字面量，路径相对于调用所在的文件；调用编译成文件内容的常量，被包含的文件计入缓存键）；`pin!` → `std::pin::pin`
+   - 以上都在 prelude 里
+   - `panic`、`assert` 系列带 `#[track_caller]`，编译器自动传入调用位置
+3. **比 Rust std 多的**：最小的异步执行器（见 1.11）；Go 标准库那样的模块：`std::http`、`std::tls`、`std::json`、`std::regex`、`std::log`、`std::cli`、`std::csv`、`std::compress`、`std::crypto`、`std::base64`/`hex`、`std::chrono`、`std::rand`、`std::url`、`std::serde`（照常用的 Rust crate 的 API，见 std-diff.md 第 10 节）
+4. **元编程**用派生（`#[derive(...)]`，见 docs/derive.md）和属性宏（docs/macros.md），没有运行时反射；序列化照搬 serde（`std::serde`），`std::json`、`std::csv` 建在它上面
+5. **每一处和 Rust 不同的地方**，都在 `spec/std-diff.md` 里列出来
+6. **约束的写法同 Rust std 的习惯**：一个类型参数只有一个约束时写在参数上（`fn max<T: Ord>`、`I: IntoIterator<Item = T>`）；有参数带多个约束（`T: Hash + Eq`），或约束里用到同一条目的另一个类型参数（`A: PartialEq<B>`）时，这个函数或 impl 的约束全部写到 `where` 里
+- 分配：`std::alloc`（`GlobalAlloc`、`Layout`），默认用系统的 `malloc`/`free`（Windows 是 `HeapAlloc`），`#[global_allocator]` 可以换（同 Rust）；分配失败时调用 `handle_alloc_error`（中止）
+- 编译器内建函数在 `std::intrinsics`，只有 std 能用
 
 ## 1.15 属性
 
 | 属性 | 作用 |
 |---|---|
-| `#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]` | 编译器内置的派生（同 Rust）；`Serialize`、`Deserialize`（`std::serde`）、`FromAttrs`（`std::macros`）和用户的派生宏要先 `use` |
-| `#[derive_macro(Name, attrs = [ns, ...])]` | 把库 crate 里的一个 `pub fn(&std::macros::TypeInfo) -> Result<Code, Error>` 定义成派生宏 `Name`，`attrs` 是它接受的字段和类型属性（docs/derive.md）；结构体、枚举、变体、字段上编译器不认识的属性必须有某个派生接受，否则报错 |
-| `#[test]`、`#[bench]` | 只有 `navi test` / `navi bench` 才会编译；`navi test` 运行测试时设置环境变量 `NAVI` 为 navi 自身的路径（同 Cargo 的 `CARGO`），测试可以用它编译程序 |
-| `#[should_panic]`、`#[should_panic(expected = "...")]` | 测试必须 panic（同 Rust），给了 `expected` 时 panic 信息必须包含它 |
-| `#[ignore]`、`#[ignore = "原因"]` | 测试默认不运行，打印 `ignored 名字`（有原因时跟在后面），汇总里计数（同 Rust）；`navi test -- --ignored` 只运行被忽略的，`-- --include-ignored` 全部运行 |
+| `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]` | 编译器内置的派生（同 Rust）；`Serialize`、`Deserialize`（`std::serde`）、`FromAttrs`（`std::macros`）和用户的派生宏要先 `use` |
+| `#[derive_macro(Name, attrs = [ns, ...])]` | 把库 crate 里的一个 `pub fn(&std::macros::TypeInfo) -> Result<Code, Error>` 定义成派生宏 `Name`（docs/derive.md） |
+| `#[test]`、`#[bench]` | 只有 `navi test` / `navi bench` 才会编译；`navi test` 运行测试时设置环境变量 `NAVI` 为 navi 自身的路径（同 Cargo 的 `CARGO`） |
+| `#[should_panic]`、`#[should_panic(expected = "...")]` | 测试必须 panic（同 Rust） |
+| `#[ignore]`、`#[ignore = "原因"]` | 测试默认不运行（同 Rust）；`navi test -- --ignored` 只运行被忽略的，`-- --include-ignored` 全部运行 |
 | `#[cfg(...)]`、`#![cfg(...)]` | 条件编译 |
 | `#[inline]`、`#[inline(never)]`、`#[cold]` | 内联提示 |
 | `#[track_caller]` | 隐式传入调用位置 |
-| `#[path = "文件"]`（写在 `mod 名字;` 上） | 模块的文件（同 Rust）：写在文件顶层时相对于这个文件所在的目录，写在内联模块里时相对于那个模块的目录；指向的文件当作 mod.navi（它声明的模块在它旁边）。`$OUT_DIR/` 开头是包的构建脚本（`build.navi`，docs/packages.md）输出目录里的文件 |
-| `#[caller_args]` | 和 `#[track_caller]` 一起用：传入的调用位置还带着调用处参数的原文（`Location::args()`，连续的空白算一个空格；从导出数据读入、没有源码的 crate 里的调用为空）。只对直接按路径调用（`f(...)`、`Type::f(...)`）生效，经函数指针调用时为空。`assert` 用它打印 `assertion failed: 条件`（同 Rust 的 `assert!`） |
-| `#[repr(C)]`、`#[repr(u8)]` | 内存布局 |
+| `#[caller_args]` | 和 `#[track_caller]` 一起用：调用位置还带着调用处参数的原文（`Location::args()`）；`assert` 用它打印 `assertion failed: 条件` |
+| `#[path = "文件"]`（写在 `mod 名字;` 上） | 模块的文件（同 Rust）；`$OUT_DIR/` 开头是包的构建脚本输出目录里的文件 |
+| `#[repr(C)]`、`#[repr(u8)]`、`#[repr(transparent)]` | 内存布局 |
+| `#[global_allocator]` | 写在实现了 `GlobalAlloc` 的 static 上，替换全局分配器（同 Rust） |
 | `#[link(name = "...", kind = "...")]` | `extern` 块的函数来自哪个动态库（见 1.16） |
-| `#[export_name = "..."]`、`#[asm]` | FFI 和 runtime 用 |
-| `#[intrinsic]` | 声明由编译器实现的函数（没有函数体），只有 std 能用 |
+| `#[export_name = "..."]`、`#[no_mangle]` | 导出的符号名 |
 | `#[link_name = "..."]` | `extern "C"` 函数在链接时使用的符号名（同 Rust） |
-| `#[nonblocking]` | 标在 `extern "C"` 块或其中的函数上：调用时不按"阻塞"处理（见 1.16） |
-| `#[deprecated]`、`#[allow(...)]`、`#[must_use]` | 诊断 |
+| `#[intrinsic]` | 声明由编译器实现的函数（没有函数体），只有 std 能用 |
+| `#[deprecated]`、`#[allow(...)]`、`#[warn(...)]`、`#[deny(...)]`、`#[must_use]` | 诊断 |
 
 ## 1.16 unsafe 与 FFI
 
-- `unsafe fn`、`unsafe { }`、`unsafe impl`
-- 原始指针 `*const T` / `*mut T`：解引用、指针运算（`p.add(n)`）、和整数互相转换都要在 `unsafe` 里
-- `extern "C"` 的函数按各平台的 C ABI 调用；传给 C 的参数只能是基本类型、原始指针和 `#[repr(C)]` 结构体
+- `unsafe fn`、`unsafe { }`、`unsafe impl`、`unsafe trait`（同 Rust）；`unsafe fn` 的函数体里调用别的 unsafe 操作也要写 `unsafe { }`（同 Rust 2024）
+- unsafe 操作：解引用原始指针、调用 unsafe 函数、读写 `static mut`、读 `union` 的字段、实现 unsafe trait
+- 原始指针 `*const T` / `*mut T`：方法同 Rust（`add`、`offset`、`read`、`write`、`copy_to`、`as_ref`……）；`std::ptr`、`std::mem`（`MaybeUninit`、`ManuallyDrop`、`transmute`、`size_of`、`align_of`）
+- `extern "C"` 的函数按各平台的 C ABI 调用；传给 C 的参数只能是基本类型、原始指针、`#[repr(C)]` 结构体和联合、`Option<&T>`、`Option<extern "C" fn>`
 - **只链接动态库，不链接外来的目标代码**（静态库、C 编译器产出的目标文件都不支持，`kind = "static"` 报错）。所以 navi 不需要 C 编译器和系统链接器，自研链接器从任何平台生成任何平台的可执行文件（同 Go 不用 cgo 时）：
   - `extern` 块不写 `#[link]` 时，函数来自系统的 C 库：macOS 的 libSystem，Linux 的 libc、libm、libpthread，Windows 首字母大写的来自 kernel32.dll、其余来自 ucrtbase.dll
-  - `#[link(name = "z")]`（`kind` 默认 `"dylib"`）：链接器只记下"这个块的函数来自这个库"，生成导入，不需要库文件本身（同 Go 的 `cgo_import_dynamic`、Rust 的 `kind = "raw-dylib"`）。名字到文件：macOS 是 `/usr/lib/libz.dylib`，Linux 是 `libz.so`，Windows 是 `z.dll`；`name` 里写了路径、`.so` 或 `.dll` 时原样使用（Linux 上没装开发包时要写带版本的 `"libz.so.1"`，macOS 上可以写 `"@rpath/libfoo.dylib"`）
+  - `#[link(name = "z")]`（`kind` 默认 `"dylib"`）：链接器只记下"这个块的函数来自这个库"，生成导入，不需要库文件本身（同 Rust 的 `kind = "raw-dylib"`）。名字到文件：macOS 是 `/usr/lib/libz.dylib`，Linux 是 `libz.so`，Windows 是 `z.dll`；`name` 里写了路径、`.so` 或 `.dll` 时原样使用
   - `#[link(name = "CoreFoundation", kind = "framework")]`：macOS 的 framework
-  - `name = "c"` 就是系统的 C 库
   - `--linker cc` 改用系统链接器时，这些库作为 `-l`、`-framework` 传给它
-- `extern "C" fn` 函数指针类型（见 1.3）用于 C 回调；navi 的 `fn(A) -> B` 带着闭包环境，不能直接传给 C
-- **C 函数可能阻塞或运行很久**（读写、等待、长时间计算），所以对 `extern "C"` 块里声明的函数，每次直接调用期间，当前绿色线程都算作"阻塞"（同 Go 的 cgo 调用进入系统调用状态）：
-  - GC 不等它返回；其他线程照常分配和收集
-  - 代价是每次调用多几纳秒
-  - 确定很快返回的函数（如 `labs`、`memcpy`）可以给函数或整个 `extern` 块标 `#[nonblocking]`，省掉这几纳秒；标错（实际会阻塞）的后果是阻塞期间 GC 等它
-  - 经 `extern "C" fn` 指针的调用也按阻塞处理
-- 按阻塞处理的 C 调用在所在系统线程的调度栈上运行（同 Go 的 cgo 调用切到 g0 栈），栈空间是系统线程的；标了 `#[nonblocking]` 的直接在绿色线程的栈上运行，可用的栈空间至少 32KB
-- 某个系统线程上的 C 调用阻塞超过约 20 微秒、又有别的绿色线程等着运行时，runtime 的监控线程会另起一个系统线程接手（同 Go 的 sysmon），所以 `NAVI_MAXPROCS=1` 时阻塞的 C 调用也不会卡住其他线程
-- **C 回调 navi**：navi 写的 `extern "C" fn`（有函数体）可以传给 C 当回调（它的值是一个按 C ABI 调用的入口）：
-  - 参数和结果只能是数字、`bool`、`char` 和指针，参数要全部能放进寄存器（arm64 整数和浮点各 8 个；x86-64 System V 整数 6 个、浮点 8 个；Windows 共 4 个）
-  - 回调在该系统线程专用的回调绿色线程上运行，有自己可增长的栈；发起 C 调用的绿色线程在回调期间保持阻塞，它的栈不动
-  - 回调里可以分配、触发 GC、再调用 C（C 还可以再回调），也可以等待锁和 channel（等待时这个系统线程睡眠，同 Go 回调期间锁定线程）
-  - 只有按阻塞处理的 C 调用里才能回调：`#[nonblocking]` 的 C 函数回调 navi 时进程会 abort（同 Go 的 `#cgo nocallback`）；不是 navi 启动的系统线程也不能回调
-  - 回调里的 panic 不能穿过 C 的栈帧
-- runtime 专用的编译器内建函数放在 `std::intrinsics`（如 `type_desc::<T>()`、`gc_write_barrier`），只有 std 内部（包括 `std::rt`）能用
+- C 函数在当前线程上直接调用（没有运行时，不切换栈）；C 可以回调 navi 写的 `extern "C" fn`，回调里能做任何事；panic 不能穿过 C 的栈帧，到那里进程中止
+- 调用 C 函数时，传给它的指针所指的值由程序员保证在 C 使用期间有效（同 Rust）
 
 ## 1.17 和 Rust 的差异汇总
 
-| 删掉 | 新增 | 改变 |
+语义（所有权、借用、生命周期、trait、泛型、async、unsafe）同 Rust。不同的只有：
+
+| 方面 | Rust | navi |
 |---|---|---|
-| 生命周期、借用检查、move 语义 | `defer` | `&T` / `&mut T` 变成 GC 指针，可以随意保存 |
-| `Copy`、`Drop`、`Send`、`Sync`、`Box`、`Rc`、`Arc`、`Cell`、`RefCell`、`Cow`、`Pin` | `select`；channel 的 `close()` | 集合类型是引用语义 |
-| `async` / `await`、`FnOnce` | 模板字符串 `` `${x}` `` | 修改了捕获变量的闭包只是 `FnMut`，由 `&` 的降级规则决定 |
-| 宏（`macro_rules!`、函数式和属性过程宏、`println!` 等；只有派生宏） | `static mut` 不需要 `unsafe` | 打印、断言、panic 都是普通函数 |
-| GAT、HRTB、特化、`union` | `#[asm]` 加 `.s` 文件 | `thread::spawn` 启动的是绿色线程 |
-| | `std::gc`（以后） | 锁、文件等资源要显式释放 |
+| 宏 | `macro_rules!`、函数式/属性/派生过程宏、`println!` 等 | 没有 `macro_rules!` 和函数式宏；有派生宏和属性宏；打印、断言、panic 是普通函数（1.14） |
+| 格式化 | `format!("{x}")` | 模板字符串 `` `${x}` ``（1.13） |
+| 构建模式 | debug / release | 只有一种；整数溢出总是检查（1.2） |
+| 链接 | 静态库、目标文件、动态库 | 只链接动态库，自己的链接器（1.16） |
+| std | 不带执行器；没有 http 等 | 带最小的异步执行器和异步 IO（1.11）；Go 标准库那样的模块（1.14） |
+| crate | `core`、`alloc`、`std` | 只有 `std` |
+| 编译器特性 | GAT、特化（不稳定） | GAT 以后再做；不做特化 |
 
 ## 1.18 完整示例
 
@@ -633,29 +657,31 @@ let s: String = p.to_string();
 // src/main.navi
 mod lexer;
 
-use std::thread;
-use std::sync::mpmc::sync_channel;
+use std::{sync::mpsc, thread};
 use crate::lexer::{lex, Token};
 
 fn main() {
-    let src = "let x = 42 + y1";
-    let (tx, rx) = sync_channel::<Vec<Token>>(1);
-    thread::spawn(|| { tx.send(lex(src)).unwrap(); });
+    let src = "let x = 42 + y1".to_string();
+    let (tx, rx) = mpsc::sync_channel::<Vec<Token>>(1);
+    thread::spawn(move || {
+        tx.send(lex(&src)).unwrap();
+    });
 
     let tokens = rx.recv().unwrap();
-    let mut idents = Vec::new();
-    for t in tokens.iter() {
-        if let Token::Ident(name) = t {
-            idents.push(name.clone());
-        }
-    }
+    let idents: Vec<&str> = tokens
+        .iter()
+        .filter_map(|t| match t {
+            Token::Ident(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
     println(`${tokens.len()} tokens, identifiers: ${idents:?}`);
 }
 ```
 
 ```rust
 // src/lexer.navi
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Token { Ident(String), Num(i64), Sym(char) }
 
 pub fn lex(src: &str) -> Vec<Token> {
@@ -691,6 +717,6 @@ pub fn lex(src: &str) -> Vec<Token> {
 mod tests {
     use super::*;
     #[test]
-    fn lex_num() { assert_eq(lex("42").len(), 1); }
+    fn lex_num() { assert_eq(lex("42"), Vec::from([Token::Num(42)])); }
 }
 ```
