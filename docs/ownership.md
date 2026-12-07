@@ -116,4 +116,14 @@
   - 已完成（2026-12-07），按上面的做法。区域就是一种类型 `K_REGION`（同 const 实参的 `K_CONST`）：泛型的区域实参放在 `args` 的最前面，引用、`dyn`、`impl Trait` 的放在 `ret`；生命周期参数的 Def 由类型检查建（`Generics.lifetimes`），代换按 Def 换区域。`Env.regions` 是 lowering 的模式（`RM_NONE` 是类型检查和旧语义的，不产生区域；`RM_FRESH`/`RM_OUTPUT`/`RM_STATIC`/`RM_ERROR`/`RM_BOUND` 是省略时怎么办），`Env.binders` 是外面的 `for<>`（函数指针类型、约束和谓词的 trait 各是一层，`Fn(&T)` 里省略的也绑在这一层）。省略得到的匿名参数按 rustc 借用检查的显示叫 `'1`、`'2`（impl 的和方法的接着编号）。tools/test.sh 现在也检查 `// sig:`（tests/types/sigs 原来就写着，没有查）。
   - 还没做：`impl Trait` 捕获哪些区域（Rust 2024 捕获所有的，阶段 C/F 定）；`dyn` 对象生命周期默认规则里 `Box<dyn T + 'a>` 以外按结构体约束推的那条；`Self: Trait<'a>` 的带区域版本（`self_trait_ref` 只给类型检查用的）。
 - **B4 trait**：`Copy`、`Clone`、`Drop`、`Sized`（`?Sized`）、`Send`、`Sync`、`Unpin` 成为语言项；auto trait 按字段推导，`unsafe impl`、负 impl；`#[derive(Copy)]` 和它的合法性（字段都 `Copy`、没有 `Drop`）；`Drop` 的限制；闭包实现 `Fn`/`FnMut`/`FnOnce` 中的哪些由捕获方式推断。
+  - 做法（和 B5 的 std2 一起做，先有 trait 才能测）：
+    1. `lib/std2`：`marker::{Sized, Copy, Send, Sync, Unpin, PhantomData, PhantomPinned}`、`clone::Clone`、`ops::{Drop, FnOnce, FnMut, Fn}` 和运算符 trait、`option`、`result`、`cmp`，签名同 Rust；`Send`、`Sync` 是 `unsafe trait`，`Copy: Clone`，`Fn: FnMut: FnOnce`，`Output` 在 `FnOnce` 里。这些成为语言项（按 std 里的路径，旧 std 没有，旧语义不受影响）。
+    2. `Sized`：每个类型参数和关联类型有隐含的 `Sized` 约束，写了 `?Sized` 的没有；trait 的 `Self` 没有。`str`、切片、`dyn` 不是 `Sized`，结构体看最后一个字段。`Sized` 不能手写 impl。
+    3. `Copy`：内建的是数、`bool`、`char`、`!`、`&T`、原始指针、函数指针和函数项、元素都 `Copy` 的元组和数组；结构体和枚举要写 `impl Copy`（或 `#[derive(Copy)]`），检查每个字段都 `Copy`、没有 `Drop`。所有权语义里 `Clone` 的内建 impl 跟 Rust 一样（`&mut T` 不是 `Clone`）。
+    4. auto trait（`Send`、`Sync`、`Unpin`）：没有手写的 impl 时按字段推（`&T: Send` 要 `T: Sync`，`&mut T: Send` 要 `T: Send`，原始指针不 `Send`/`Sync`，`dyn` 看有没有写这个约束）；递归的类型按 rustc 的做法当作成立（共归纳）。`unsafe impl Send for X {}` 和 `impl !Send for X {}` 覆盖推导；负 impl 只能用于 auto trait，不能有条目，同一类型的正负 impl 冲突报错。
+    5. `Drop`：只能为结构体和枚举实现，impl 的泛型参数必须和类型的一样（不能只为 `S<i32>` 实现）；和 `Copy` 互斥；不能直接调用 `drop` 方法（"explicit use of destructor method"，用 `std::mem::drop`）。
+    6. 闭包：按函数体里怎么用捕获的变量推出实现 `Fn`、`FnMut`、`FnOnce` 中的哪些（移出非 `Copy` 的捕获只有 `FnOnce`，改了捕获的到 `FnMut`，否则三个都是），同 rustc 的 upvar 分析；`move` 只改捕获方式不改种类。
+  - 已完成（2026-12-07），按上面的做法（第 6 条按 rustc 的 upvar 分析简化：闭包体检查完后看有没有把捕获的非 `Copy` 变量或它的字段按值用掉，`move` 闭包提到的非 `Copy` 捕获都算；还不知道类型的按 `Copy` 算，剩下的由阶段 C 的借用检查报）。`K_CLOSURE` 的 `int` 为 1 表示只实现 `FnOnce`。语言项按 std 里的路径找（`marker::Sized` 等，旧 std 没有，所以旧语义不变）。`Sized` 的隐含约束加在 `Generics.preds` 里。
+  - 还没做：闭包按捕获推 `Copy`/`Clone`/auto trait（类型里还没有捕获的类型：现在闭包不是 `Copy`/`Clone`，auto trait 都算有）；局部变量和参数必须 `Sized` 的检查；派生的 `Clone` 在所有权语义里要改写（现在拆开 `*self` 的副本，阶段 C 会报移出借用）。
 - **B5 测试和最小的 std2**：`lib/std2` 先只有前端测试需要的部分（`Option`、`Result`、`Copy`/`Clone`/`Drop`/`Send`/`Sync`/`Sized`、`Fn` 系列、运算符 trait）；`tests/own/` 放新语义的语法、名字和类型检查的对错用例（`navi types-dump`，同 tests/types）。
+  - 已完成（2026-12-07）：`lib/std2` 有 `marker`、`clone`、`cmp`、`mem`、`ops`、`option`、`result`、`prelude`（`-d checkstd` 检查无错）；tests/own/{resolve,types}/{ok,sigs,err}。

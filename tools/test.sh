@@ -158,8 +158,8 @@ if [ "$(echo "$bo" | grep -c ' ns/iter ')" = 3 ] \
 else
 	echo "FAIL navi bench tests/harness"; echo "$bo"; fail=1
 fi
-# std and the compiler stay formatted (navi fmt, as nightly rustfmt).
-for d in lib/std compiler; do
+# std, std2 and the compiler stay formatted (navi fmt, as nightly rustfmt).
+for d in lib/std lib/std2 compiler; do
 	if "$navi" fmt --check $d > "$tmp/stdfmt.out" 2>&1; then echo "ok   navi fmt --check $d"; else echo "FAIL navi fmt --check $d"; head -20 "$tmp/stdfmt.out"; fail=1; fi
 done
 # std's per-type integer, float and atomic code (num.navi, num/ext.navi,

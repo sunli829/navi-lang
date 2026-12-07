@@ -1025,7 +1025,7 @@ impl FnCtx {
                 let mut ret: Option<&Type> = None;
                 for b in bounds.iter() {
                     let n = self.lang_name(b.trait_def());
-                    if n != "Fn" && n != "FnMut" {
+                    if n != "Fn" && n != "FnMut" && n != "FnOnce" {
                         continue;
                     }
                     if b.args.len() == 1 && params.is_none() {
@@ -1697,7 +1697,238 @@ impl FnCtx {
             None => (0, 0),
         };
         let key = (line as i32) * 4096 + col as i32;
-        self.ctx().closure(owner, id, key, sig, args, writes)
+        let once = owner.krate.ownership && self.moves_captures(id, body);
+        self.ctx().closure(owner, id, key, sig, args, writes, once)
+    }
+
+    // Whether closure id (body) moves out of what it captures: a variable
+    // from outside it (or a field of one) used by value whose type is not
+    // Copy (rustc's upvar analysis, simplified: a value not yet known is
+    // taken as Copy; the borrow checker sees the rest).
+    fn moves_captures(&mut self, id: u32, body: &Expr) -> bool {
+        let mut inside: HashMap<u32, bool> = HashMap::new();
+        inside.insert(id, true);
+        crate::syntax::walk::inspect_expr(body, |v: crate::syntax::walk::Visit| -> bool {
+            if let crate::syntax::walk::Visit::Expr(x) = v {
+                match &x.kind {
+                    ExprKind::Closure { .. } | ExprKind::Async { .. } => {
+                        inside.insert(x.id, true);
+                    }
+                    _ => {}
+                }
+            }
+            true
+        });
+        self.consumes(body, &inside)
+    }
+
+    // Whether x, used by value, moves a capture (and so does anything in
+    // it).
+    fn consumes(&mut self, x: &Expr, inside: &HashMap<u32, bool>) -> bool {
+        match &x.kind {
+            ExprKind::Path(_) | ExprKind::Field { .. } => {
+                if self.captured_place(x, inside) {
+                    return !self.is_copy_expr(x);
+                }
+                if let ExprKind::Field { x: base, .. } = &x.kind {
+                    return self.uses(*base, inside);
+                }
+                false
+            }
+            ExprKind::Paren { x: inner, .. } => self.consumes(*inner, inside),
+            // A borrow, a comparison, a place read through *: no move.
+            ExprKind::Ref { x: inner, .. } => self.uses(*inner, inside),
+            ExprKind::Unary { op, x: inner, .. } => {
+                if *op == crate::syntax::token::STAR {
+                    self.uses(*inner, inside)
+                } else {
+                    self.consumes(*inner, inside)
+                }
+            }
+            ExprKind::Binary { op, x: a, y: b, .. } => {
+                if crate::syntax::token::is_comparison(*op) {
+                    self.uses(*a, inside) || self.uses(*b, inside)
+                } else {
+                    self.consumes(*a, inside) || self.consumes(*b, inside)
+                }
+            }
+            ExprKind::Assign { x: a, y: b, .. } => {
+                self.uses(*a, inside) || self.consumes(*b, inside)
+            }
+            ExprKind::MethodCall { recv, args, .. } => {
+                // By value when not borrowed for the call (no autoref, no
+                // deref).
+                let by_value = match self.body.adjust.get(&recv.id) {
+                    Some(a) => a.autoref == 0 && a.derefs == 0,
+                    None => true,
+                };
+                let r = if by_value {
+                    self.consumes(*recv, inside)
+                } else {
+                    self.uses(*recv, inside)
+                };
+                r || self.consumes_all(args, inside)
+            }
+            ExprKind::Call { fun, args, .. } => {
+                self.consumes(*fun, inside) || self.consumes_all(args, inside)
+            }
+            ExprKind::Tuple { elems, .. } | ExprKind::Array { elems, .. } => {
+                self.consumes_all(elems, inside)
+            }
+            ExprKind::StructLit { fields, base, .. } => {
+                for f in fields.iter() {
+                    if self.consumes(f.value, inside) {
+                        return true;
+                    }
+                }
+                match base {
+                    Some(b) => self.consumes(*b, inside),
+                    None => false,
+                }
+            }
+            ExprKind::Cast { x: inner, .. } => self.consumes(*inner, inside),
+            ExprKind::Return { value: Some(v), .. } | ExprKind::Break { value: Some(v), .. } => {
+                self.consumes(*v, inside)
+            }
+            ExprKind::Block(b) => {
+                for s in b.stmts.iter() {
+                    let m = match *s {
+                        Stmt::Let(l) => match l.init {
+                            // (let _ = x does not move.)
+                            Some(i) => match &l.pat.kind {
+                                ast::PatKind::Wild(_) => self.uses(i, inside),
+                                _ => self.consumes(i, inside),
+                            },
+                            None => false,
+                        },
+                        Stmt::Expr { x, .. } => self.consumes(*x, inside),
+                        _ => false,
+                    };
+                    if m {
+                        return true;
+                    }
+                }
+                match b.tail {
+                    Some(t) => self.consumes(t, inside),
+                    None => false,
+                }
+            }
+            ExprKind::If {
+                cond, then, els, ..
+            } => {
+                self.uses(*cond, inside)
+                    || self.consumes(*then, inside)
+                    || match els {
+                        Some(e) => self.consumes(*e, inside),
+                        None => false,
+                    }
+            }
+            ExprKind::Match { x: scrut, arms, .. } => {
+                if self.uses(*scrut, inside) {
+                    return true;
+                }
+                for a in arms.iter() {
+                    if self.consumes(a.body, inside) {
+                        return true;
+                    }
+                }
+                false
+            }
+            // A move closure or async block takes its captures by value.
+            ExprKind::Closure { is_move, body, .. } | ExprKind::Async { is_move, body, .. } => {
+                if *is_move {
+                    self.mentions_capture(*body, inside)
+                } else {
+                    self.consumes(*body, inside)
+                }
+            }
+            _ => self.uses(x, inside),
+        }
+    }
+
+    fn consumes_all(&mut self, xs: &Vec<&Expr>, inside: &HashMap<u32, bool>) -> bool {
+        for e in xs.iter() {
+            if self.consumes(*e, inside) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether x, not used by value itself, moves a capture inside it.
+    fn uses(&mut self, x: &Expr, inside: &HashMap<u32, bool>) -> bool {
+        match &x.kind {
+            ExprKind::Path(_) => false,
+            ExprKind::Field { x: base, .. } | ExprKind::Paren { x: base, .. } => {
+                self.uses(*base, inside)
+            }
+            ExprKind::Index { x: base, index, .. } => {
+                self.uses(*base, inside) || self.consumes(*index, inside)
+            }
+            ExprKind::Lit { .. } | ExprKind::Template { .. } => false,
+            ExprKind::Let { x: init, .. } => self.uses(*init, inside),
+            ExprKind::Loop { body, .. } => self.consumes(*body, inside),
+            ExprKind::While { cond, body, .. } => {
+                self.uses(*cond, inside) || self.consumes(*body, inside)
+            }
+            ExprKind::For { iter, body, .. } => {
+                self.consumes(*iter, inside) || self.consumes(*body, inside)
+            }
+            _ => self.consumes(x, inside),
+        }
+    }
+
+    // Whether x is a captured variable, or a field of one.
+    fn captured_place(&self, x: &Expr, inside: &HashMap<u32, bool>) -> bool {
+        match &x.kind {
+            ExprKind::Path(p) => match self.info.res.paths.get(&p.id) {
+                Some(r) if r.kind == resolve::RES_LOCAL => {
+                    !inside.contains_key(&r.local.unwrap().fn_node.id())
+                }
+                _ => false,
+            },
+            ExprKind::Field { x: base, .. } | ExprKind::Paren { x: base, .. } => {
+                self.captured_place(*base, inside)
+            }
+            _ => false,
+        }
+    }
+
+    // Whether x's type is Copy (a type not yet known taken as Copy).
+    fn is_copy_expr(&mut self, x: &Expr) -> bool {
+        let t = match self.body.types.get(&x.id) {
+            Some(t) => self.inf.shallow(*t),
+            None => return true,
+        };
+        if t.kind == K_INFER || t.kind == K_ERROR {
+            return true;
+        }
+        let copy = match self.lang("Copy") {
+            Some(c) => c,
+            None => return true,
+        };
+        let tr = trait_ref(copy, Some(t), Vec::new());
+        self.holds(tr) != SEL_NO
+    }
+
+    // Whether a move closure's body names a variable captured from outside
+    // (it then takes it by value) that is not Copy.
+    fn mentions_capture(&mut self, body: &Expr, inside: &HashMap<u32, bool>) -> bool {
+        let mut paths: Vec<&Expr> = Vec::new();
+        crate::syntax::walk::inspect_expr(body, |v: crate::syntax::walk::Visit| -> bool {
+            if let crate::syntax::walk::Visit::Expr(x) = v {
+                if let ExprKind::Path(_) = &x.kind {
+                    paths.push(x);
+                }
+            }
+            true
+        });
+        for p in paths.iter() {
+            if self.captured_place(*p, inside) && !self.is_copy_expr(*p) {
+                return true;
+            }
+        }
+        false
     }
 
     // Whether closure id (body) uses a variable from outside it.
@@ -1853,7 +2084,7 @@ impl FnCtx {
                 continue;
             }
             let n = self.lang_name(o.tr.trait_def());
-            if (n != "Fn" && n != "FnMut") || o.tr.args.len() != 1 {
+            if (n != "Fn" && n != "FnMut" && n != "FnOnce") || o.tr.args.len() != 1 {
                 continue;
             }
             let a = self.inf.shallow(o.tr.args[0]);

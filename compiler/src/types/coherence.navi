@@ -28,6 +28,9 @@ impl Collector {
             Some(t) => t,
             None => return,
         };
+        if d.krate.ownership {
+            self.check_lang_impl(d, ii, itr);
+        }
         let tm = param_map(Some(ti.generics), &itr.args);
         // The self type implements the trait's supertraits (trait A: Display
         // promises Display of every type implementing A), under the impl's
@@ -102,6 +105,150 @@ impl Collector {
                 self.errorf(item.file, item.pos, `method ${name} has an incompatible signature for trait ${ti.def.name}: expected ${want}, found ${got}`.to_string());
             }
         }
+    }
+
+    // The rules of impls of the language's traits (ownership semantics,
+    // docs/ownership.md B4): negative impls only of auto traits, none of
+    // Sized, Copy only for a struct or enum whose fields are Copy and that
+    // has no Drop, Drop only for a struct or enum as declared.
+    fn check_lang_impl(&mut self, d: &mut Def, ii: &mut ImplInfo, itr: &TraitRef) {
+        let name = self.lang_name(itr.trait_def());
+        let n = name.as_str();
+        let decl = impl_decl(d);
+        if ii.negative {
+            if n != "Send" && n != "Sync" && n != "Unpin" {
+                self.errorf(
+                    d.file,
+                    d.pos,
+                    "negative impls are only allowed for auto traits (Send, Sync, Unpin)"
+                        .to_string(),
+                );
+            }
+            if decl.is_unsafe {
+                self.errorf(d.file, d.pos, "negative impls cannot be unsafe".to_string());
+            }
+            if ii.items.len() > 0 {
+                self.errorf(
+                    d.file,
+                    d.pos,
+                    "negative impls cannot have items".to_string(),
+                );
+            }
+            return;
+        }
+        let st = ii.self_ty;
+        match n {
+            "Sized" => {
+                self.errorf(
+                    d.file,
+                    d.pos,
+                    "explicit impls of the Sized trait are not permitted".to_string(),
+                );
+            }
+            "Copy" => {
+                if st.kind != K_ADT {
+                    self.errorf(
+                        d.file,
+                        d.pos,
+                        `the trait Copy cannot be implemented for ${st}`.to_string(),
+                    );
+                    return;
+                }
+                if self.has_drop(st.d()) {
+                    self.errorf(d.file, d.pos, `the trait Copy cannot be implemented for ${st}: it has a destructor (impl Drop)`.to_string());
+                    return;
+                }
+                let ai = self.adt(st.d());
+                let m = param_map(Some(ai.generics), &st.args);
+                let mut fields: Vec<&Field> = Vec::new();
+                for f in ai.fields.iter() {
+                    fields.push(*f);
+                }
+                for v in ai.variants.iter() {
+                    for f in v.fields.iter() {
+                        fields.push(*f);
+                    }
+                }
+                let fc = self.new_fn_ctx(d);
+                for f in fields.iter() {
+                    let ft = subst(self.ctx(), f.ty, &m, None);
+                    let tr = trait_ref(itr.trait_def(), Some(ft), Vec::new());
+                    if fc.holds(tr) == SEL_NO {
+                        self.errorf(d.file, d.pos, `the trait Copy cannot be implemented for ${st}: field ${f.name} of type ${ft} is not Copy`.to_string());
+                    } else {
+                        fc.require(tr, d.pos);
+                    }
+                }
+                fc.solve_pending(true);
+            }
+            "Drop" => {
+                if st.kind != K_ADT {
+                    self.errorf(
+                        d.file,
+                        d.pos,
+                        "the trait Drop can only be implemented for structs and enums".to_string(),
+                    );
+                    return;
+                }
+                // impl<T> Drop for S<T>: the arguments are the impl's own
+                // parameters, each once (no Drop of S<i32> alone).
+                let mut seen: HashMap<u32, bool> = HashMap::new();
+                let mut ok = st.args.len() == ii.generics.params.len();
+                for a in st.args.iter() {
+                    if a.kind != K_PARAM || seen.contains_key(&a.id) {
+                        ok = false;
+                    }
+                    seen.insert(a.id, true);
+                }
+                if !ok {
+                    self.errorf(d.file, d.pos, `Drop impls cannot be specialized: implement Drop for ${st.d().name} over all its parameters, as declared`.to_string());
+                    return;
+                }
+                // Its bounds are the type's (none added).
+                let ai = self.adt(st.d());
+                let mut to_adt: ParamMap = HashMap::new();
+                let mut i = 0;
+                while i < st.args.len() && i < ai.generics.params.len() {
+                    to_adt.insert(st.args[i].d().id, ai.generics.params[i].ty);
+                    i += 1;
+                }
+                let sized = self.lang_name_def("Sized");
+                for p in ii.generics.preds.iter() {
+                    let mine = subst_trait_ref(self.ctx(), p.trait_ref, &to_adt, None);
+                    if sized.is_some() && mine.trait_def().id == sized.unwrap().id {
+                        continue;
+                    }
+                    let mut found = false;
+                    for q in ai.generics.preds.iter() {
+                        if trait_key(Some(q.trait_ref)) == trait_key(Some(mine)) {
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        self.errorf(d.file, d.pos, `Drop impls cannot add bounds: ${mine.self_ty.unwrap()}: ${trait_ref_string(mine)} is not a bound of ${st.d().name}`.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Whether struct or enum adt has a Drop impl.
+    fn has_drop(&mut self, adt: &Def) -> bool {
+        let drop = match self.info.lang_def("Drop") {
+            Some(x) => x,
+            None => return false,
+        };
+        for ii in self.info.impls_of_trait(drop.id).iter() {
+            if ii.self_ty.kind == K_ADT && ii.self_ty.d().id == adt.id {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn lang_name_def(&self, name: &str) -> Option<&mut Def> {
+        self.info.lang_def(name)
     }
 
     /// Reports pairs of impls of the same trait that could apply to the
