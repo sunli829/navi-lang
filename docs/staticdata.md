@@ -114,6 +114,12 @@ Rust 走得更远：`const` 和 `static` 的初值必须能在编译期求出，
   - `codegen` 的 `statics`、`static_init`、`order_statics`，`lower::name_statics`，`objdata`，`staticdata` 的求值结果现在按定义的 id 记，改成按实例的键（普通常量、static 的实例就是它们自己）。符号名用 `symbols::symbol` 的实例名（同函数实例），各部分生成的同一个实例合并时留一份。
   - 泛型的（值依赖类型参数）按单态化的实例各一个；trait 的默认值同样。
 - 量：编译器和 std 里关联常量的使用次数、变成数据的个数，编译器大小。
+- 做法（2026-12-07）：
+  - `codegen::Static`：一个 static 的存储（定义、键、类型、符号、初始化实例、求出的数据），`Plan::statics` / `static_by_key` 按键记（普通 static 和常量是 `item_key`，关联常量的实例是它初始化实例的键）；原来按定义 id 的 `static_init`、`static_data` 并进去。`lower::name_statics`、`objdata`、`rtgen`、`staticdata`（分配和重定位记键）都按键走；别的 crate 的 static 照旧在 `ext_statics`。符号：关联常量的实例按定义和类型实参命名（`canon_inst`，同函数实例），各部分生成的同一个实例合并时留一份。
+  - MIR：读关联常量是带 `fn_ref` 的 `C_STATIC`（`assoc_place`；`place()` 里也是，`&Self::N` 是同一个地址）。单态化像函数常量一样给它找实例（`fn_const`、`with_ref` 保留种类），可达性同函数常量（trait 的项连带各 impl 的）；codegen 像函数常量一样把它解析到实例（`Ev::AssocStatic`），记在实例的 `static_sites` 里（`Plan::static_key`）。初始化函数里带指针的关联常量和 static 一样原地写（带写屏障）：那里不带 `fn_ref` 的 `C_STATIC` 是正在初始化的这个实例自己的 static。
+  - 整数的、consteval 知道值的（没有类型参数；trait 的经具体类型解析到 impl 的那一项）是立即数（`known_assoc_int`）。consteval 不解析常量表达式里别的关联常量（`C::A + 1`），这样的照旧读数据。
+  - 量：编译器多了 166 个关联常量实例的 static，162 个是数据（都只读，4 个读 `type_name` 之类退回代码）；可执行文件小 17 KB（18,457,456 → 18,440,384 字节）。
+  - 测试：`tests/run/assoc_consts.navi`（固有的、trait 的各 impl 的、默认值、泛型的按类型、带指针的、取地址是同一个、退回代码的、收集之后），在 gcminheap、gcverify、clobberdead、gcverify=2、stackmove 下都过。
 
 ### 3. 导出数据带上小的非泛型函数的函数体
 

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    codegen::{self, Inst, Plan, Target, Vtable},
+    codegen::{self, Inst, Plan, Static, Target, Vtable},
     layout,
     mir::{self, Func, Operand, Place, Rvalue, Stmt, Term},
     resolve::{self, Def},
@@ -28,7 +28,10 @@ pub const R_OBJ: u8 = 4;
 pub struct DataReloc {
     pub off: i64,
     pub kind: u8,
-    pub def: Option<&mut Def>,
+    /// R_STATIC: the static's key (codegen::Static::key, item_key for a
+    /// crate's compiled separately); R_OBJ: the key of the static whose
+    /// obj-th object it is.
+    pub key: String,
     pub obj: i64,
     pub bytes: Vec<u8>,
     pub target: Option<&mut Target>,
@@ -89,9 +92,10 @@ struct Alloc {
     kind: u8,
     bytes: Vec<u8>,
     ptrs: HashMap<i64, Ptr>,
-    // A static's; an allocated object's static, once it is that static's
-    // obj-th object.
-    def: Option<&mut Def>,
+    // A static's key and name; an allocated object's static's, once it is
+    // that static's obj-th object ("" for neither).
+    key: String,
+    name: String,
     readable: bool,
     writable: bool,
     ty: Option<&Type>,
@@ -252,7 +256,7 @@ struct Interp {
     p: &mut Plan,
     allocs: Vec<&mut Alloc>,
     strs: HashMap<Vec<u8>, usize>,
-    statics: HashMap<u32, usize>,
+    statics: HashMap<String, usize>,
     fns: Vec<(&mut Target, bool)>,
     vtables: Vec<&mut Vtable>,
     // The objects the static being evaluated allocated.
@@ -261,11 +265,11 @@ struct Interp {
     depth: usize,
 }
 
-/// The initial values of the plan's statics that evaluate (by def id).
-pub fn evaluate(p: &mut Plan) -> HashMap<u32, &mut StaticData> {
-    let mut out: HashMap<u32, &mut StaticData> = HashMap::new();
+/// The initial values of the plan's statics that evaluate
+/// (codegen::Static::data).
+pub fn evaluate(p: &mut Plan) {
     if crate::dflags::on("nostaticdata") {
-        return out;
+        return;
     }
     let show = crate::dflags::value("staticdata");
     let mut it = Interp {
@@ -280,13 +284,14 @@ pub fn evaluate(p: &mut Plan) -> HashMap<u32, &mut StaticData> {
         depth: 0,
     };
     let statics = p.statics.clone();
-    for d in statics.iter() {
-        let inst = match p.static_init.get(&d.id) {
-            Some(i) => *i,
-            None => continue,
+    for sr in statics.iter() {
+        let st = *sr;
+        let Some(inst) = st.init else {
+            continue;
         };
-        let r = it.eval_static(*d, inst);
-        let a = it.static_alloc(*d);
+        let d = st.def;
+        let r = it.eval_static(st, inst);
+        let a = it.static_alloc(st.key.as_str(), d.name.as_str());
         // (Its objects: only addresses from now, as what they hold may
         // change at run time.)
         for h in it.heap_now.iter() {
@@ -306,8 +311,8 @@ pub fn evaluate(p: &mut Plan) -> HashMap<u32, &mut StaticData> {
                     );
                 }
                 it.allocs[a].writable = false;
-                it.allocs[a].readable = frozen(it.p, *d);
-                out.insert(d.id, sd);
+                it.allocs[a].readable = frozen(it.p, st);
+                st.data = Some(sd);
             }
             Err(e) => {
                 if shown {
@@ -318,14 +323,15 @@ pub fn evaluate(p: &mut Plan) -> HashMap<u32, &mut StaticData> {
             }
         }
     }
-    out
 }
 
-// Whether d's value is what it was made with until the program ends, so
-// that another static's initializer may read it here: a constant, or a
-// static not mut whose type has no atomic (written through &self).
-fn frozen(p: &mut Plan, d: &Def) -> bool {
-    if d.kind == resolve::DEF_CONST {
+// Whether st's value is what it was made with until the program ends, so
+// that another static's initializer may read it here: a constant (an
+// associated one too), or a static not mut whose type has no atomic
+// (written through &self).
+fn frozen(p: &mut Plan, st: &Static) -> bool {
+    let d = st.def;
+    if d.kind == resolve::DEF_CONST || d.kind == resolve::DEF_ASSOC_CONST {
         return true;
     }
     let is_mut = match &d.node {
@@ -335,9 +341,8 @@ fn frozen(p: &mut Plan, d: &Def) -> bool {
     if is_mut {
         return false;
     }
-    let ty = p.info.consts[&d.id].ty;
     let mut seen: HashMap<u32, bool> = HashMap::new();
-    !has_atomic(p, ty, &mut seen)
+    !has_atomic(p, st.ty, &mut seen)
 }
 
 fn has_atomic(p: &mut Plan, t: &Type, seen: &mut HashMap<u32, bool>) -> bool {
@@ -383,12 +388,11 @@ fn has_atomic(p: &mut Plan, t: &Type, seen: &mut HashMap<u32, bool>) -> bool {
 }
 
 impl Interp {
-    fn eval_static(&mut self, d: &mut Def, inst: &mut Inst) -> Result<&mut StaticData, String> {
+    fn eval_static(&mut self, st: &mut Static, inst: &mut Inst) -> Result<&mut StaticData, String> {
         self.steps = 0;
         self.depth = 0;
-        let ty = self.p.info.consts[&d.id].ty;
-        let size = self.p.lay.of(ty).size;
-        let a = self.static_alloc(d);
+        let size = self.p.lay.of(st.ty).size;
+        let a = self.static_alloc(st.key.as_str(), st.def.name.as_str());
         {
             let al = self.allocs[a];
             al.bytes = zero_val(size).bytes;
@@ -412,11 +416,12 @@ impl Interp {
             self.write(&at, &r)?;
         }
         let mut named: Vec<usize> = Vec::new();
-        let r = self.data_of(d, a, &mut named);
+        let r = self.data_of(st, a, &mut named);
         if r.is_err() {
             for h in named.iter() {
                 self.allocs[*h].obj = -1;
-                self.allocs[*h].def = None;
+                self.allocs[*h].key = String::new();
+                self.allocs[*h].name = String::new();
             }
         }
         r
@@ -426,16 +431,16 @@ impl Interp {
     // static did before (named: d's, in order).
     fn data_of(
         &mut self,
-        d: &mut Def,
+        st: &mut Static,
         a: usize,
         named: &mut Vec<usize>,
     ) -> Result<&mut StaticData, String> {
-        let relocs = self.relocs_of(d, a, named)?;
+        let relocs = self.relocs_of(st, a, named)?;
         let mut objs: Vec<&mut ObjData> = Vec::new();
         let mut i = 0;
         while i < named.len() {
             let h = named[i];
-            let rs = self.relocs_of(d, h, named)?;
+            let rs = self.relocs_of(st, h, named)?;
             let al = self.allocs[h];
             objs.push(&mut ObjData {
                 bytes: al.bytes.clone(),
@@ -445,7 +450,7 @@ impl Interp {
             });
             i += 1;
         }
-        let read_only = objs.len() == 0 && frozen(self.p, d);
+        let read_only = objs.len() == 0 && frozen(self.p, st);
         Ok(&mut StaticData {
             bytes: self.allocs[a].bytes.clone(),
             relocs,
@@ -457,7 +462,7 @@ impl Interp {
     // The relocations of allocation a's pointer words.
     fn relocs_of(
         &mut self,
-        d: &mut Def,
+        st: &mut Static,
         a: usize,
         named: &mut Vec<usize>,
     ) -> Result<Vec<DataReloc>, String> {
@@ -476,7 +481,7 @@ impl Interp {
             let mut r = DataReloc {
                 off: *o,
                 kind: R_STATIC,
-                def: None,
+                key: String::new(),
                 obj: -1,
                 bytes: Vec::new(),
                 target: None,
@@ -494,18 +499,19 @@ impl Interp {
             } else {
                 let to = self.allocs[p.id];
                 if to.kind == A_STATIC {
-                    r.def = to.def;
+                    r.key = to.key.clone();
                 } else if to.kind == A_STR {
                     r.kind = R_STR;
                     r.bytes = to.bytes.clone();
                 } else if to.kind == A_HEAP {
                     if to.obj < 0 {
                         to.obj = named.len() as i64;
-                        to.def = Some(d);
+                        to.key = st.key.clone();
+                        to.name = st.def.name.clone();
                         named.push(p.id);
                     }
                     r.kind = R_OBJ;
-                    r.def = to.def;
+                    r.key = to.key.clone();
                     r.obj = to.obj;
                 } else {
                     return Err("the address of a temporary".to_string());
@@ -521,7 +527,8 @@ impl Interp {
             kind,
             bytes,
             ptrs: HashMap::new(),
-            def: None,
+            key: String::new(),
+            name: String::new(),
             readable: kind != A_STATIC,
             writable: kind == A_LOCAL || kind == A_HEAP,
             ty: None,
@@ -551,13 +558,14 @@ impl Interp {
 
     // A static's memory (its address; readable once it is data that does
     // not change).
-    fn static_alloc(&mut self, d: &mut Def) -> usize {
-        if let Some(a) = self.statics.get(&d.id) {
+    fn static_alloc(&mut self, key: &str, name: &str) -> usize {
+        if let Some(a) = self.statics.get(&key.to_string()) {
             return *a;
         }
         let a = self.new_alloc(A_STATIC, Vec::new());
-        self.allocs[a].def = Some(d);
-        self.statics.insert(d.id, a);
+        self.allocs[a].key = key.to_string();
+        self.allocs[a].name = name.to_string();
+        self.statics.insert(key.to_string(), a);
         a
     }
 
@@ -620,9 +628,10 @@ impl Interp {
     fn read(&mut self, a: &Addr, n: i64) -> Result<Val, String> {
         let al = self.allocs[a.alloc];
         if !al.readable {
-            return Err(match al.def {
-                Some(d) => `reads ${d.name}, which may change or is not data`.to_string(),
-                None => "reads memory it may not".to_string(),
+            return Err(if al.name.len() > 0 {
+                `reads ${al.name}, which may change or is not data`.to_string()
+            } else {
+                "reads memory it may not".to_string()
             });
         }
         if a.off < 0 || a.off + n > al.bytes.len() as i64 {
@@ -654,9 +663,10 @@ impl Interp {
     fn write(&mut self, a: &Addr, v: &Val) -> Result<(), String> {
         let al = self.allocs[a.alloc];
         if !al.writable {
-            return Err(match al.def {
-                Some(d) => `writes ${d.name}`.to_string(),
-                None => "writes memory it may not".to_string(),
+            return Err(if al.name.len() > 0 {
+                `writes ${al.name}`.to_string()
+            } else {
+                "writes memory it may not".to_string()
             });
         }
         let n = v.bytes.len() as i64;
@@ -818,7 +828,8 @@ impl Interp {
                 }
             }
             mir::C_STATIC => {
-                let a = self.static_alloc(c.static_def.unwrap());
+                let k = self.p.static_key(fr.inst, c);
+                let a = self.static_alloc(k.as_str(), c.static_def.unwrap().name.as_str());
                 ptr_val(Ptr {
                     kind: PK_ALLOC,
                     id: a,
