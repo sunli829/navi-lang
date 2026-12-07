@@ -261,6 +261,12 @@ for f in tests/syntax/*.navi; do
 	if "$navi" parse "$f" > "$tmp/parse.out" 2>&1; then echo "ok   $f"; else echo "FAIL $f (parse)"; head -5 "$tmp/parse.out"; fail=1; fi
 done
 for f in tests/resolve/*/*.navi; do front resolve-dump "$f"; done
+# tests/own: programs of ownership semantics (docs/ownership.md), with
+# lib/std2. (Set and put back: sh keeps an assignment before a function.)
+old_std=${NAVI_STD-}
+export NAVI_STD="$root/lib/std2"
+for f in tests/own/resolve/*/*.navi; do front resolve-dump "$f"; done
+if [ -n "$old_std" ]; then NAVI_STD=$old_std; else unset NAVI_STD; fi
 # Dependencies (see compiler/src/deps.navi): app needs foo (a path, as f)
 # and bar v1.0.0 (git); foo needs util (a path) and bar v1.1.0, so both
 # versions of bar are in app. navi.lock keeps a tag that moves; navi update

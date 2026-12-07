@@ -102,6 +102,9 @@
   - 只做了语法：`ref` 模式的绑定类型、带类型的 `self`（`self: Pin<&mut Self>`）、`move` 闭包的捕获在 B3/B4 做；`async`/`.await` 在类型检查时报"还没实现"（阶段 F）；`?Trait` 在约束里先被忽略（B4 的 `Sized`）；派生宏拿到的 `TypeInfo` 还没有生命周期参数（B5）；带标签的块（`'a: { break 'a v }`）还不支持。
   - `navi fmt` 的结果和 rustfmt 一致（tests/fmt/ownership.navi）。
 - **B2 名字**：生命周期参数的作用域（条目的泛型、impl、`for<'a>`），未声明的生命周期报错；`'static`、`'_`。
+  - 已完成（2026-12-07）。resolve 的 `Rib.lifetimes` 是一层声明的生命周期：条目和 impl 的泛型、`for<'a>`（约束、`where` 谓词、函数指针类型各自一层）；条目里的条目看不到外面的。报错同 Rust：未声明的（"use of undeclared lifetime name 'a"）、同一个列表里重名、遮蔽外层的（impl 的 `'a` 在方法的泛型里再声明）、把 `'static`/`'_` 当参数名。只在所有权语义的程序里查。
+  - `lib/std2` 现在只有根文件的 `#![ownership]`；`tests/own/resolve/{ok,err}` 用它跑（tools/test.sh），同 tests/resolve。
+  - 生命周期的使用还没有记下指向哪个声明：B3 给类型加区域时在 lowering 里按同样的作用域找。
 - **B3 类型**：引用类型带区域（命名的参数、`'static`、推断的变量）；泛型参数里有生命周期；代换包括区域；类型检查时区域不参与相等比较（区域的约束由阶段 C 的借用检查求解）；省略规则在签名里生成区域参数。
 - **B4 trait**：`Copy`、`Clone`、`Drop`、`Sized`（`?Sized`）、`Send`、`Sync`、`Unpin` 成为语言项；auto trait 按字段推导，`unsafe impl`、负 impl；`#[derive(Copy)]` 和它的合法性（字段都 `Copy`、没有 `Drop`）；`Drop` 的限制；闭包实现 `Fn`/`FnMut`/`FnOnce` 中的哪些由捕获方式推断。
 - **B5 测试和最小的 std2**：`lib/std2` 先只有前端测试需要的部分（`Option`、`Result`、`Copy`/`Clone`/`Drop`/`Send`/`Sync`/`Sized`、`Fn` 系列、运算符 trait）；`tests/own/` 放新语义的语法、名字和类型检查的对错用例（`navi types-dump`，同 tests/types）。

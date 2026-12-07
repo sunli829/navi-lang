@@ -14,12 +14,16 @@ use crate::{
 pub struct Rib {
     pub types: HashMap<String, Res>,
     pub values: HashMap<String, &mut Local>,
+    /// The lifetimes declared here (generics' or for<'a>'s), without the
+    /// quote.
+    pub lifetimes: Vec<String>,
 }
 
 fn new_rib() -> &mut Rib {
     &mut Rib {
         types: HashMap::new(),
         values: HashMap::new(),
+        lifetimes: Vec::new(),
     }
 }
 
@@ -398,6 +402,16 @@ impl Resolver {
     }
 
     fn generic_params(&mut self, s: &mut Scope, g: &Generics) {
+        let mut names = Vec::new();
+        for lp in g.lifetimes.iter() {
+            names.push(lp.name);
+        }
+        self.declare_lifetimes(s, &names);
+        for lp in g.lifetimes.iter() {
+            for b in lp.bounds.iter() {
+                self.use_lifetime(s, *b);
+            }
+        }
         let top = s.top();
         for gp in g.params.iter() {
             if top.types.contains_key(&gp.name.value) {
@@ -445,13 +459,89 @@ impl Resolver {
             }
         }
         for wp in g.wheres.iter() {
-            if let WherePredicate::Type { ty, bounds, .. } = *wp {
-                self.resolve_type(s, *ty);
-                for b in bounds.iter() {
-                    self.resolve_bound(s, *b);
+            match *wp {
+                WherePredicate::Type { binder, ty, bounds } => {
+                    s.push();
+                    self.declare_lifetimes(s, binder);
+                    self.resolve_type(s, *ty);
+                    for b in bounds.iter() {
+                        self.resolve_bound(s, *b);
+                    }
+                    s.pop();
+                }
+                WherePredicate::Lifetime { name, bounds } => {
+                    self.use_lifetime(s, *name);
+                    for b in bounds.iter() {
+                        self.use_lifetime(s, *b);
+                    }
                 }
             }
         }
+    }
+
+    // Lifetimes a list of generic parameters or for<...> declares, in the
+    // scope's innermost rib (docs/ownership.md, B2: only with ownership
+    // semantics, the old reports them as syntax it lacks).
+    fn declare_lifetimes(&mut self, s: &mut Scope, names: &Vec<&Name>) {
+        if !s.module.krate.ownership {
+            return;
+        }
+        for n in names.iter() {
+            let v = n.value.as_str();
+            if v == "static" || v == "_" {
+                self.errorf(
+                    s.file,
+                    n.pos,
+                    `invalid lifetime parameter name: '${v}`.to_string(),
+                );
+                continue;
+            }
+            let top = s.top();
+            if top.lifetimes.contains(&n.value) {
+                self.errorf(
+                    s.file,
+                    n.pos,
+                    `the name '${v} is already used for a generic parameter`.to_string(),
+                );
+                continue;
+            }
+            if self.lifetime_in_scope(s, v) {
+                self.errorf(
+                    s.file,
+                    n.pos,
+                    `lifetime name '${v} shadows a lifetime name that is already in scope`
+                        .to_string(),
+                );
+            }
+            s.top().lifetimes.push(n.value.clone());
+        }
+    }
+
+    fn lifetime_in_scope(&self, s: &Scope, name: &str) -> bool {
+        for rb in s.ribs.iter() {
+            for l in rb.lifetimes.iter() {
+                if l.as_str() == name {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // A lifetime used: 'static, '_ or one in scope.
+    fn use_lifetime(&mut self, s: &mut Scope, n: &Name) {
+        if !s.module.krate.ownership {
+            return;
+        }
+        let v = n.value.as_str();
+        if v == "static" || v == "_" || self.lifetime_in_scope(s, v) {
+            return;
+        }
+        self.errorf(
+            s.file,
+            n.pos,
+            `use of undeclared lifetime name '${v}`.to_string(),
+        );
     }
 
     fn resolve_fn(&mut self, s: &mut Scope, f: &mut FnDecl) {
@@ -464,6 +554,9 @@ impl Resolver {
             self.resolve_type(s, r);
         }
         if let Some(sp) = f.self_param {
+            if let Some(l) = sp.lifetime {
+                self.use_lifetime(s, l);
+            }
             if let Some(t) = sp.ty {
                 self.resolve_type(s, t);
             }
@@ -602,6 +695,9 @@ impl Resolver {
     fn resolve_path_inner(&mut self, s: &mut Scope, p: &Path, ns: Namespace) -> Res {
         for seg in p.segments.iter() {
             if let Some(a) = seg.args {
+                for l in a.lifetimes.iter() {
+                    self.use_lifetime(s, *l);
+                }
                 for t in a.args.iter() {
                     self.resolve_type(s, *t);
                 }
@@ -893,7 +989,12 @@ impl Resolver {
                     );
                 }
             }
-            TypeKind::Ref { elem, .. } => self.resolve_type(s, *elem),
+            TypeKind::Ref { lifetime, elem, .. } => {
+                if let Some(l) = lifetime {
+                    self.use_lifetime(s, *l);
+                }
+                self.resolve_type(s, *elem);
+            }
             TypeKind::Ptr { elem, .. } => self.resolve_type(s, *elem),
             TypeKind::Slice { elem, .. } => self.resolve_type(s, *elem),
             TypeKind::Array { elem, len, .. } => {
@@ -906,13 +1007,21 @@ impl Resolver {
                     self.resolve_type(s, *e);
                 }
             }
-            TypeKind::Fn { params, result, .. } => {
+            TypeKind::Fn {
+                binder,
+                params,
+                result,
+                ..
+            } => {
+                s.push();
+                self.declare_lifetimes(s, binder);
                 for p in params.iter() {
                     self.resolve_type(s, *p);
                 }
                 if let Some(r) = result {
                     self.resolve_type(s, *r);
                 }
+                s.pop();
             }
             TypeKind::Dyn { bounds, .. } => {
                 for b in bounds.iter() {
@@ -929,8 +1038,14 @@ impl Resolver {
     }
 
     fn resolve_bound(&mut self, s: &mut Scope, b: &Bound) {
-        if let Some(p) = b.path() {
-            self.resolve_trait(s, p);
+        match b {
+            Bound::Trait { binder, path, .. } => {
+                s.push();
+                self.declare_lifetimes(s, binder);
+                self.resolve_trait(s, *path);
+                s.pop();
+            }
+            Bound::Lifetime(l) => self.use_lifetime(s, *l),
         }
     }
 
