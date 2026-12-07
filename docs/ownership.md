@@ -97,6 +97,10 @@
 
 - **按程序选语义**：`lib/std2` 的根文件写 `#![ownership]`（只有 std 能写），用这个 std 编译的程序的所有 crate 都按新语义检查和生成代码（`NAVI_STD=lib/std2`）。没有给用户的版本开关；阶段 I 删掉旧语义时连同这个属性一起删掉。
 - **B1 语法**：生命周期（泛型参数 `<'a, T>`、`&'a T`、`&'a mut T`、约束 `T: 'a`、`'a: 'b`、`dyn Trait + 'a`、`impl Trait + 'a`、`for<'a>`、`'_`；`'a` 在泛型和类型的位置是生命周期，在 `loop`/`while`/`for`/块前面是标签）、`move` 闭包、`async fn`/`async {}`/`async move {}`、`.await`、`ref`/`ref mut` 模式、`union`、`unsafe trait`、`impl !Trait`。AST、导出数据的编码（`#[derive(Codec)]`）、`navi fmt`、`syntax::print` 跟着改。旧语义的程序里用到这些写法时报错（"需要所有权语义"）。
+  - 已完成（2026-12-07）。约束是 `ast::Bound`（trait，带 `for<'a>` 和 `?`；或生命周期），`where` 的谓词分类型的和生命周期的；生命周期参数在 `Generics.lifetimes`、实参在 `GenericArgs.lifetimes`，都写在其余的前面。`async`、`await`、`move`、`ref` 是关键字，`union` 只在条目开头是。
+  - parser 把每个文件里每种新写法第一次出现的位置记在 `SourceFile::own_syntax`，resolve 在程序的 std 没有 `#![ownership]` 时逐个报错（tests/resolve/err/ownership.navi）；`#![ownership]` 写在 std 以外的 crate 上也报错。`Crate.ownership` 是后面各阶段判断语义用的。
+  - 只做了语法：`ref` 模式的绑定类型、带类型的 `self`（`self: Pin<&mut Self>`）、`move` 闭包的捕获在 B3/B4 做；`async`/`.await` 在类型检查时报"还没实现"（阶段 F）；`?Trait` 在约束里先被忽略（B4 的 `Sized`）；派生宏拿到的 `TypeInfo` 还没有生命周期参数（B5）；带标签的块（`'a: { break 'a v }`）还不支持。
+  - `navi fmt` 的结果和 rustfmt 一致（tests/fmt/ownership.navi）。
 - **B2 名字**：生命周期参数的作用域（条目的泛型、impl、`for<'a>`），未声明的生命周期报错；`'static`、`'_`。
 - **B3 类型**：引用类型带区域（命名的参数、`'static`、推断的变量）；泛型参数里有生命周期；代换包括区域；类型检查时区域不参与相等比较（区域的约束由阶段 C 的借用检查求解）；省略规则在签名里生成区域参数。
 - **B4 trait**：`Copy`、`Clone`、`Drop`、`Sized`（`?Sized`）、`Send`、`Sync`、`Unpin` 成为语言项；auto trait 按字段推导，`unsafe impl`、负 impl；`#[derive(Copy)]` 和它的合法性（字段都 `Copy`、没有 `Drop`）；`Drop` 的限制；闭包实现 `Fn`/`FnMut`/`FnOnce` 中的哪些由捕获方式推断。

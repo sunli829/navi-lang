@@ -36,6 +36,10 @@ pub struct SourceFile {
     pub file: &File,
     pub attrs: Vec<&Attr>,
     pub items: Vec<Item>,
+    /// Where it first uses each kind of syntax only ownership semantics has
+    /// (a lifetime, async, a move closure, ...) and what: errors in a
+    /// program of the old semantics (docs/ownership.md, section 7).
+    pub own_syntax: Vec<(Pos, &str)>,
 }
 
 /// An identifier with its position.
@@ -104,6 +108,9 @@ pub struct QSelf {
 #[derive(Codec)]
 pub struct GenericArgs {
     pub lt: Pos,
+    /// The lifetime arguments ('a, '_, 'static: names without the quote),
+    /// written before the others.
+    pub lifetimes: Vec<&Name>,
     pub args: Vec<&Type>,
     pub bindings: Vec<&AssocBinding>,
     /// Written Fn(A, B) -> C: args is the tuple (A, B), bindings Output = C
@@ -120,8 +127,17 @@ pub struct AssocBinding {
 #[derive(Codec)]
 pub struct Generics {
     pub lt: Pos,
+    /// The lifetime parameters, written before the others.
+    pub lifetimes: Vec<&LifetimeParam>,
     pub params: Vec<&GenericParam>,
     pub wheres: Vec<&WherePredicate>,
+}
+
+/// 'a or 'a: 'b + 'c.
+#[derive(Codec)]
+pub struct LifetimeParam {
+    pub name: &Name,
+    pub bounds: Vec<&Name>,
 }
 
 #[derive(Codec)]
@@ -129,16 +145,74 @@ pub struct Generics {
 pub struct GenericParam {
     pub id: u32,
     pub name: &Name,
-    pub bounds: Vec<&Path>,
+    pub bounds: Vec<&Bound>,
     pub default: Option<&Type>,
     /// The type of a const parameter (const N: usize).
     pub ty: Option<&Type>,
 }
 
+/// A bound of a type parameter, an associated type, a where predicate, a
+/// trait's supertraits, dyn or impl.
 #[derive(Codec)]
-pub struct WherePredicate {
-    pub ty: &Type,
-    pub bounds: Vec<&Path>,
+pub enum Bound {
+    /// Trait, ?Trait (maybe) or for<'a> Trait (binder).
+    Trait {
+        binder: Vec<&Name>,
+        maybe: bool,
+        path: &Path,
+    },
+    /// 'a.
+    Lifetime(&Name),
+}
+
+impl Bound {
+    /// The trait of a trait bound.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Bound::Trait { path, .. } => Some(*path),
+            Bound::Lifetime(_) => None,
+        }
+    }
+
+    /// The trait a type must implement: a trait bound but ?Trait.
+    pub fn required(&self) -> Option<&Path> {
+        match self {
+            Bound::Trait {
+                maybe: false, path, ..
+            } => Some(*path),
+            _ => None,
+        }
+    }
+
+    pub fn pos(&self) -> Pos {
+        match self {
+            Bound::Trait { path, .. } => path.pos(),
+            Bound::Lifetime(n) => n.pos,
+        }
+    }
+}
+
+/// The traits of bounds (?Trait too), as written.
+pub fn bound_paths(bs: &Vec<&Bound>) -> Vec<&Path> {
+    let mut out = Vec::new();
+    for b in bs.iter() {
+        if let Some(p) = b.path() {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[derive(Codec)]
+pub enum WherePredicate {
+    /// for<'a> T: bounds.
+    Type {
+        binder: Vec<&Name>,
+        ty: &Type,
+        bounds: Vec<&Bound>,
+    },
+    /// 'a: 'b + 'c.
+    Lifetime { name: &Name, bounds: Vec<&Name> },
 }
 
 // --- Items -------------------------------------------------------------------
@@ -196,6 +270,7 @@ pub struct FnDecl {
     pub base: ItemBase,
     pub name: &Name,
     pub is_const: bool,
+    pub is_async: bool,
     pub is_unsafe: bool,
     pub abi: String,
     pub generics: &mut Generics,
@@ -213,11 +288,14 @@ pub struct FnDecl {
     pub elided: bool,
 }
 
+/// self, mut self, &self, &'a mut self, self: Type or mut self: Type.
 #[derive(Codec)]
 pub struct SelfParam {
     pub pos: Pos,
     pub is_ref: bool,
+    pub lifetime: Option<&Name>,
     pub is_mut: bool,
+    pub ty: Option<&Type>,
 }
 
 #[derive(Codec)]
@@ -236,6 +314,8 @@ pub enum StructKind {
 #[derive(Codec)]
 pub struct StructDecl {
     pub base: ItemBase,
+    /// union Name { ... } (kind Named).
+    pub is_union: bool,
     pub name: &Name,
     pub generics: &mut Generics,
     pub kind: StructKind,
@@ -276,7 +356,7 @@ pub struct TypeAlias {
     pub base: ItemBase,
     pub name: &Name,
     pub generics: &mut Generics,
-    pub bounds: Vec<&Path>,
+    pub bounds: Vec<&Bound>,
     pub ty: Option<&Type>,
 }
 
@@ -302,6 +382,8 @@ pub struct ImplDecl {
     pub base: ItemBase,
     pub is_unsafe: bool,
     pub generics: &mut Generics,
+    /// impl !Trait for T.
+    pub negative: bool,
     pub trait_path: Option<&Path>,
     pub ty: &Type,
     pub items: Vec<Item>,
@@ -313,7 +395,7 @@ pub struct TraitDecl {
     pub is_unsafe: bool,
     pub name: &Name,
     pub generics: &mut Generics,
-    pub supers: Vec<&Path>,
+    pub supers: Vec<&Bound>,
     pub items: Vec<Item>,
 }
 
@@ -361,6 +443,7 @@ pub enum TypeKind {
     Path(&Path),
     Ref {
         amp: Pos,
+        lifetime: Option<&Name>,
         is_mut: bool,
         elem: &Type,
     },
@@ -384,17 +467,19 @@ pub enum TypeKind {
     },
     Fn {
         start: Pos,
+        /// for<'a> fn(...).
+        binder: Vec<&Name>,
         abi: String,
         params: Vec<&Type>,
         result: Option<&Type>,
     },
     Dyn {
         pos: Pos,
-        bounds: Vec<&Path>,
+        bounds: Vec<&Bound>,
     },
     Impl {
         pos: Pos,
-        bounds: Vec<&Path>,
+        bounds: Vec<&Bound>,
     },
     Never(Pos),
     Infer(Pos),
@@ -585,6 +670,7 @@ pub enum ExprKind {
     },
     Closure {
         pos: Pos,
+        is_move: bool,
         params: Vec<&Param>,
         result: Option<&Type>,
         body: &Expr,
@@ -592,6 +678,17 @@ pub enum ExprKind {
     Select {
         pos: Pos,
         arms: Vec<&SelectArm>,
+    },
+    /// async { ... } or async move { ... } (body a block).
+    Async {
+        pos: Pos,
+        is_move: bool,
+        body: &Expr,
+    },
+    /// x.await (pos: await's).
+    Await {
+        x: &Expr,
+        pos: Pos,
     },
     Bad(Pos),
 }
@@ -656,6 +753,8 @@ impl Expr {
             ExprKind::Return { pos, .. } => *pos,
             ExprKind::Closure { pos, .. } => *pos,
             ExprKind::Select { pos, .. } => *pos,
+            ExprKind::Async { pos, .. } => *pos,
+            ExprKind::Await { x, .. } => x.pos(),
             ExprKind::Bad(p) => *p,
         }
     }
@@ -746,7 +845,9 @@ pub struct Pat {
 pub enum PatKind {
     Wild(Pos),
     Rest(Pos),
+    /// x, mut x, ref x or ref mut x (by_ref).
     Ident {
+        by_ref: bool,
         is_mut: bool,
         name: &Name,
         sub: Option<&Pat>,

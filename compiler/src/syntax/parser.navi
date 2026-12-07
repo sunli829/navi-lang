@@ -31,6 +31,7 @@ pub fn parse_file_ids(f: &File, ids: &mut IdGen) -> (&SourceFile, &mut Errors) {
         no_struct_lit: false,
         last_err_pos: NO_POS,
         ids,
+        own_syntax: Vec::new(),
     };
     let attrs = p.inner_attrs();
     let items = p.items(EOF);
@@ -40,6 +41,7 @@ pub fn parse_file_ids(f: &File, ids: &mut IdGen) -> (&SourceFile, &mut Errors) {
             file: f,
             attrs,
             items,
+            own_syntax: p.own_syntax,
         },
         errs,
     )
@@ -53,6 +55,7 @@ pub struct Parser {
     no_struct_lit: bool,
     last_err_pos: Pos,
     ids: &mut IdGen,
+    own_syntax: Vec<(Pos, &str)>,
 }
 
 const PREC_OR_OR: i32 = 1;
@@ -196,9 +199,50 @@ impl Parser {
         self.errs.add(pos, msg);
     }
 
+    // Notes the first use of a kind of syntax only ownership semantics has
+    // (SourceFile::own_syntax).
+    fn own(&mut self, pos: Pos, what: &str) {
+        for (_, w) in self.own_syntax.iter() {
+            if *w == what {
+                return;
+            }
+        }
+        self.own_syntax.push((pos, what));
+    }
+
+    // A lifetime ('a: the name without the quote).
+    fn lifetime(&mut self) -> &Name {
+        let t = self.tok();
+        if t.kind == LIFETIME {
+            self.next();
+            self.own(t.pos, "a lifetime");
+            return name(t.pos, t.text);
+        }
+        let d = self.describe(&t);
+        self.errorf(t.pos, `expected lifetime, found ${d}`.to_string());
+        name(t.pos, "_")
+    }
+
+    // for<'a, 'b> (after for).
+    fn binder(&mut self) -> Vec<&Name> {
+        let mut out = Vec::new();
+        self.expect(LT);
+        while self.kind() == LIFETIME {
+            out.push(self.lifetime());
+            if !self.got(COMMA) {
+                break;
+            }
+        }
+        self.expect_gt();
+        out
+    }
+
     fn describe(&self, t: &Token) -> String {
         if t.kind == IDENT {
             return `identifier ${t.text}`.to_string();
+        }
+        if t.kind == LIFETIME {
+            return `lifetime '${t.text}`.to_string();
         }
         if t.kind == EOF {
             return "end of file".to_string();
@@ -407,6 +451,7 @@ impl Parser {
                 || k == KW_TYPE
                 || k == KW_PUB
                 || k == KW_EXTERN
+                || k == KW_ASYNC
                 || k == POUND
             {
                 if depth == 0 {
@@ -437,6 +482,13 @@ impl Parser {
         if k == KW_UNSAFE {
             let n = self.peek(1).kind;
             return n == KW_FN || n == KW_IMPL || n == KW_TRAIT;
+        }
+        if k == KW_ASYNC {
+            let n = self.peek(1).kind;
+            return n == KW_FN || n == KW_UNSAFE;
+        }
+        if self.at_union() {
+            return true;
         }
         if k == POUND {
             return self.peek(1).kind == L_BRACKET;
@@ -489,6 +541,18 @@ impl Parser {
                     return Some(Item::Trait(tr));
                 }
             }
+            KW_ASYNC => {
+                let n = self.peek(1).kind;
+                if n == KW_FN || n == KW_UNSAFE {
+                    let pos = self.next().pos;
+                    self.own(pos, "async fn");
+                    let is_unsafe = self.got(KW_UNSAFE);
+                    let f = self.fn_decl(base, "");
+                    f.is_async = true;
+                    f.is_unsafe = is_unsafe;
+                    return Some(Item::Fn(f));
+                }
+            }
             KW_EXTERN => {
                 self.next();
                 let abi = self.abi(self.peek(1).kind == L_BRACE);
@@ -520,6 +584,9 @@ impl Parser {
             KW_USE => return Some(Item::Use(self.use_decl(base))),
             _ => {}
         }
+        if self.at_union() {
+            return Some(Item::Struct(self.struct_decl(base)));
+        }
         if has_attrs || vis != Vis::Private {
             let t = self.tok();
             let d = self.describe(&t);
@@ -530,6 +597,12 @@ impl Parser {
             );
         }
         None
+    }
+
+    // union Name: union is a keyword only here (as Rust's: HashSet::union).
+    fn at_union(&self) -> bool {
+        let t = &self.toks[self.i];
+        t.kind == IDENT && t.text == "union" && self.peek(1).kind == IDENT
     }
 
     fn visibility(&mut self) -> Vis {
@@ -592,6 +665,7 @@ impl Parser {
             base,
             name: nm,
             is_const: false,
+            is_async: false,
             is_unsafe: false,
             abi: abi.to_string(),
             generics,
@@ -642,47 +716,60 @@ impl Parser {
 
     fn self_param(&mut self) -> Option<&SelfParam> {
         let k = self.kind();
-        match k {
-            KW_SELF_VALUE => {
-                return Some(&SelfParam {
-                    pos: self.next().pos,
-                    is_ref: false,
-                    is_mut: false,
-                });
+        // self, mut self, then : Type (as self: Pin<&mut Self>).
+        if k == KW_SELF_VALUE || (k == KW_MUT && self.peek(1).kind == KW_SELF_VALUE) {
+            let is_mut = self.got(KW_MUT);
+            let pos = self.next().pos;
+            let mut ty = None;
+            if self.got(COLON) {
+                let t = self.typ();
+                self.own(t.pos(), "a typed self");
+                ty = Some(t);
             }
-            KW_MUT if self.peek(1).kind == KW_SELF_VALUE => {
-                self.next();
-                return Some(&SelfParam {
-                    pos: self.next().pos,
-                    is_ref: false,
-                    is_mut: true,
-                });
-            }
-            AND if self.peek(1).kind == KW_SELF_VALUE => {
-                self.next();
-                return Some(&SelfParam {
-                    pos: self.next().pos,
-                    is_ref: true,
-                    is_mut: false,
-                });
-            }
-            AND if self.peek(1).kind == KW_MUT && self.peek(2).kind == KW_SELF_VALUE => {
-                self.next();
-                self.next();
-                return Some(&SelfParam {
-                    pos: self.next().pos,
-                    is_ref: true,
-                    is_mut: true,
-                });
-            }
-            _ => {}
+            return Some(&SelfParam {
+                pos,
+                is_ref: false,
+                lifetime: None,
+                is_mut,
+                ty,
+            });
         }
-        None
+        // &self, &mut self, &'a self, &'a mut self.
+        if k != AND {
+            return None;
+        }
+        let mut j = 1;
+        if self.peek(j).kind == LIFETIME {
+            j += 1;
+        }
+        let is_mut = self.peek(j).kind == KW_MUT;
+        if is_mut {
+            j += 1;
+        }
+        if self.peek(j).kind != KW_SELF_VALUE {
+            return None;
+        }
+        self.next();
+        let mut lifetime = None;
+        if self.kind() == LIFETIME {
+            lifetime = Some(self.lifetime());
+        }
+        if is_mut {
+            self.next();
+        }
+        Some(&SelfParam {
+            pos: self.next().pos,
+            is_ref: true,
+            lifetime,
+            is_mut,
+            ty: None,
+        })
     }
 
     fn generic_params(&mut self) -> &mut Generics {
         let g = &mut Generics {
             lt: NO_POS,
+            lifetimes: Vec::new(),
             params: Vec::new(),
             wheres: Vec::new(),
         };
@@ -691,6 +778,24 @@ impl Parser {
         }
         g.lt = self.next().pos;
         while self.kind() != GT && self.kind() != EOF {
+            if self.kind() == LIFETIME {
+                let nm = self.lifetime();
+                if g.params.len() > 0 {
+                    self.errorf(
+                        nm.pos,
+                        "lifetime parameters must be declared before the others".to_string(),
+                    );
+                }
+                let mut bounds = Vec::new();
+                if self.got(COLON) {
+                    bounds = self.lifetime_bounds();
+                }
+                g.lifetimes.push(&LifetimeParam { name: nm, bounds });
+                if !self.got(COMMA) {
+                    break;
+                }
+                continue;
+            }
             if self.got(KW_CONST) {
                 let nm = self.name();
                 self.expect(COLON);
@@ -731,14 +836,44 @@ impl Parser {
         g
     }
 
-    fn bounds(&mut self) -> Vec<&Path> {
+    // Trait + 'a + ?Sized + for<'b> Fn(&'b T).
+    fn bounds(&mut self) -> Vec<&Bound> {
         let mut bs = Vec::new();
         loop {
-            bs.push(self.type_path());
+            if self.kind() == LIFETIME {
+                bs.push(&Bound::Lifetime(self.lifetime()));
+            } else {
+                let mut binder = Vec::new();
+                if self.got(KW_FOR) {
+                    binder = self.binder();
+                }
+                let maybe = self.kind() == QUESTION;
+                if maybe {
+                    let q = self.next().pos;
+                    self.own(q, "?Trait");
+                }
+                bs.push(&Bound::Trait {
+                    binder,
+                    maybe,
+                    path: self.type_path(),
+                });
+            }
             if !self.got(PLUS) {
                 return bs;
             }
         }
+    }
+
+    // 'a + 'b.
+    fn lifetime_bounds(&mut self) -> Vec<&Name> {
+        let mut out = Vec::new();
+        while self.kind() == LIFETIME {
+            out.push(self.lifetime());
+            if !self.got(PLUS) {
+                break;
+            }
+        }
+        out
     }
 
     fn where_clause(&mut self, g: &mut Generics) {
@@ -746,28 +881,57 @@ impl Parser {
             return;
         }
         while self.kind() != L_BRACE && self.kind() != SEMI && self.kind() != EOF {
-            let t = self.typ();
-            self.expect(COLON);
-            let bounds = self.bounds();
-            g.wheres.push(&WherePredicate { ty: t, bounds });
+            if self.kind() == LIFETIME {
+                let nm = self.lifetime();
+                self.expect(COLON);
+                let bounds = self.lifetime_bounds();
+                g.wheres
+                    .push(&WherePredicate::Lifetime { name: nm, bounds });
+            } else {
+                let mut binder = Vec::new();
+                if self.got(KW_FOR) {
+                    binder = self.binder();
+                }
+                let t = self.typ();
+                self.expect(COLON);
+                let bounds = self.bounds();
+                g.wheres.push(&WherePredicate::Type {
+                    binder,
+                    ty: t,
+                    bounds,
+                });
+            }
             if !self.got(COMMA) {
                 break;
             }
         }
     }
 
+    // struct Name ... or union Name { ... }.
     fn struct_decl(&mut self, base: ItemBase) -> &mut StructDecl {
-        self.expect(KW_STRUCT);
+        let is_union = self.kind() == IDENT;
+        if is_union {
+            let pos = self.next().pos;
+            self.own(pos, "union");
+        } else {
+            self.expect(KW_STRUCT);
+        }
         let nm = self.name();
         let generics = self.generic_params();
         let s = &mut StructDecl {
             base,
+            is_union,
             name: nm,
             generics,
             kind: StructKind::Named,
             fields: Vec::new(),
         };
         let k = self.kind();
+        if is_union {
+            self.where_clause(s.generics);
+            s.fields = self.named_fields();
+            return s;
+        }
         match k {
             L_PAREN => {
                 s.kind = StructKind::Tuple;
@@ -952,6 +1116,12 @@ impl Parser {
     fn impl_decl(&mut self, base: ItemBase) -> &mut ImplDecl {
         self.expect(KW_IMPL);
         let generics = self.generic_params();
+        // impl !Trait for T (not the never type: a trait follows).
+        let negative = self.kind() == NOT && is_path_begin(self.peek(1).kind);
+        if negative {
+            let p = self.next().pos;
+            self.own(p, "a negative impl");
+        }
         let first = self.typ();
         let mut trait_path = None;
         let mut self_ty = first;
@@ -968,11 +1138,17 @@ impl Parser {
                 }
             }
             self_ty = self.typ();
+        } else if negative {
+            self.errorf(
+                first.pos(),
+                "a negative impl is of a trait (impl !Trait for T)".to_string(),
+            );
         }
         let im = &mut ImplDecl {
             base,
             is_unsafe: false,
             generics,
+            negative,
             trait_path,
             ty: self_ty,
             items: Vec::new(),
@@ -1147,9 +1323,11 @@ impl Parser {
                     self.expect(SEMI);
                     b.items.push(Item::Struct(&mut StructDecl {
                         base: ib,
+                        is_union: false,
                         name,
                         generics: &mut Generics {
                             lt: NO_POS,
+                            lifetimes: Vec::new(),
                             params: Vec::new(),
                             wheres: Vec::new(),
                         },
@@ -1349,6 +1527,7 @@ impl Parser {
         };
         let ga = &mut GenericArgs {
             lt: lparen,
+            lifetimes: Vec::new(),
             args: Vec::new(),
             bindings: Vec::new(),
             paren: true,
@@ -1365,6 +1544,7 @@ impl Parser {
         let lt = self.expect(LT);
         let ga = &mut GenericArgs {
             lt,
+            lifetimes: Vec::new(),
             args: Vec::new(),
             bindings: Vec::new(),
             paren: false,
@@ -1375,6 +1555,16 @@ impl Parser {
                 break;
             }
             match k {
+                LIFETIME => {
+                    let l = self.lifetime();
+                    if ga.args.len() > 0 || ga.bindings.len() > 0 {
+                        self.errorf(
+                            l.pos,
+                            "lifetime arguments must be written before the others".to_string(),
+                        );
+                    }
+                    ga.lifetimes.push(l);
+                }
                 _ if k == IDENT && self.peek(1).kind == EQ => {
                     let nm = self.name();
                     self.next();
@@ -1410,10 +1600,15 @@ impl Parser {
         match k {
             AND | AND_AND => {
                 self.got_amp();
+                let mut lifetime = None;
+                if self.kind() == LIFETIME {
+                    lifetime = Some(self.lifetime());
+                }
                 let is_mut = self.got(KW_MUT);
                 let elem = self.typ();
                 return self.mk_ty(TypeKind::Ref {
                     amp: t.pos,
+                    lifetime,
                     is_mut,
                     elem,
                 });
@@ -1476,11 +1671,21 @@ impl Parser {
                     elems,
                 });
             }
-            KW_FN => return self.fn_type(t.pos, ""),
+            KW_FN => return self.fn_type(t.pos, Vec::new(), ""),
             KW_EXTERN => {
                 self.next();
                 let abi = self.abi(false);
-                return self.fn_type(t.pos, abi.as_str());
+                return self.fn_type(t.pos, Vec::new(), abi.as_str());
+            }
+            // for<'a> fn(&'a T), for<'a> extern "C" fn(...).
+            KW_FOR => {
+                self.next();
+                let binder = self.binder();
+                let mut abi = String::new();
+                if self.got(KW_EXTERN) {
+                    abi = self.abi(false);
+                }
+                return self.fn_type(t.pos, binder, abi.as_str());
             }
             KW_DYN => {
                 self.next();
@@ -1511,7 +1716,7 @@ impl Parser {
         self.mk_ty(TypeKind::Infer(t.pos))
     }
 
-    fn fn_type(&mut self, start: Pos, abi: &str) -> &Type {
+    fn fn_type(&mut self, start: Pos, binder: Vec<&Name>, abi: &str) -> &Type {
         self.expect(KW_FN);
         self.expect(L_PAREN);
         let mut params = Vec::new();
@@ -1528,6 +1733,7 @@ impl Parser {
         }
         self.mk_ty(TypeKind::Fn {
             start,
+            binder,
             abi: abi.to_string(),
             params,
             result,
@@ -1884,6 +2090,7 @@ impl Parser {
         let n = name(x.pos(), `$d${places.len()}`.to_string().as_str());
         places.push(x);
         self.mk_pat(PatKind::Ident {
+            by_ref: false,
             is_mut: false,
             name: n,
             sub: None,
@@ -1960,6 +2167,8 @@ impl Parser {
             || k == KW_SELECT
             || k == LIFETIME
             || k == PATH_SEP
+            || k == KW_MOVE
+            || k == KW_ASYNC
         {
             return true;
         }
@@ -2039,6 +2248,12 @@ impl Parser {
                 DOT => {
                     self.next();
                     let t = self.tok();
+                    if t.kind == KW_AWAIT {
+                        self.next();
+                        self.own(t.pos, ".await");
+                        x = self.mk_expr(ExprKind::Await { x, pos: t.pos });
+                        continue;
+                    }
                     if t.kind == INT {
                         self.next();
                         x = self.mk_expr(ExprKind::Field {
@@ -2171,7 +2386,29 @@ impl Parser {
         match k {
             L_PAREN => return self.paren_or_tuple(),
             L_BRACKET => return self.array(),
-            OR | OR_OR => return self.closure(),
+            OR | OR_OR => return self.closure(false),
+            KW_MOVE if self.peek(1).kind == OR || self.peek(1).kind == OR_OR => {
+                self.next();
+                self.own(t.pos, "a move closure");
+                return self.closure(true);
+            }
+            KW_ASYNC => {
+                self.next();
+                self.own(t.pos, "async");
+                let is_move = self.got(KW_MOVE);
+                if self.kind() != L_BRACE {
+                    let tt = self.tok();
+                    let d = self.describe(&tt);
+                    self.errorf(tt.pos, `expected '{' after async, found ${d}`.to_string());
+                    return self.mk_expr(ExprKind::Bad(t.pos));
+                }
+                let body = self.block();
+                return self.mk_expr(ExprKind::Async {
+                    pos: t.pos,
+                    is_move,
+                    body,
+                });
+            }
             _ => {}
         }
         match k {
@@ -2578,7 +2815,8 @@ impl Parser {
         self.mk_expr(ExprKind::StructLit { path, fields, base })
     }
 
-    fn closure(&mut self) -> &Expr {
+    // |params| body (after move, is_move).
+    fn closure(&mut self, is_move: bool) -> &Expr {
         let pos = self.pos();
         let mut params = Vec::new();
         if !self.got(OR_OR) {
@@ -2608,6 +2846,7 @@ impl Parser {
             let body = self.block();
             return self.mk_expr(ExprKind::Closure {
                 pos,
+                is_move,
                 params,
                 result,
                 body,
@@ -2616,6 +2855,7 @@ impl Parser {
         let body = self.expr();
         self.mk_expr(ExprKind::Closure {
             pos,
+            is_move,
             params,
             result: None,
             body,
@@ -2933,8 +3173,12 @@ impl Parser {
             no_struct_lit: false,
             last_err_pos: 0,
             ids: self.ids,
+            own_syntax: Vec::new(),
         };
         let x = sp.expr();
+        for (p, what) in sp.own_syntax.iter() {
+            self.own(*p, *what);
+        }
         if sp.kind() != EOF {
             let t = sp.tok();
             let d = sp.describe(&t);
@@ -3073,15 +3317,21 @@ impl Parser {
                     elems,
                 });
             }
-            KW_MUT => {
+            KW_MUT | KW_REF => {
                 self.next();
+                let by_ref = k == KW_REF;
+                if by_ref {
+                    self.own(t.pos, "a ref pattern");
+                }
+                let is_mut = !by_ref || self.got(KW_MUT);
                 let nm = self.name();
                 let mut sub = None;
                 if self.got(AT) {
                     sub = Some(self.pat_no_top_alt());
                 }
                 return self.mk_pat(PatKind::Ident {
-                    is_mut: true,
+                    by_ref,
+                    is_mut,
                     name: nm,
                     sub,
                 });
@@ -3122,6 +3372,7 @@ impl Parser {
                     sub = Some(self.pat_no_top_alt());
                 }
                 return self.mk_pat(PatKind::Ident {
+                    by_ref: false,
                     is_mut: false,
                     name: nm,
                     sub,
@@ -3232,13 +3483,21 @@ impl Parser {
                 rest = true;
                 break;
             }
-            if self.kind() == KW_MUT {
-                self.next();
+            // mut x, ref x, ref mut x (shorthand).
+            let k = self.kind();
+            if k == KW_MUT || k == KW_REF {
+                let p = self.next().pos;
+                let by_ref = k == KW_REF;
+                if by_ref {
+                    self.own(p, "a ref pattern");
+                }
+                let is_mut = !by_ref || self.got(KW_MUT);
                 let nm = self.name();
                 fields.push(&FieldPat {
                     name: nm,
                     pat: self.mk_pat(PatKind::Ident {
-                        is_mut: true,
+                        by_ref,
+                        is_mut,
                         name: nm,
                         sub: None,
                     }),
@@ -3255,6 +3514,7 @@ impl Parser {
                     self.pat()
                 } else {
                     self.mk_pat(PatKind::Ident {
+                        by_ref: false,
                         is_mut: false,
                         name: nm,
                         sub: None,
