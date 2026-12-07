@@ -610,6 +610,15 @@ cp -R tests/packages/pathmod "$pj/"
 printf 'pub mod inner;\n\npub fn hello() -> &str {\n    "hi"\n}\n' > "$pj/pathmod/shared/greet.navi"
 printf 'pub fn who() -> &str {\n    "there"\n}\n' > "$pj/pathmod/shared/inner.navi"
 [ "$(pr pathmod run)" = "hi there" ] || p_fail "#[path] modules changed: $(pr pathmod run)"
+# Read-only static data (docs/staticdata.md, part 3): in
+# tests/run/static_data.navi a static of strings, one pointing to another
+# static and a &dyn are read-only (DATA_CONST, not scanned); a Mutex, one
+# with an object of its own and a static mut are not.
+for s in NAMES:read-only SOME:read-only SHOWN:read-only GREETING:read-only BOXED:written COUNTER:written; do
+	n=${s%%:*}
+	l=$(NAVI_CACHE=off "$navi" test --no-run -d staticdata=$n tests/run/static_data.navi 2>&1 | grep "^staticdata $n: data" | grep -v "objects$" | head -1)
+	case "$s:$l" in *:read-only:*read-only) ;; *:written:) ;; *) p_fail "read-only data: $n: $l" ;; esac
+done
 [ "$p_ok" = 1 ] && echo "ok   projects"
 # The linker keeps a vtable's method only if something calls it through
 # dyn (crate::merge, as Go's): the string only the uncalled method uses is

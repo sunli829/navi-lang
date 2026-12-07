@@ -87,3 +87,46 @@ Rust 走得更远：`const` 和 `static` 的初值必须能在编译期求出，
 
 - 判断一次读写碰到哪些指针字时从前一个字开始算：在偏移 8 处写一个字段会删掉偏移 0 处的指针，结果里那个指针成了空指针（`tests/run/static_data.navi` 的 `a_field_written_after_a_pointer`，修前失败）。
 - 给 static 排初始化顺序时（`codegen::order_statics`），代码读到的别的 crate（单独编译的）的 static 也被加进了这一部分的 static，于是这里也定义了一份（全是零），合并时同名的留第一个部分的：以前每份都由它那个 crate 的初始化函数按名字写入，碰巧没事；它的值成为数据之后，留下的可能是这份零（`tests/derive/app` 里宏 crate 的注册表 `PLUGINS` 是零，注册时崩溃；CI 上 97f3709 的自举在几个平台上卡住，很可能也是 std 的 static 在编译器里成了零）。现在只排这一部分自己的 static，别的 crate 的只当作依赖。
+
+## 第三部分：只读数据、关联常量、导出小函数的函数体（设计，2026-12-07）
+
+第一、二部分之后剩下的三件事，按从小到大的顺序做。
+
+### 1. 只读的常量和 static 放进 DATA_CONST，收集器不扫描
+
+- 现状：所有 static 和常量（`objdata::gen_data`）都在 DATA 里，它们的指针字都记进位图（`gcdata`），每轮开始扫描。
+- 做法：一个常量或非 `mut` 的 static 放进 DATA_CONST（Go 的 rodata），不进位图，条件是：
+  - 它的值是数据（第一、二部分求出来了；退回初始化代码的照旧在 DATA）；
+  - 它没有分配的对象（第二部分的 `.aK`：`let mut v = CONST_VEC; v.push(x)` 会往那个对象里写堆指针，必须扫描）；
+  - 它的类型里没有会通过 `&self` 修改自己的类型：原子类型和建在它们上面的 `Mutex`、`RwLock`、`Condvar`、`Once`、`OnceLock` 等（扩展 `staticdata::has_atomic`，按类型递归找 std 里这些定义）。
+- 这样它的指针字只会指向字符串、函数、vtable、别的 static 和常量（都不在堆里，收集器本来就当作活的），不需要扫描。
+- 选哪个段只由类型和值决定，所以各个部分各自生成的同一个常量（`codegen::static_def`：常量在用到的地方生成，合并时留第一份）段相同。
+- 量：编译器和 std 的位图字数、每轮扫描 static 的时间（`gctrace`），编译器大小不变。
+- 不做：把 DATA_CONST 真正设成只读页（Mach-O 现在是可读写的 `__DATA_CONST`）：写进去现在就是程序的错（不能给常量赋值），变成只读页以后，这样的错会直接崩溃而不是悄悄改掉值；可以以后单独做。
+- 做法（2026-12-07）：`staticdata` 求出一个 static 时顺带定下 `StaticData::read_only`（没有对象，且 `frozen`：常量，或非 `mut`、类型里没有原子类型的 static）；`objdata::gen_data` 把它放进 DATA_CONST（`static_value` 带上段），不记进位图。`Mutex` 这类不用另外列出：它们的状态在一个单独分配的对象里（`inner: &MutexState`），值里有对象就不是只读。用 unsafe 通过 `&self` 改写自己字段的（网络 fd 的超时，整数）写的不是堆指针，不影响；往非 `mut` 的 static 里写堆指针本来就是错（同 Rust 的未定义行为）。
+  - 量：编译器的 1218 个数据 static 里 722 个只读；要扫描的 `__data` 从 86,768 字节降到 10,592 字节（DATA_CONST 相应多了），可执行文件只因段对齐多 1.5 KB。
+  - 测试：`tests/run/static_data.navi` 的 `read_only_data_across_collections`（收集之后读只读的常量和 static，`&CONST` 是同一个地址），在 gcminheap、gcverify、clobberdead、gcverify=2、staticwhole 下都过；`tools/test.sh` 用 `-d staticdata=` 检查哪些是只读（字符串表、指向别的 static 的、`&dyn`、常量），哪些不是（有对象的、`static mut`）。
+
+### 2. 关联常量各自一个数据符号
+
+- 现状：`Self::N`、`<T as Tr>::N` 每用一次就调用一次求值函数（`mir/expr.navi` 的 `DEF_ASSOC_CONST`），不内联，也不按整数折叠。
+- 做法：和普通常量一样，每个关联常量的实例（定义加类型实参和 self 类型，同函数实例的键）是一个 static 符号，用的地方读它（`static_place`），值由第一、二部分的解释器求成数据；求不出来的在启动时由初始化代码算一次（同普通常量）。整数的关联常量，consteval 知道值的，直接是立即数（同 `known_int_const`）。
+  - `codegen` 的 `statics`、`static_init`、`order_statics`，`lower::name_statics`，`objdata`，`staticdata` 的求值结果现在按定义的 id 记，改成按实例的键（普通常量、static 的实例就是它们自己）。符号名用 `symbols::symbol` 的实例名（同函数实例），各部分生成的同一个实例合并时留一份。
+  - 泛型的（值依赖类型参数）按单态化的实例各一个；trait 的默认值同样。
+- 量：编译器和 std 里关联常量的使用次数、变成数据的个数，编译器大小。
+
+### 3. 导出数据带上小的非泛型函数的函数体
+
+- 现状：导出数据（`navih::keep_items`）只留泛型函数、`const fn`、`#[inline]` 等的函数体；别的 crate 用到的非泛型函数只有声明。于是：
+  - 用户 crate 里 `static M: Mutex = Mutex::new();`、`String::from("x")` 求不成数据（解释器没有函数体），退回初始化代码；
+  - 别的 crate 的小函数（`String::len`、`Mutex::new` 这类）不能内联，只有标了 `#[inline]` 的能（`Program::templates`）。
+- 做法（同 Go：导出数据带上可内联的函数体，代价按语法树算，默认预算 80 个节点）：
+  - `navih::keep_items` 也保留"小"的非泛型函数的函数体：按语法树数节点（表达式、语句、模式各算一个），不超过预算（先取 80，量过再定）。只按语法树判断，写导出数据的两条路（编译时、编辑器）得到同样的结果。
+  - 下游把这些函数体当作模板（同 `#[inline]` 的：`build_reachable` 只在用到时建 MIR，类型检查也是用到时才做），只用来内联和求值，从不生成代码（代码在定义它的 crate 的目标文件里）。内联用普通函数的大小上限（`MAX_SIZE`），不是 `#[inline]` 的上限。
+  - 求值：解释器调用别的 crate 的函数时，有模板就执行模板。
+- 量：导出数据大小（std 的 `.navih`）、编译器自举时间（下游多做的类型检查和建 MIR）、编译器大小（多内联了多少），以及用户 crate 里多少 static 变成数据。若编译时间明显变长，就收紧预算。
+
+### 校验
+
+- 每一步：`tests/run/static_data.navi` 加用例（只读常量的读、取地址；`static` 的 `Mutex` 不进 DATA_CONST；关联常量：普通的、trait 的、泛型的、默认值；用户 crate 里 `Mutex::new()`、`String::from` 的 static 变成数据），运行时各模式和 stress 全过，stage2 == stage3。
+- 第 3 步另外在 `tools/test.sh` 里加一个包：库里的小函数被程序内联（`-d` 打印内联的调用）、被 static 的初值调用并求成数据。
