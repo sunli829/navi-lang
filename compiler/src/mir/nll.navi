@@ -562,6 +562,16 @@ impl Nll {
                     pos,
                 });
                 self.reborrow(place, r, pos);
+                // (&'r T is well-formed only if T: 'r: each region in T
+                // outlives the borrow, as rustc's WF obligation; a borrow of
+                // a value that holds a borrow keeps that one going.)
+                let mut inner: Vec<usize> = Vec::new();
+                self.regions_in(pt, &mut inner);
+                for v in inner.iter() {
+                    if *v != rv {
+                        self.constraints.push((*v, rv, pos));
+                    }
+                }
                 Some(self.ctx().reference_r(Some(r), *is_mut, pt))
             }
             Rvalue::Aggregate {
@@ -799,6 +809,99 @@ impl Nll {
     // --- Liveness and solving
     // -------------------------------------------------
 
+    // The region variables dropping a value of type t may use (rustc's drop
+    // check): none if it needs no drop; a type with Drop, all of its
+    // arguments' but those of #[may_dangle] parameters (std's containers),
+    // whose own drops count; one without, its fields' (each variant's).
+    fn drop_regions_in(&mut self, t: &Type, out: &mut Vec<usize>, seen: &mut Vec<u32>) {
+        if !self.info.needs_drop(self.owner, t) {
+            return;
+        }
+        match t.kind {
+            types::K_TUPLE => {
+                for e in t.elems.iter() {
+                    self.drop_regions_in(*e, out, seen);
+                }
+            }
+            types::K_ARRAY | types::K_SLICE => self.drop_regions_in(t.el(), out, seen),
+            types::K_ADT => {
+                if seen.contains(&t.id) {
+                    return;
+                }
+                seen.push(t.id);
+                if let Some(dangle) = self.drop_impl_dangle(t.d()) {
+                    let mut k = 0;
+                    while k < t.args.len() {
+                        if k < dangle.len() && dangle[k] {
+                            self.drop_regions_in(t.args[k], out, seen);
+                        } else {
+                            self.regions_in(t.args[k], out);
+                        }
+                        k += 1;
+                    }
+                    return;
+                }
+                let ai = match self.info.adts.get(&t.d().id) {
+                    Some(a) => *a,
+                    None => {
+                        self.regions_in(t, out);
+                        return;
+                    }
+                };
+                let m = param_map(Some(ai.generics), &t.args);
+                let mut fts: Vec<&Type> = Vec::new();
+                for fd in ai.fields.iter() {
+                    fts.push(subst(self.ctx(), fd.rty.unwrap_or(fd.ty), &m, None));
+                }
+                for v in ai.variants.iter() {
+                    for fd in v.fields.iter() {
+                        fts.push(subst(self.ctx(), fd.rty.unwrap_or(fd.ty), &m, None));
+                    }
+                }
+                for ft in fts.iter() {
+                    self.drop_regions_in(*ft, out, seen);
+                }
+            }
+            _ => self.regions_in(t, out),
+        }
+    }
+
+    // ADT d's Drop impl: by argument (regions first, as the type's), whether
+    // its parameter there is #[may_dangle(..)] (std's: the drop does not use
+    // what it holds but to drop it); None if d has no Drop impl.
+    fn drop_impl_dangle(&mut self, d: &Def) -> Option<Vec<bool>> {
+        let drop = self.info.lang_def("Drop")?;
+        for ii in self.info.impls_of_trait(drop.id).iter() {
+            let st = ii.rself_ty.unwrap_or(ii.self_ty);
+            if st.kind != types::K_ADT || st.d().id != d.id {
+                continue;
+            }
+            let mut names: Vec<String> = Vec::new();
+            if ii.def.krate.is_std {
+                if let crate::resolve::Node::Item(crate::syntax::ast::Item::Impl(x)) = &ii.def.node
+                {
+                    for a in x.base.attrs.iter() {
+                        if a.path.segments.len() == 1
+                            && a.path.segments[0].name.value == "may_dangle"
+                        {
+                            for tk in a.args.iter() {
+                                if tk.kind == crate::syntax::token::IDENT {
+                                    names.push(tk.text.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out: Vec<bool> = Vec::new();
+            for a in st.args.iter() {
+                out.push(a.kind == types::K_PARAM && names.contains(&a.d().name));
+            }
+            return Some(out);
+        }
+        None
+    }
+
     // The region variables in t.
     fn regions_in(&self, t: &Type, out: &mut Vec<usize>) {
         match t.kind {
@@ -872,12 +975,19 @@ impl Nll {
             u += 1;
         }
         // Liveness: a local is live from a use back to its last definition;
-        // its type's regions hold the points it is live at.
+        // its type's regions hold the points it is live at. A local live
+        // only for a drop later (drop-live, rustc's) holds only the regions
+        // its drop may use (drop_regions_in: #[may_dangle]).
         let mut lregs: Vec<Vec<usize>> = Vec::new();
-        for t in self.ltypes.iter() {
+        let mut dregs: Vec<Vec<usize>> = Vec::new();
+        for t in self.ltypes.clone().iter() {
             let mut rs: Vec<usize> = Vec::new();
             self.regions_in(*t, &mut rs);
             lregs.push(rs);
+            let mut ds: Vec<usize> = Vec::new();
+            let mut seen: Vec<u32> = Vec::new();
+            self.drop_regions_in(*t, &mut ds, &mut seen);
+            dregs.push(ds);
         }
         let nl = f.locals.len();
         let lw = (nl + 63) / 64;
@@ -893,18 +1003,30 @@ impl Nll {
             live_in.push(row);
             b += 1;
         }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let mut bi = nb;
-            while bi > 0 {
-                bi -= 1;
-                let live = block_live_out(f, bi, &live_in, lw);
-                let st = transfer_block(f, bi, live, self.drop_live[bi], None);
-                if union(&mut live_in[bi], &st) {
-                    changed = true;
-                }
-            }
+        let mut use_in = live_in.clone();
+        fixpoint(f, nb, lw, &mut live_in, &self.drop_live, true);
+        fixpoint(f, nb, lw, &mut use_in, &self.drop_live, false);
+        // The use-live locals at each point.
+        let mut use_at: Vec<Vec<u64>> = Vec::new();
+        let mut p = 0;
+        while p < np {
+            use_at.push(Vec::new());
+            p += 1;
+        }
+        b = 0;
+        while b < nb {
+            let live = block_live_out(f, b, &use_in, lw);
+            let start = block_start[b];
+            transfer_block(
+                f,
+                b,
+                live,
+                false,
+                Some(&mut |p: usize, lv: &Vec<u64>| {
+                    use_at[start + p] = lv.clone();
+                }),
+            );
+            b += 1;
         }
         b = 0;
         while b < nb {
@@ -916,10 +1038,12 @@ impl Nll {
                 live,
                 self.drop_live[b],
                 Some(&mut |p: usize, lv: &Vec<u64>| {
+                    let used = &use_at[start + p];
                     let mut l = 0;
                     while l < nl {
                         if has(lv, l) {
-                            for r in lregs[l].iter() {
+                            let rs = if has(used, l) { &lregs[l] } else { &dregs[l] };
+                            for r in rs.iter() {
                                 set(&mut values[*r], start + p);
                             }
                         }
@@ -930,7 +1054,7 @@ impl Nll {
             b += 1;
         }
         // The constraints: a: b makes a hold what b does, to a fixed point.
-        changed = true;
+        let mut changed = true;
         while changed {
             changed = false;
             for (a, bb, _) in self.constraints.iter() {
@@ -1143,6 +1267,30 @@ fn use_local(live: &mut Vec<u64>, p: &Place) {
 
 fn kill_local(live: &mut Vec<u64>, l: usize) {
     live[l / 64] = live[l / 64] & !(1u64 << (l % 64));
+}
+
+// Liveness to a fixed point (with or without drops as uses).
+fn fixpoint(
+    f: &Func,
+    nb: usize,
+    lw: usize,
+    live_in: &mut Vec<Vec<u64>>,
+    drop_live: &Vec<bool>,
+    drops: bool,
+) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut bi = nb;
+        while bi > 0 {
+            bi -= 1;
+            let live = block_live_out(f, bi, live_in, lw);
+            let st = transfer_block(f, bi, live, drops && drop_live[bi], None);
+            if union(&mut live_in[bi], &st) {
+                changed = true;
+            }
+        }
+    }
 }
 
 // The live locals before each point of block b, backwards from its end

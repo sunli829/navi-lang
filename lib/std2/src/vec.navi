@@ -6,7 +6,10 @@ use crate::{
     clone::Clone,
     cmp::{Ordering, PartialEq, PartialOrd},
     fmt, intrinsics,
-    iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator},
+    iter::{
+        DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, FusedIterator, IntoIterator,
+        Iterator,
+    },
     marker::PhantomData,
     ops::{Deref, DerefMut, Index, IndexMut},
     option::Option::{self, None, Some},
@@ -108,13 +111,19 @@ impl<T> Vec<T> {
 
     /// Gives back the room not used.
     pub fn shrink_to_fit(&mut self) {
+        let n = self.len;
+        self.shrink_to_cap(n);
+    }
+
+    // Shrinks the buffer to cap elements (len <= cap <= self.cap).
+    fn shrink_to_cap(&mut self, cap: usize) {
         let es = intrinsics::size_of::<T>();
-        if es == 0 || self.cap == self.len {
+        if es == 0 || self.cap == cap {
             return;
         }
         let align = intrinsics::align_of::<T>();
         unsafe {
-            if self.len == 0 {
+            if cap == 0 {
                 alloc::dealloc(
                     self.ptr as *mut u8,
                     Layout::from_size_align_unchecked(self.cap * es, align),
@@ -124,12 +133,12 @@ impl<T> Vec<T> {
                 let p = alloc::realloc(
                     self.ptr as *mut u8,
                     Layout::from_size_align_unchecked(self.cap * es, align),
-                    self.len * es,
+                    cap * es,
                 );
                 self.ptr = p as *mut T;
             }
         }
-        self.cap = self.len;
+        self.cap = cap;
     }
 
     /// Adds value at the end.
@@ -207,11 +216,17 @@ impl<T> Vec<T> {
         }
     }
 
-    /// Keeps the first len elements (dropping the rest).
+    /// Keeps the first len elements (dropping the rest, in order).
     pub fn truncate(&mut self, len: usize) {
-        while self.len > len {
-            self.len -= 1;
-            unsafe { ptr::drop_in_place(self.ptr.add(self.len)) };
+        if len >= self.len {
+            return;
+        }
+        let n = self.len;
+        self.len = len;
+        let mut i = len;
+        while i < n {
+            unsafe { ptr::drop_in_place(self.ptr.add(i)) };
+            i += 1;
         }
     }
 
@@ -223,6 +238,12 @@ impl<T> Vec<T> {
     /// Keeps the elements f holds for, in order.
     pub fn retain<F: crate::ops::FnMut(&T) -> bool>(&mut self, f: F) {
         let mut f = f;
+        self.retain_mut(|x: &mut T| f(x))
+    }
+
+    /// Keeps the elements f holds for (given each mutably), in order.
+    pub fn retain_mut<F: crate::ops::FnMut(&mut T) -> bool>(&mut self, f: F) {
+        let mut f = f;
         let n = self.len;
         let mut kept = 0;
         let mut i = 0;
@@ -232,7 +253,7 @@ impl<T> Vec<T> {
         while i < n {
             unsafe {
                 let p = self.ptr.add(i);
-                if f(&*p) {
+                if f(&mut *p) {
                     if kept != i {
                         ptr::copy(p, self.ptr.add(kept), 1);
                     }
@@ -251,25 +272,55 @@ impl<T> Vec<T> {
     where
         T: PartialEq,
     {
-        if self.len < 2 {
+        self.dedup_by(|a: &mut T, b: &mut T| *a == *b)
+    }
+
+    /// Removes consecutive elements with equal keys.
+    pub fn dedup_by_key<K: PartialEq, F: crate::ops::FnMut(&mut T) -> K>(&mut self, key: F) {
+        let mut key = key;
+        self.dedup_by(|a: &mut T, b: &mut T| key(a) == key(b))
+    }
+
+    /// Removes the elements same_bucket(element, the one kept before it)
+    /// holds for.
+    pub fn dedup_by<F: crate::ops::FnMut(&mut T, &mut T) -> bool>(&mut self, same_bucket: F) {
+        let mut same = same_bucket;
+        let n = self.len;
+        if n < 2 {
             return;
         }
+        // (On a panic in same_bucket the elements not yet looked at are
+        // leaked, not dropped twice.)
+        self.len = 1;
         let mut w = 1;
         let mut r = 1;
-        while r < self.len {
+        while r < n {
             unsafe {
-                if *self.ptr.add(r) == *self.ptr.add(w - 1) {
-                    ptr::drop_in_place(self.ptr.add(r));
+                let p = self.ptr.add(r);
+                if same(&mut *p, &mut *self.ptr.add(w - 1)) {
+                    ptr::drop_in_place(p);
                 } else {
                     if r != w {
-                        ptr::copy(self.ptr.add(r), self.ptr.add(w), 1);
+                        ptr::copy(p, self.ptr.add(w), 1);
                     }
                     w += 1;
+                    self.len = w;
                 }
             }
             r += 1;
         }
-        self.len = w;
+    }
+
+    /// The last element, removed, if predicate holds for it.
+    pub fn pop_if(&mut self, predicate: impl crate::ops::FnOnce(&mut T) -> bool) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        if predicate(unsafe { &mut *self.ptr.add(self.len - 1) }) {
+            self.pop()
+        } else {
+            None
+        }
     }
 
     /// The elements of other added at the end, other left empty.
@@ -373,6 +424,77 @@ impl<T> Vec<T> {
         }
     }
 
+    /// Resizes to new_len, new elements what f returns.
+    pub fn resize_with<F: crate::ops::FnMut() -> T>(&mut self, new_len: usize, f: F) {
+        let mut f = f;
+        if new_len < self.len {
+            self.truncate(new_len);
+            return;
+        }
+        self.reserve(new_len - self.len);
+        while self.len < new_len {
+            self.push(f());
+        }
+    }
+
+    /// Clones of the elements in src (a range) added at the end.
+    #[track_caller]
+    pub fn extend_from_within<R: crate::ops::RangeBounds<usize>>(&mut self, src: R)
+    where
+        T: Clone,
+    {
+        let (start, end) = bounds(&src, self.len);
+        self.reserve(end - start);
+        let mut i = start;
+        while i < end {
+            let x = unsafe { (*self.ptr.add(i)).clone() };
+            self.push(x);
+            i += 1;
+        }
+    }
+
+    /// The elements in range replaced by replace_with's; the iterator gives
+    /// the ones removed (the replacing is done when it is dropped).
+    #[track_caller]
+    pub fn splice<'a, R: crate::ops::RangeBounds<usize>, I: IntoIterator<Item = T>>(
+        &'a mut self,
+        range: R,
+        replace_with: I,
+    ) -> Splice<'a, I::IntoIter> {
+        Splice {
+            drain: self.drain(range),
+            replace_with: replace_with.into_iter(),
+        }
+    }
+
+    /// The elements, the vector given up: they live for ever ('a).
+    pub fn leak<'a>(self) -> &'a mut [T] {
+        let v = crate::mem::ManuallyDrop::new(self);
+        unsafe { intrinsics::slice_from_raw_mut(v.ptr, v.len) }
+    }
+
+    /// Gives back the room above max(len, min_capacity).
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        if self.cap > min_capacity {
+            let keep = if self.len > min_capacity {
+                self.len
+            } else {
+                min_capacity
+            };
+            self.shrink_to_cap(keep);
+        }
+    }
+
+    /// The room after the elements, as uninitialized values.
+    pub fn spare_capacity_mut(&mut self) -> &mut [crate::mem::MaybeUninit<T>] {
+        unsafe {
+            intrinsics::slice_from_raw_mut(
+                self.ptr.add(self.len) as *mut crate::mem::MaybeUninit<T>,
+                self.cap - self.len,
+            )
+        }
+    }
+
     /// Clones of other's elements added at the end.
     pub fn extend_from_slice(&mut self, other: &[T])
     where
@@ -387,24 +509,38 @@ impl<T> Vec<T> {
     }
 }
 
-// The start and end of range in 0..len.
-#[track_caller]
+// The start and end of range in 0..len (Rust's slice::range: its panics).
 #[track_caller]
 pub(crate) fn bounds<R: crate::ops::RangeBounds<usize>>(range: &R, len: usize) -> (usize, usize) {
+    let loc = crate::panic::Location::caller();
     let start = match range.start_bound() {
         crate::ops::Bound::Included(s) => *s,
-        crate::ops::Bound::Excluded(s) => *s + 1,
+        crate::ops::Bound::Excluded(s) => match s.checked_add(1) {
+            Some(x) => x,
+            None => crate::panicking::panic_str(
+                "attempted to index slice from after maximum usize",
+                loc,
+            ),
+        },
         crate::ops::Bound::Unbounded => 0,
     };
     let end = match range.end_bound() {
-        crate::ops::Bound::Included(e) => *e + 1,
+        crate::ops::Bound::Included(e) => match e.checked_add(1) {
+            Some(x) => x,
+            None => {
+                crate::panicking::panic_str("attempted to index slice up to maximum usize", loc)
+            }
+        },
         crate::ops::Bound::Excluded(e) => *e,
         crate::ops::Bound::Unbounded => len,
     };
-    if start > end || end > len {
+    if start > end {
+        crate::panicking::panic_at(&`slice index starts at ${start} but ends at ${end}`, loc);
+    }
+    if end > len {
         crate::panicking::panic_at(
-            &`range ${start}..${end} out of range for length ${len}`,
-            crate::panic::Location::caller(),
+            &`range end index ${end} out of range for slice of length ${len}`,
+            loc,
         );
     }
     (start, end)
@@ -415,6 +551,8 @@ fn dangling<T>() -> *mut T {
     intrinsics::align_of::<T>() as *mut T
 }
 
+// (Its drop only drops the T it holds: Rust's #[may_dangle].)
+#[may_dangle(T)]
 impl<T> crate::ops::Drop for Vec<T> {
     fn drop(&mut self) {
         unsafe {
@@ -620,6 +758,58 @@ impl<T> crate::borrow::Borrow<[T]> for Vec<T> {
     }
 }
 
+impl<T> crate::borrow::BorrowMut<[T]> for Vec<T> {
+    fn borrow_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> crate::convert::AsRef<Vec<T>> for Vec<T> {
+    fn as_ref(&self) -> &Vec<T> {
+        self
+    }
+}
+
+impl<T> crate::convert::AsMut<Vec<T>> for Vec<T> {
+    fn as_mut(&mut self) -> &mut Vec<T> {
+        self
+    }
+}
+
+impl<T: Clone, const N: usize> crate::convert::From<&[T; N]> for Vec<T> {
+    fn from(s: &[T; N]) -> Vec<T> {
+        s.to_vec()
+    }
+}
+
+impl<T: Clone, const N: usize> crate::convert::From<&mut [T; N]> for Vec<T> {
+    fn from(s: &mut [T; N]) -> Vec<T> {
+        s.to_vec()
+    }
+}
+
+impl<T> crate::convert::From<crate::boxed::Box<[T]>> for Vec<T> {
+    fn from(b: crate::boxed::Box<[T]>) -> Vec<T> {
+        b.into_vec()
+    }
+}
+
+impl<'a, T: Clone> crate::convert::From<crate::borrow::Cow<'a, [T]>> for Vec<T> {
+    fn from(c: crate::borrow::Cow<'a, [T]>) -> Vec<T> {
+        c.into_owned()
+    }
+}
+
+impl<T, const N: usize> Vec<[T; N]> {
+    /// The arrays' elements, one after another, in a Vec.
+    pub fn into_flattened(self) -> Vec<T> {
+        let v = crate::mem::ManuallyDrop::new(self);
+        let es = intrinsics::size_of::<T>();
+        let cap = if es == 0 { !0usize } else { v.cap * N };
+        unsafe { Vec::from_raw_parts(v.ptr as *mut T, v.len * N, cap) }
+    }
+}
+
 impl<T> IntoIterator for Vec<T> {
     type Item = T;
     type IntoIter = IntoIter<T>;
@@ -705,6 +895,24 @@ impl<T> DoubleEndedIterator for IntoIter<T> {
 
 impl<T> ExactSizeIterator for IntoIter<T> {}
 
+impl<T> FusedIterator for IntoIter<T> {}
+
+impl<T: Clone> Clone for IntoIter<T> {
+    fn clone(&self) -> IntoIter<T> {
+        let mut v = Vec::with_capacity(self.end - self.cur);
+        v.extend_from_slice(self.as_slice());
+        v.into_iter()
+    }
+}
+
+impl<T> crate::default::Default for IntoIter<T> {
+    fn default() -> IntoIter<T> {
+        Vec::new().into_iter()
+    }
+}
+
+// (Its drop only drops the T it holds: Rust's #[may_dangle].)
+#[may_dangle(T)]
 impl<T> crate::ops::Drop for IntoIter<T> {
     fn drop(&mut self) {
         unsafe {
@@ -738,6 +946,13 @@ unsafe impl<'a, T: crate::marker::Send> crate::marker::Send for Drain<'a, T> {}
 
 unsafe impl<'a, T: crate::marker::Sync> crate::marker::Sync for Drain<'a, T> {}
 
+impl<'a, T> Drain<'a, T> {
+    /// The elements not taken yet.
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { crate::slice::from_raw_parts((*self.vec).ptr.add(self.cur), self.end - self.cur) }
+    }
+}
+
 impl<'a, T> Iterator for Drain<'a, T> {
     type Item = T;
 
@@ -749,7 +964,25 @@ impl<'a, T> Iterator for Drain<'a, T> {
         self.cur += 1;
         Some(v)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.end - self.cur, Some(self.end - self.cur))
+    }
 }
+
+impl<'a, T> DoubleEndedIterator for Drain<'a, T> {
+    fn next_back(&mut self) -> Option<T> {
+        if self.cur == self.end {
+            return None;
+        }
+        self.end -= 1;
+        Some(unsafe { ptr::read((*self.vec).ptr.add(self.end)) })
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Drain<'a, T> {}
+
+impl<'a, T> FusedIterator for Drain<'a, T> {}
 
 impl<'a, T> crate::ops::Drop for Drain<'a, T> {
     fn drop(&mut self) {
@@ -763,6 +996,59 @@ impl<'a, T> crate::ops::Drop for Drain<'a, T> {
             let n = self.old_len - self.tail;
             ptr::copy(v.ptr.add(self.tail), v.ptr.add(start), n);
             v.len = start + n;
+        }
+    }
+}
+
+/// Vec::splice's: the elements removed; the replacing ones go in when it
+/// is dropped.
+pub struct Splice<'a, I: Iterator> {
+    drain: Drain<'a, I::Item>,
+    replace_with: I,
+}
+
+impl<'a, I: Iterator> Iterator for Splice<'a, I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        self.drain.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.drain.size_hint()
+    }
+}
+
+impl<'a, I: Iterator> DoubleEndedIterator for Splice<'a, I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        self.drain.next_back()
+    }
+}
+
+impl<'a, I: Iterator> ExactSizeIterator for Splice<'a, I> {}
+
+impl<'a, I: Iterator> crate::ops::Drop for Splice<'a, I> {
+    fn drop(&mut self) {
+        // The removed elements not taken are dropped, the new ones put
+        // where they were, and the tail moved after them (the drain's drop
+        // then only sets the length).
+        while let Some(x) = self.drain.next() {
+            crate::mem::drop(x);
+        }
+        let mut add: Vec<I::Item> = Vec::new();
+        add.extend(self.replace_with.by_ref());
+        unsafe {
+            let v = &mut *self.drain.vec;
+            let start = v.len;
+            let n = self.drain.old_len - self.drain.tail;
+            let k = add.len;
+            v.reserve(k + n);
+            ptr::copy(v.ptr.add(self.drain.tail), v.ptr.add(start + k), n);
+            ptr::copy_nonoverlapping(add.ptr, v.ptr.add(start), k);
+            add.len = 0;
+            v.len = start + k;
+            self.drain.tail = start + k;
+            self.drain.old_len = start + k + n;
         }
     }
 }
