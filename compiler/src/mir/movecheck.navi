@@ -203,6 +203,52 @@ impl Checker {
                 }
             }
         }
+        // The fields of each enum variant a part of which is a path, each a
+        // path of its own: dropped one by one once a part moved (an enum's
+        // open drop: plan, set_flags).
+        let mut i = 0;
+        while i < self.paths.len() {
+            let pl = self.paths[i].place.clone();
+            i += 1;
+            let mut k = 0;
+            while k + 1 < pl.proj.len() {
+                if pl.proj[k].kind == P_DOWNCAST && pl.proj[k + 1].kind == P_FIELD {
+                    let mut ep = Place {
+                        local: pl.local,
+                        proj: pl.proj[0..k].to_vec(),
+                    };
+                    let n = self.variant_fields(&ep, pl.proj[k].variant);
+                    // (One field: nothing is left when it moves.)
+                    if n < 2 {
+                        k += 1;
+                        continue;
+                    }
+                    let parent = self.path_of(&ep).0;
+                    ep = ep.downcast(pl.proj[k].variant);
+                    let mut j = 0;
+                    while j < n {
+                        let mut projs = ep.proj.clone();
+                        let mut fp = proj(P_FIELD);
+                        fp.field = j;
+                        projs.push(fp);
+                        self.child_path(parent, pl.local, &projs);
+                        j += 1;
+                    }
+                }
+                k += 1;
+            }
+        }
+    }
+
+    // How many fields variant v of the enum at place p has.
+    fn variant_fields(&mut self, p: &Place, v: usize) -> usize {
+        match place_type(self.info, self.f, p) {
+            Some(t) if t.kind == types::K_ADT => match self.info.adts.get(&t.d().id) {
+                Some(ai) if ai.is_enum && v < ai.variants.len() => ai.variants[v].fields.len(),
+                _ => 0,
+            },
+            _ => 0,
+        }
     }
 
     // i and every path under it.
@@ -1001,19 +1047,34 @@ impl Checker {
                 }
             }
             None => {
-                // (An enum part of which moved: dropped when what moved is
-                // still there, which is the flag of the part that differs.)
-                let mut part = pi;
-                for x in t.iter() {
-                    if has(&st.uninit, *x) != ru {
-                        part = *x;
-                        break;
-                    }
-                }
+                // (An enum part of which moved, Rust's open drop: all of it
+                // when it is all there, its own flag, which a move of any
+                // part clears; else the fields of the variant moved from,
+                // each by its flag, which that move set: set_flags.)
                 out.push(DropOf {
                     place: place.clone(),
-                    flag: Some(part),
+                    flag: Some(pi),
                 });
+                let n = place.proj.len();
+                for x in t.iter() {
+                    let xp = self.paths[*x].place.clone();
+                    if xp.proj.len() == n + 2
+                        && xp.proj[n].kind == P_DOWNCAST
+                        && xp.proj[n + 1].kind == P_FIELD
+                        && self.variant_fields(place, xp.proj[n].variant) > 1
+                    {
+                        let needs = match place_type(self.info, self.f, &xp) {
+                            Some(ft) => self.info.needs_drop(self.owner, ft),
+                            None => true,
+                        };
+                        if needs {
+                            out.push(DropOf {
+                                place: xp,
+                                flag: Some(*x),
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -1065,13 +1126,73 @@ impl Checker {
                 rv: Rvalue::Use(int_const(C_BOOL, if v { 1 } else { 0 }, bool_)),
             }
         };
-        // The flags under path i set to v.
+        // The flags under path i set to v; moved (false), the flags of the
+        // enums it is part of too (an enum part of which moved is not all
+        // there).
+        // (The flag of a field of an enum's variant says it is there to
+        // drop by itself: the enum is that variant and a part of it moved.
+        // Initialized whole, the enum's are false; a part moved, the
+        // variant's fields' are set if the enum was all there.)
         let mut under = |c: &Checker, i: usize, v: bool, out: &mut Vec<Stmt>| {
+            let n0 = c.paths[i].place.proj.len();
             let mut t: Vec<usize> = Vec::new();
             c.subtree(i, &mut t);
             for x in t.iter() {
                 if let Some(l) = flag_local.get(x) {
-                    out.push(set_to(*l, v));
+                    let xp = &c.paths[*x].place.proj;
+                    let mut in_variant = false;
+                    let mut k = n0;
+                    while k < xp.len() {
+                        if xp[k].kind == P_DOWNCAST {
+                            in_variant = true;
+                        }
+                        k += 1;
+                    }
+                    out.push(set_to(*l, v && !in_variant));
+                }
+            }
+            if !v {
+                let pp = c.paths[i].place.proj.clone();
+                let mut k = i;
+                while c.paths[k].parent >= 0 {
+                    let a = c.paths[k].parent as usize;
+                    let n = c.paths[a].place.proj.len();
+                    if n + 1 < pp.len() && pp[n].kind == P_DOWNCAST {
+                        let af = flag_local.get(&a).map(|l| *l);
+                        // The variant's fields: there by themselves now if
+                        // the enum was all there.
+                        for ch in c.paths[a].children.iter() {
+                            let cp = &c.paths[*ch].place.proj;
+                            if cp.len() == n + 2
+                                && cp[n].kind == P_DOWNCAST
+                                && cp[n].variant == pp[n].variant
+                            {
+                                if let (Some(cl), Some(al)) = (flag_local.get(ch), af) {
+                                    if cp[n + 1].field == pp[n + 1].field && pp.len() > n + 2 {
+                                        // (The field a deeper part of which
+                                        // moved: not dropped whole.)
+                                        out.push(set_to(*cl, false));
+                                    } else if cp[n + 1].field != pp[n + 1].field {
+                                        out.push(Stmt::Assign {
+                                            place: local_place(*cl),
+                                            rv: Rvalue::Bin {
+                                                op: BIT_OR,
+                                                x: copy(local_place(*cl)),
+                                                y: copy(local_place(al)),
+                                                ty: bool_,
+                                                pos: 0,
+                                                checked: false,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(al) = af {
+                            out.push(set_to(al, false));
+                        }
+                    }
+                    k = a;
                 }
             }
         };
@@ -1085,7 +1206,14 @@ impl Checker {
                 for (x, l) in flag_local.iter() {
                     let root = self.paths[*x].place.local;
                     let arg = root >= 1 && root <= f.nargs;
-                    stmts.push(set_to(*l, arg));
+                    // (An argument is there whole: its variants' fields are
+                    // not there by themselves.)
+                    let in_variant = self.paths[*x]
+                        .place
+                        .proj
+                        .iter()
+                        .any(|p: &Proj| p.kind == P_DOWNCAST);
+                    stmts.push(set_to(*l, arg && !in_variant));
                     poss.push(0);
                 }
             }
