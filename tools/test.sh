@@ -286,7 +286,7 @@ for f in tests/own/mir/*.navi; do
 done
 # tests/own/run: programs compiled and run (docs/codegen-own.md); x.navi's
 # output (stdout and stderr) is x.out, its exit status 0 or what a line
-# "// exit: n" says.
+# "// exit: n" says; its standard input x.in if there is one.
 exe=
 if [ "$os" = windows ]; then exe=.exe; fi
 for f in tests/own/run/*.navi; do
@@ -295,7 +295,9 @@ for f in tests/own/run/*.navi; do
 		echo "FAIL $f (build)"; head -20 "$tmp/own.out"; fail=1; continue
 	fi
 	st=0
-	"$tmp/own_run$exe" > "$tmp/own.out" 2>&1 || st=$?
+	in=/dev/null
+	if [ -f "${f%.navi}.in" ]; then in="${f%.navi}.in"; fi
+	"$tmp/own_run$exe" < "$in" > "$tmp/own.out" 2>&1 || st=$?
 	if [ "$st" != "${want:-0}" ]; then
 		echo "FAIL $f (exit status $st)"; head -20 "$tmp/own.out"; fail=1
 	elif cmp -s "$tmp/own.out" "${f%.navi}.out"; then echo "ok   $f"; else echo "FAIL $f"; diff "${f%.navi}.out" "$tmp/own.out" | head -20; fail=1; fi
