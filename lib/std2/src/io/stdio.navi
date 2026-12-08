@@ -9,11 +9,12 @@ use crate::{
     io::{LineWriter, Result, Write},
     marker::{Send, Sync},
     ops::{Deref, DerefMut, Drop},
+    option::Option::{self, None, Some},
     result::Result::{Err, Ok},
     string::String,
     sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         futex::RawMutex,
     },
     vec::Vec,
@@ -217,9 +218,49 @@ impl IsTerminal for Stderr {
     }
 }
 
-// print's: x (and a newline) to the stream, its lock held; a failure
-// panics (Rust's "failed printing to stdout").
+// Whether any thread has captured its output (Rust's
+// OUTPUT_CAPTURE_USED: the thread local is not looked at before).
+static OUTPUT_CAPTURE_USED: AtomicBool = AtomicBool::new(false);
+
+#[thread_local]
+static OUTPUT_CAPTURE: Cell<Option<Arc<crate::sync::Mutex<Vec<u8>>>>> = Cell::new(None);
+
+/// Where this thread's print, eprint and panic messages go instead of the
+/// standard streams (None: back to them); the one before. (Rust's
+/// io::set_output_capture, what the test harness uses; threads this
+/// thread starts get it too.)
+#[doc(hidden)]
+pub fn set_output_capture(
+    sink: Option<Arc<crate::sync::Mutex<Vec<u8>>>>,
+) -> Option<Arc<crate::sync::Mutex<Vec<u8>>>> {
+    if sink.is_none() && !OUTPUT_CAPTURE_USED.load(Ordering::Relaxed) {
+        return None;
+    }
+    OUTPUT_CAPTURE_USED.store(true, Ordering::Relaxed);
+    OUTPUT_CAPTURE.replace(sink)
+}
+
+/// This thread's capture (a new thread's start: it inherits it).
+pub(crate) fn output_capture() -> Option<Arc<crate::sync::Mutex<Vec<u8>>>> {
+    if !OUTPUT_CAPTURE_USED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let c = OUTPUT_CAPTURE.take();
+    OUTPUT_CAPTURE.set(c.clone());
+    c
+}
+
+// print's: x (and a newline) to the stream, its lock held, or to the
+// thread's capture; a failure panics (Rust's "failed printing to stdout").
 pub(crate) fn print_to<T: Display>(err: bool, x: T, nl: bool) {
+    if let Some(c) = output_capture() {
+        let mut v = match c.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let _ = write_display(&mut *v, x, nl);
+        return;
+    }
     let r = if err {
         let mut l = stderr().lock();
         write_display(&mut l, x, nl)

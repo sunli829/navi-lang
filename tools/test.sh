@@ -316,6 +316,22 @@ st=0
 if [ "$st" = 0 ] || [ "$st" = 101 ]; then
 	echo "FAIL tests/own/abort (exit status $st)"; fail=1
 elif grep -v '^navi: ' "$tmp/abort.out" | cmp -s - tests/own/abort/want.out; then echo "ok   tests/own/abort"; else echo "FAIL tests/own/abort"; diff tests/own/abort/want.out "$tmp/abort.out" | head; fail=1; fi
+# navi test with ownership semantics: tests/own/harness's passing and
+# failing tests (panic messages name the file: left out); tests/own/test's
+# #[test] functions all pass.
+set +e
+"$navi" test tests/own/harness/harness.navi > "$tmp/own_harness.out" 2>/dev/null
+code=$?
+set -e
+got_out=$(grep -v ' panicked at ' "$tmp/own_harness.out")
+if [ "$got_out" = "$(cat tests/own/harness/expected.out)" ] && [ "$code" = 1 ]; then
+	echo "ok   navi test tests/own/harness"
+else
+	echo "FAIL navi test tests/own/harness (exit $code)"; echo "$got_out"; fail=1
+fi
+if ls tests/own/test/*.navi > /dev/null 2>&1; then
+	"$navi" test --timeout 5m tests/own/test/*.navi || fail=1
+fi
 if [ -n "$old_std" ]; then NAVI_STD=$old_std; else unset NAVI_STD; fi
 # Dependencies (see compiler/src/deps.navi): app needs foo (a path, as f)
 # and bar v1.0.0 (git); foo needs util (a path) and bar v1.1.0, so both
