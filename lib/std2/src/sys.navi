@@ -35,7 +35,7 @@ extern "C" {
 
 /// Writes all n bytes at p to file descriptor fd (as far as it takes
 /// them).
-pub fn write(fd: i32, p: *const u8, n: usize) {
+pub fn write_raw(fd: i32, p: *const u8, n: usize) {
     let mut done = 0;
     while done < n {
         let k = unsafe { c_write(fd, p.add(done), n - done) };
@@ -156,6 +156,28 @@ pub fn monotonic_now() -> crate::time::Duration {
     let secs = c / f;
     let nanos = (c % f) * 1_000_000_000 / f;
     crate::time::Duration::new(secs as u64, nanos as u32)
+}
+
+/// The system clock (SystemTime's): nanoseconds since the Unix epoch.
+#[cfg(not(target_os = "windows"))]
+pub fn realtime_now() -> i128 {
+    let mut ts = [0i64; 2];
+    // CLOCK_REALTIME
+    unsafe { clock_gettime(0, &mut ts as *mut [i64; 2] as *mut i64) };
+    ts[0] as i128 * 1_000_000_000 + ts[1] as i128
+}
+
+#[cfg(target_os = "windows")]
+extern "C" {
+    fn GetSystemTimePreciseAsFileTime(ft: *mut u64);
+}
+
+#[cfg(target_os = "windows")]
+pub fn realtime_now() -> i128 {
+    let mut ft: u64 = 0;
+    unsafe { GetSystemTimePreciseAsFileTime(&mut ft as *mut u64) };
+    // 100 ns units since 1601.
+    (ft as i128 - 116_444_736_000_000_000) * 100
 }
 
 // --- Threads -----------------------------------------------------------------
@@ -874,144 +896,195 @@ pub fn error_string(code: i32) -> crate::string::String {
     crate::string::String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
-// --- File descriptors (handles on Windows)
-// ------------------------------------
+// --- Files, directories, the environment and processes --------------------
 
+// Each platform's module has the same functions; descriptors and handles
+// are i64 (-1: none).
 #[cfg(not(target_os = "windows"))]
-extern "C" {
-    #[link_name = "read"]
-    fn c_read(fd: i32, buf: *mut u8, n: usize) -> isize;
-    #[link_name = "close"]
-    fn c_close(fd: i32) -> i32;
-    fn isatty(fd: i32) -> i32;
+mod unix;
+#[cfg(not(target_os = "windows"))]
+pub use self::unix::*;
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use self::windows::*;
+use crate::{
+    ffi::{OsStr, OsString},
+    io,
+    option::Option::{self, None, Some},
+    result::Result::{Err, Ok},
+    vec::Vec,
+};
+
+/// An open file descriptor (a handle on Windows), closed when dropped (as
+/// Rust's OwnedFd and OwnedHandle).
+pub struct FileDesc {
+    fd: i64,
 }
 
-/// Reads into buf from fd (EINTR retried): how many bytes.
-#[cfg(not(target_os = "windows"))]
-pub fn fd_read(fd: usize, buf: &mut [u8]) -> crate::io::Result<usize> {
-    loop {
-        let n = if buf.len() > 0x7fff_f000 {
-            0x7fff_f000
-        } else {
-            buf.len()
-        };
-        let r = unsafe { c_read(fd as i32, buf.as_mut_ptr(), n) };
-        if r >= 0 {
-            return crate::result::Result::Ok(r as usize);
-        }
-        let e = last_errno();
-        if e != 4 {
-            return crate::result::Result::Err(crate::io::Error::from_raw_os_error(e));
-        }
+impl FileDesc {
+    pub fn new(fd: i64) -> FileDesc {
+        FileDesc { fd }
+    }
+
+    /// The descriptor.
+    pub fn raw(&self) -> i64 {
+        self.fd
+    }
+
+    /// The descriptor, no longer closed by this.
+    pub fn into_raw(self) -> i64 {
+        let fd = self.fd;
+        crate::mem::forget(self);
+        fd
+    }
+
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        read(self.fd, buf)
+    }
+
+    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        write(self.fd, buf)
+    }
+
+    /// A second descriptor for the same file.
+    pub fn duplicate(&self) -> io::Result<FileDesc> {
+        Ok(FileDesc::new(dup(self.fd)?))
     }
 }
 
-/// Writes from buf to fd (EINTR retried): how many bytes.
-#[cfg(not(target_os = "windows"))]
-pub fn fd_write(fd: usize, buf: &[u8]) -> crate::io::Result<usize> {
-    loop {
-        let n = if buf.len() > 0x7fff_f000 {
-            0x7fff_f000
-        } else {
-            buf.len()
-        };
-        let r = unsafe { c_write(fd as i32, buf.as_ptr(), n) };
-        if r >= 0 {
-            return crate::result::Result::Ok(r as usize);
-        }
-        let e = last_errno();
-        if e != 4 {
-            return crate::result::Result::Err(crate::io::Error::from_raw_os_error(e));
-        }
+impl crate::ops::Drop for FileDesc {
+    fn drop(&mut self) {
+        // (As Rust's: an error closing is ignored.)
+        let _ = close(self.fd);
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn fd_close(fd: usize) {
-    unsafe { c_close(fd as i32) };
+impl crate::fmt::Debug for FileDesc {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        crate::fmt::Debug::fmt(&self.fd, f)
+    }
 }
 
-/// The standard input's, output's or error's fd (0, 1, 2).
-#[cfg(not(target_os = "windows"))]
-pub fn std_fd(n: u32) -> usize {
-    n as usize
+/// What stat says about a file. Times are nanoseconds since the Unix
+/// epoch. On Windows mode is made up (the S_IF* type bits, 0o444 or 0o666)
+/// and attrib holds the file attributes.
+#[derive(Clone, Debug)]
+pub struct FileAttr {
+    pub mode: u32,
+    pub size: u64,
+    pub atime: i128,
+    pub mtime: i128,
+    pub ctime: i128,
+    pub btime: i128,
+    pub has_btime: bool,
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+    pub blksize: u64,
+    pub blocks: u64,
+    pub attrib: u32,
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn is_terminal(fd: usize) -> bool {
-    unsafe { isatty(fd as i32) != 0 }
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFIFO: u32 = 0o010000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFSOCK: u32 = 0o140000;
+
+/// How open treats an existing or missing file.
+pub const OPEN_EXISTING: u8 = 0;
+pub const OPEN_CREATE: u8 = 1;
+pub const OPEN_TRUNCATE: u8 = 2;
+pub const OPEN_CREATE_TRUNCATE: u8 = 3;
+pub const OPEN_CREATE_NEW: u8 = 4;
+
+/// What a child's standard stream is connected to.
+pub const STDIO_INHERIT: u8 = 0;
+pub const STDIO_NULL: u8 = 1;
+pub const STDIO_FD: u8 = 2;
+
+/// A directory entry as read_dir lists it: the name and the type when
+/// the directory says (0: unknown, else the S_IF* bits).
+pub struct DirEnt {
+    pub name: OsString,
+    pub typ: u32,
 }
 
-#[cfg(target_os = "windows")]
-extern "C" {
-    fn ReadFile(h: usize, buf: *mut u8, n: u32, done: *mut u32, ov: *mut u8) -> i32;
-    fn GetConsoleMode(h: usize, mode: *mut u32) -> i32;
+/// A nul-terminated copy of s (InvalidInput if s has a nul byte).
+pub fn cstring(s: &OsStr) -> io::Result<Vec<u8>> {
+    let b = s.as_encoded_bytes();
+    if b.contains(&0) {
+        return Err(io::Error::from_static(
+            io::ErrorKind::InvalidInput,
+            "file name contained an unexpected NUL byte",
+        ));
+    }
+    let mut v: Vec<u8> = Vec::with_capacity(b.len() + 1);
+    v.extend_from_slice(b);
+    v.push(0);
+    Ok(v)
 }
 
-#[cfg(target_os = "windows")]
-pub fn fd_read(fd: usize, buf: &mut [u8]) -> crate::io::Result<usize> {
-    let n = if buf.len() > 0x4000_0000 {
-        0x4000_0000
-    } else {
-        buf.len()
-    };
-    let mut done: u32 = 0;
-    if unsafe {
-        ReadFile(
-            fd,
-            buf.as_mut_ptr(),
-            n as u32,
-            &mut done as *mut u32,
-            0usize as *mut u8,
-        )
-    } == 0
-    {
-        let e = last_errno();
-        // ERROR_BROKEN_PIPE: the writer is gone, the end of the input.
-        if e == 109 {
-            return crate::result::Result::Ok(0);
+/// The bytes at a C pointer, up to the nul (copied).
+pub fn from_cstr(p: *const u8) -> OsString {
+    let mut n = 0;
+    unsafe {
+        while *p.add(n) != 0 {
+            n += 1;
         }
-        return crate::result::Result::Err(crate::io::Error::from_raw_os_error(e));
+        OsString::from_vec(crate::slice::from_raw_parts(p, n).to_vec())
     }
-    crate::result::Result::Ok(done as usize)
 }
 
-#[cfg(target_os = "windows")]
-pub fn fd_write(fd: usize, buf: &[u8]) -> crate::io::Result<usize> {
-    let n = if buf.len() > 0x4000_0000 {
-        0x4000_0000
-    } else {
-        buf.len()
-    };
-    let mut done: u32 = 0;
-    if unsafe {
-        WriteFile(
-            fd,
-            buf.as_ptr(),
-            n as u32,
-            &mut done as *mut u32,
-            0usize as *mut u8,
-        )
-    } == 0
-    {
-        return crate::result::Result::Err(crate::io::Error::last_os_error());
+/// A zeroed buffer of n bytes.
+pub fn zeroed(n: usize) -> Vec<u8> {
+    crate::vec::from_elem(0u8, n)
+}
+
+pub fn rd_u16(b: &[u8], at: usize) -> u64 {
+    b[at] as u64 | (b[at + 1] as u64) << 8
+}
+
+pub fn rd_u32(b: &[u8], at: usize) -> u64 {
+    rd_u16(b, at) | rd_u16(b, at + 2) << 16
+}
+
+pub fn rd_u64(b: &[u8], at: usize) -> u64 {
+    rd_u32(b, at) | rd_u32(b, at + 4) << 32
+}
+
+pub fn wr_u32(b: &mut [u8], at: usize, v: u64) {
+    let mut i = 0;
+    while i < 4 {
+        b[at + i] = (v >> (8 * i) as u32) as u8;
+        i += 1;
     }
-    crate::result::Result::Ok(done as usize)
 }
 
-#[cfg(target_os = "windows")]
-pub fn fd_close(fd: usize) {
-    unsafe { CloseHandle(fd) };
+pub fn wr_u64(b: &mut [u8], at: usize, v: u64) {
+    wr_u32(b, at, v & 0xffffffff);
+    wr_u32(b, at + 4, v >> 32);
 }
 
-#[cfg(target_os = "windows")]
-pub fn std_fd(n: u32) -> usize {
-    // STD_INPUT_HANDLE is -10, output -11, error -12.
-    unsafe { GetStdHandle((-10 - n as i32) as u32) }
-}
-
-#[cfg(target_os = "windows")]
-pub fn is_terminal(fd: usize) -> bool {
-    let mut m: u32 = 0;
-    unsafe { GetConsoleMode(fd, &mut m as *mut u32) != 0 }
+/// Splits "NAME=value" (a name may start with '=', as Windows' "=C:").
+pub fn split_env(s: &OsStr) -> Option<(OsString, OsString)> {
+    let b = s.as_encoded_bytes();
+    let mut i = 1;
+    while i < b.len() {
+        if b[i] == b'=' {
+            return Some((
+                OsString::from_vec(b[0..i].to_vec()),
+                OsString::from_vec(b[i + 1..].to_vec()),
+            ));
+        }
+        i += 1;
+    }
+    None
 }

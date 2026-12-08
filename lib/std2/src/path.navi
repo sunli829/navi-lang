@@ -1,0 +1,789 @@
+//! Paths, as Rust's std::path: Path (borrowed) and PathBuf (owned) over
+//! OsStr, parsed into Components (Unix: / only; Windows: / and \ and a
+//! drive prefix such as C:).
+
+use crate::{
+    borrow::{Borrow, Cow, ToOwned},
+    cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
+    convert::{AsRef, From},
+    error,
+    ffi::{OsStr, OsString},
+    fmt,
+    hash::{Hash, Hasher},
+    iter::{DoubleEndedIterator, Extend, FromIterator, IntoIterator, Iterator},
+    ops::Deref,
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    string::String,
+    vec::Vec,
+};
+
+#[cfg(not(target_os = "windows"))]
+const WINDOWS: bool = false;
+#[cfg(target_os = "windows")]
+const WINDOWS: bool = true;
+
+#[cfg(not(target_os = "windows"))]
+pub const MAIN_SEPARATOR: char = '/';
+#[cfg(not(target_os = "windows"))]
+pub const MAIN_SEPARATOR_STR: &str = "/";
+#[cfg(target_os = "windows")]
+pub const MAIN_SEPARATOR: char = '\\';
+#[cfg(target_os = "windows")]
+pub const MAIN_SEPARATOR_STR: &str = "\\";
+
+/// Whether c separates a path's components here.
+pub fn is_separator(c: char) -> bool {
+    c == '/' || WINDOWS && c == '\\'
+}
+
+fn is_sep_byte(b: u8) -> bool {
+    b == b'/' || WINDOWS && b == b'\\'
+}
+
+// The length of a Windows drive prefix (C:), 0 if none (or not Windows).
+fn prefix_len(b: &[u8]) -> usize {
+    if WINDOWS && b.len() >= 2 && b[1] == b':' && (b[0] as char).is_ascii_alphabetic() {
+        2
+    } else {
+        0
+    }
+}
+
+/// A Windows path's prefix (a drive), as Rust's.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PrefixComponent<'a> {
+    raw: &'a OsStr,
+}
+
+impl<'a> PrefixComponent<'a> {
+    pub fn as_os_str(&self) -> &'a OsStr {
+        self.raw
+    }
+}
+
+/// A part of a path.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Component<'a> {
+    Prefix(PrefixComponent<'a>),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(&'a OsStr),
+}
+
+impl<'a> Component<'a> {
+    /// The text of the component.
+    pub fn as_os_str(self) -> &'a OsStr {
+        match self {
+            Component::Prefix(p) => p.as_os_str(),
+            Component::RootDir => OsStr::new(MAIN_SEPARATOR_STR),
+            Component::CurDir => OsStr::new("."),
+            Component::ParentDir => OsStr::new(".."),
+            Component::Normal(s) => s,
+        }
+    }
+}
+
+impl<'a> AsRef<OsStr> for Component<'a> {
+    fn as_ref(&self) -> &OsStr {
+        self.as_os_str()
+    }
+}
+
+impl<'a> AsRef<Path> for Component<'a> {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_os_str())
+    }
+}
+
+/// A path: borrowed.
+#[repr(transparent)]
+pub struct Path {
+    inner: OsStr,
+}
+
+/// A path: owned.
+#[derive(Clone, Default)]
+pub struct PathBuf {
+    inner: OsString,
+}
+
+/// Path::strip_prefix's error.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StripPrefixError(());
+
+impl fmt::Display for StripPrefixError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("prefix not found")
+    }
+}
+
+impl error::Error for StripPrefixError {}
+
+impl Path {
+    /// s as a Path.
+    pub fn new<S: AsRef<OsStr> + ?crate::marker::Sized>(s: &S) -> &Path {
+        let o: &OsStr = s.as_ref();
+        unsafe { &*(o as *const OsStr as *const Path) }
+    }
+
+    fn from_bytes(b: &[u8]) -> &Path {
+        Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(b) })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.inner.as_encoded_bytes()
+    }
+
+    pub fn as_os_str(&self) -> &OsStr {
+        &self.inner
+    }
+
+    pub fn to_str(&self) -> Option<&str> {
+        self.inner.to_str()
+    }
+
+    pub fn to_string_lossy(&self) -> Cow<str> {
+        self.inner.to_string_lossy()
+    }
+
+    pub fn to_path_buf(&self) -> PathBuf {
+        PathBuf {
+            inner: self.inner.to_os_string(),
+        }
+    }
+
+    /// Whether it starts at a root (Windows: with a prefix too).
+    pub fn is_absolute(&self) -> bool {
+        let b = self.bytes();
+        if WINDOWS {
+            let p = prefix_len(b);
+            p > 0 && b.len() > p && is_sep_byte(b[p])
+        } else {
+            self.has_root()
+        }
+    }
+
+    pub fn is_relative(&self) -> bool {
+        !self.is_absolute()
+    }
+
+    /// Whether it has a root (/ after any prefix).
+    pub fn has_root(&self) -> bool {
+        let b = self.bytes();
+        let p = prefix_len(b);
+        b.len() > p && is_sep_byte(b[p])
+    }
+
+    /// The components.
+    pub fn components(&self) -> Components {
+        Components::new(self)
+    }
+
+    /// The components as OsStrs.
+    pub fn iter(&self) -> Iter {
+        Iter {
+            inner: self.components(),
+        }
+    }
+
+    /// Without its last component (None for a root or prefix alone, or "").
+    pub fn parent(&self) -> Option<&Path> {
+        let mut c = self.components();
+        match c.next_back() {
+            Some(Component::Normal(_)) | Some(Component::CurDir) | Some(Component::ParentDir) => {
+                Some(c.as_path())
+            }
+            _ => None,
+        }
+    }
+
+    /// self, its parent, its parent's ...
+    pub fn ancestors(&self) -> Ancestors {
+        Ancestors { next: Some(self) }
+    }
+
+    /// The last component, if it is a name.
+    pub fn file_name(&self) -> Option<&OsStr> {
+        match self.components().next_back() {
+            Some(Component::Normal(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// self without base at its start.
+    pub fn strip_prefix<P: AsRef<Path>>(&self, base: P) -> Result<&Path, StripPrefixError> {
+        let base: &Path = base.as_ref();
+        let mut a = self.components();
+        let mut b = base.components();
+        loop {
+            let mut next = a.clone();
+            match (next.next(), b.next()) {
+                (Some(x), Some(y)) => {
+                    if x != y {
+                        return Err(StripPrefixError(()));
+                    }
+                    a = next;
+                }
+                (_, None) => return Ok(a.as_path()),
+                (None, Some(_)) => return Err(StripPrefixError(())),
+            }
+        }
+    }
+
+    /// Whether base's components start self's.
+    pub fn starts_with<P: AsRef<Path>>(&self, base: P) -> bool {
+        self.strip_prefix(base).is_ok()
+    }
+
+    /// Whether child's components end self's.
+    pub fn ends_with<P: AsRef<Path>>(&self, child: P) -> bool {
+        let child: &Path = child.as_ref();
+        let mut a = self.components();
+        let mut b = child.components();
+        loop {
+            match (a.next_back(), b.next_back()) {
+                (Some(x), Some(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (_, None) => return true,
+                (None, Some(_)) => return false,
+            }
+        }
+    }
+
+    // file_name split at its last dot: (before, after) as Rust's
+    // (a leading dot belongs to the stem: .bashrc has no extension).
+    fn split_name(&self) -> Option<(&OsStr, Option<&OsStr>)> {
+        let name = self.file_name()?;
+        let b = name.as_encoded_bytes();
+        if b == b".." {
+            return Some((name, None));
+        }
+        let mut i = b.len();
+        while i > 0 && b[i - 1] != b'.' {
+            i -= 1;
+        }
+        if i <= 1 {
+            return Some((name, None));
+        }
+        unsafe {
+            Some((
+                OsStr::from_encoded_bytes_unchecked(&b[..i - 1]),
+                Some(OsStr::from_encoded_bytes_unchecked(&b[i..])),
+            ))
+        }
+    }
+
+    /// The file name without its extension.
+    pub fn file_stem(&self) -> Option<&OsStr> {
+        match self.split_name() {
+            Some((s, _)) => Some(s),
+            None => None,
+        }
+    }
+
+    /// The file name's extension (after its last dot).
+    pub fn extension(&self) -> Option<&OsStr> {
+        match self.split_name() {
+            Some((_, e)) => e,
+            None => None,
+        }
+    }
+
+    /// self with path after it (path itself if absolute).
+    pub fn join<P: AsRef<Path>>(&self, path: P) -> PathBuf {
+        let mut b = self.to_path_buf();
+        b.push(path);
+        b
+    }
+
+    pub fn with_file_name<S: AsRef<OsStr>>(&self, file_name: S) -> PathBuf {
+        let mut b = self.to_path_buf();
+        b.set_file_name(file_name);
+        b
+    }
+
+    pub fn with_extension<S: AsRef<OsStr>>(&self, extension: S) -> PathBuf {
+        let mut b = self.to_path_buf();
+        b.set_extension(extension);
+        b
+    }
+
+    /// For printing (invalid UTF-8 replaced).
+    pub fn display(&self) -> Display {
+        Display { path: self }
+    }
+}
+
+/// Path::display's.
+pub struct Display<'a> {
+    path: &'a Path,
+}
+
+impl<'a> fmt::Display for Display<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad(&*self.path.to_string_lossy())
+    }
+}
+
+impl<'a> fmt::Debug for Display<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(self.path, f)
+    }
+}
+
+impl fmt::Debug for Path {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(&self.inner, f)
+    }
+}
+
+/// Path::components's: the parts, in order (a root, . only at the start,
+/// separators and trailing ones skipped).
+#[derive(Clone)]
+pub struct Components<'a> {
+    path: &'a Path,
+    // Each part and its byte range.
+    parts: Vec<(Component<'a>, usize, usize)>,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Components<'a> {
+    fn new(path: &'a Path) -> Components<'a> {
+        let b = path.bytes();
+        let mut parts: Vec<(Component<'a>, usize, usize)> = Vec::new();
+        let p = prefix_len(b);
+        let mut i = 0;
+        if p > 0 {
+            parts.push((
+                Component::Prefix(PrefixComponent {
+                    raw: unsafe { OsStr::from_encoded_bytes_unchecked(&b[..p]) },
+                }),
+                0,
+                p,
+            ));
+            i = p;
+        }
+        if i < b.len() && is_sep_byte(b[i]) {
+            parts.push((Component::RootDir, i, i + 1));
+            i += 1;
+        }
+        let mut first = true;
+        while i < b.len() {
+            let start = i;
+            while i < b.len() && !is_sep_byte(b[i]) {
+                i += 1;
+            }
+            let part = &b[start..i];
+            if part.len() > 0 {
+                if part == b"." {
+                    // (Only a relative path's first: ./a.)
+                    if first && parts.len() == 0 {
+                        parts.push((Component::CurDir, start, i));
+                    }
+                } else if part == b".." {
+                    parts.push((Component::ParentDir, start, i));
+                } else {
+                    parts.push((
+                        Component::Normal(unsafe { OsStr::from_encoded_bytes_unchecked(part) }),
+                        start,
+                        i,
+                    ));
+                }
+                first = false;
+            }
+            while i < b.len() && is_sep_byte(b[i]) {
+                i += 1;
+            }
+        }
+        let n = parts.len();
+        Components {
+            path,
+            parts,
+            front: 0,
+            back: n,
+        }
+    }
+
+    /// What is left of the path.
+    pub fn as_path(&self) -> &'a Path {
+        if self.front >= self.back {
+            return Path::from_bytes(b"");
+        }
+        let start = self.parts[self.front].1;
+        let end = self.parts[self.back - 1].2;
+        Path::from_bytes(&self.path.bytes()[start..end])
+    }
+}
+
+impl<'a> Iterator for Components<'a> {
+    type Item = Component<'a>;
+
+    fn next(&mut self) -> Option<Component<'a>> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.front += 1;
+        Some(self.parts[self.front - 1].0)
+    }
+}
+
+impl<'a> DoubleEndedIterator for Components<'a> {
+    fn next_back(&mut self) -> Option<Component<'a>> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(self.parts[self.back].0)
+    }
+}
+
+impl<'a> fmt::Debug for Components<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+/// Path::iter's.
+#[derive(Clone)]
+pub struct Iter<'a> {
+    inner: Components<'a>,
+}
+
+impl<'a> Iterator for Iter<'a> {
+    type Item = &'a OsStr;
+
+    fn next(&mut self) -> Option<&'a OsStr> {
+        match self.inner.next() {
+            Some(c) => Some(c.as_os_str()),
+            None => None,
+        }
+    }
+}
+
+impl<'a> DoubleEndedIterator for Iter<'a> {
+    fn next_back(&mut self) -> Option<&'a OsStr> {
+        match self.inner.next_back() {
+            Some(c) => Some(c.as_os_str()),
+            None => None,
+        }
+    }
+}
+
+/// Path::ancestors's.
+pub struct Ancestors<'a> {
+    next: Option<&'a Path>,
+}
+
+impl<'a> Iterator for Ancestors<'a> {
+    type Item = &'a Path;
+
+    fn next(&mut self) -> Option<&'a Path> {
+        let p = self.next?;
+        self.next = p.parent();
+        Some(p)
+    }
+}
+
+impl PathBuf {
+    pub fn new() -> PathBuf {
+        PathBuf {
+            inner: OsString::new(),
+        }
+    }
+
+    pub fn with_capacity(capacity: usize) -> PathBuf {
+        PathBuf {
+            inner: OsString::with_capacity(capacity),
+        }
+    }
+
+    pub fn as_path(&self) -> &Path {
+        Path::new(self.inner.as_os_str())
+    }
+
+    /// Appends path (replacing self if path is absolute).
+    pub fn push<P: AsRef<Path>>(&mut self, path: P) {
+        let p: &Path = path.as_ref();
+        if p.is_absolute() || p.has_root() && !WINDOWS {
+            self.inner = p.inner.to_os_string();
+            return;
+        }
+        let v = self.inner.as_mut_vec();
+        if v.len() > 0 && !is_sep_byte(v[v.len() - 1]) {
+            v.push(MAIN_SEPARATOR as u8);
+        }
+        v.extend_from_slice(p.bytes());
+    }
+
+    /// Truncates to its parent: whether there was one.
+    pub fn pop(&mut self) -> bool {
+        let n = match self.as_path().parent() {
+            Some(p) => p.bytes().len(),
+            None => return false,
+        };
+        self.inner.as_mut_vec().truncate(n);
+        true
+    }
+
+    /// Replaces the file name (or appends one).
+    pub fn set_file_name<S: AsRef<OsStr>>(&mut self, file_name: S) {
+        if self.file_name().is_some() {
+            self.pop();
+        }
+        let o: &OsStr = file_name.as_ref();
+        self.push(Path::new(o));
+    }
+
+    /// Replaces the extension (empty: removes it): whether there was a
+    /// file name.
+    pub fn set_extension<S: AsRef<OsStr>>(&mut self, extension: S) -> bool {
+        let stem_end = {
+            let stem = match self.file_stem() {
+                Some(s) => s,
+                None => return false,
+            };
+            let base = self.inner.as_encoded_bytes().as_ptr() as usize;
+            stem.as_encoded_bytes().as_ptr() as usize - base + stem.len()
+        };
+        let v = self.inner.as_mut_vec();
+        v.truncate(stem_end);
+        let e: &OsStr = extension.as_ref();
+        if e.len() > 0 {
+            v.push(b'.');
+            v.extend_from_slice(e.as_encoded_bytes());
+        }
+        true
+    }
+
+    pub fn into_os_string(self) -> OsString {
+        self.inner
+    }
+
+    pub fn as_mut_os_string(&mut self) -> &mut OsString {
+        &mut self.inner
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    pub fn into_boxed_path(self) -> crate::boxed::Box<Path> {
+        let b = self.inner.into_boxed_os_str();
+        unsafe { crate::boxed::Box::from_raw(crate::boxed::Box::into_raw(b) as *mut Path) }
+    }
+}
+
+impl Deref for PathBuf {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl fmt::Debug for PathBuf {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(self.as_path(), f)
+    }
+}
+
+impl From<String> for PathBuf {
+    fn from(s: String) -> PathBuf {
+        PathBuf {
+            inner: OsString::from(s),
+        }
+    }
+}
+
+impl<'a> From<&'a str> for PathBuf {
+    fn from(s: &'a str) -> PathBuf {
+        PathBuf {
+            inner: OsString::from(s),
+        }
+    }
+}
+
+impl From<OsString> for PathBuf {
+    fn from(s: OsString) -> PathBuf {
+        PathBuf { inner: s }
+    }
+}
+
+impl<'a> From<&'a Path> for PathBuf {
+    fn from(p: &'a Path) -> PathBuf {
+        p.to_path_buf()
+    }
+}
+
+impl From<PathBuf> for OsString {
+    fn from(p: PathBuf) -> OsString {
+        p.inner
+    }
+}
+
+impl AsRef<Path> for Path {
+    fn as_ref(&self) -> &Path {
+        self
+    }
+}
+
+impl AsRef<Path> for PathBuf {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl AsRef<Path> for str {
+    fn as_ref(&self) -> &Path {
+        Path::new(self)
+    }
+}
+
+impl AsRef<Path> for String {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+}
+
+impl AsRef<Path> for OsStr {
+    fn as_ref(&self) -> &Path {
+        Path::new(self)
+    }
+}
+
+impl AsRef<Path> for OsString {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_os_str())
+    }
+}
+
+impl<'a> AsRef<Path> for Cow<'a, OsStr> {
+    fn as_ref(&self) -> &Path {
+        let o: &OsStr = self;
+        Path::new(o)
+    }
+}
+
+impl AsRef<OsStr> for Path {
+    fn as_ref(&self) -> &OsStr {
+        &self.inner
+    }
+}
+
+impl AsRef<OsStr> for PathBuf {
+    fn as_ref(&self) -> &OsStr {
+        self.inner.as_os_str()
+    }
+}
+
+impl Borrow<Path> for PathBuf {
+    fn borrow(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl ToOwned for Path {
+    type Owned = PathBuf;
+
+    fn to_owned(&self) -> PathBuf {
+        self.to_path_buf()
+    }
+}
+
+impl PartialEq for Path {
+    fn eq(&self, other: &Path) -> bool {
+        self.components().eq(other.components())
+    }
+}
+
+impl Eq for Path {}
+
+impl PartialOrd for Path {
+    fn partial_cmp(&self, other: &Path) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Path {
+    fn cmp(&self, other: &Path) -> Ordering {
+        self.components().cmp(other.components())
+    }
+}
+
+impl Hash for Path {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for c in self.components() {
+            c.as_os_str().hash(state);
+        }
+    }
+}
+
+impl PartialEq for PathBuf {
+    fn eq(&self, other: &PathBuf) -> bool {
+        self.as_path() == other.as_path()
+    }
+}
+
+impl Eq for PathBuf {}
+
+impl PartialOrd for PathBuf {
+    fn partial_cmp(&self, other: &PathBuf) -> Option<Ordering> {
+        Some(self.as_path().cmp(other.as_path()))
+    }
+}
+
+impl Ord for PathBuf {
+    fn cmp(&self, other: &PathBuf) -> Ordering {
+        self.as_path().cmp(other.as_path())
+    }
+}
+
+impl Hash for PathBuf {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_path().hash(state)
+    }
+}
+
+impl<P: AsRef<Path>> FromIterator<P> for PathBuf {
+    fn from_iter<I: IntoIterator<Item = P>>(iter: I) -> PathBuf {
+        let mut b = PathBuf::new();
+        b.extend(iter);
+        b
+    }
+}
+
+impl<P: AsRef<Path>> Extend<P> for PathBuf {
+    fn extend<I: IntoIterator<Item = P>>(&mut self, iter: I) {
+        for p in iter {
+            self.push(p);
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Path {
+    type Item = &'a OsStr;
+    type IntoIter = Iter<'a>;
+
+    fn into_iter(self) -> Iter<'a> {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a PathBuf {
+    type Item = &'a OsStr;
+    type IntoIter = Iter<'a>;
+
+    fn into_iter(self) -> Iter<'a> {
+        self.iter()
+    }
+}

@@ -136,11 +136,23 @@ impl Builder {
             return op;
         }
         let t = self.type_of(x);
+        // (Ownership semantics: a &mut a variable holds is reborrowed, as
+        // Rust's coercions do: the variable stays usable.)
+        let mut op = op;
+        let reborrow = self.own
+            && t.kind == types::K_REF
+            && t.is_mut
+            && op.is_place()
+            && (op.place().proj.len() > 0 || self.fn_.locals[op.place().local].name.len() > 0);
         if a.autoref > 0 && a.derefs > 0 {
             // Deref coercion: &T -> &U through Deref.
-            let tmp = self.temp(t);
-            self.assign(tmp.clone(), Rvalue::Use(op));
-            let mut p = tmp.deref();
+            let mut p = if reborrow {
+                op.place().deref()
+            } else {
+                let tmp = self.temp(t);
+                self.assign(tmp.clone(), Rvalue::Use(op));
+                tmp.deref()
+            };
             let mut pt = t.el();
             let mut i = 1;
             while i < a.derefs {
@@ -160,6 +172,18 @@ impl Builder {
                 },
             );
             return copy(out);
+        }
+        if reborrow && (a.unsize || a.to_dyn.is_some()) {
+            let r = self.temp(t);
+            self.assign(
+                r.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: op.place().deref(),
+                    kind: BK_PLAIN,
+                },
+            );
+            op = Operand::Move(r);
         }
         if a.unsize {
             if t.kind == types::K_REF && t.el().kind == types::K_ARRAY {
@@ -834,8 +858,26 @@ impl Builder {
         if self.cur < 0 {
             return;
         }
+        // (A temporary's value is made now: dropped before those made for
+        // it.)
+        if self.own && dest.proj.len() == 0 && self.fn_.locals[dest.local].name.len() == 0 {
+            let l = dest.local;
+            self.expr_into_adjusted(x, dest);
+            self.rescope_local(l);
+            return;
+        }
+        self.expr_into_adjusted(x, dest);
+    }
+
+    fn expr_into_adjusted(&mut self, x: &Expr, dest: Place) {
         if let Some(a) = self.body.adjust.get(&x.id) {
             if a.autoref > 0 || a.unsize || a.to_dyn.is_some() {
+                // (A place's value coerced where it is: a &mut reborrowed.)
+                if self.own && is_place_expr(x) && !self.box_move(x) {
+                    let v = self.operand(x);
+                    self.assign(dest, Rvalue::Use(v));
+                    return;
+                }
                 let tmp = self.temp(self.type_of(x));
                 self.expr_into_raw(x, tmp.clone());
                 let v = self.coerce(x, copy(tmp));
@@ -875,7 +917,7 @@ impl Builder {
             ExprKind::Ref {
                 is_mut, x: inner, ..
             } => {
-                let p = if self.own && self.extend_ref == x.id && !is_place_expr(*inner) {
+                let p = if self.own && self.extend_refs.contains(&x.id) && !is_place_expr(*inner) {
                     // (Its operand's temporary lives as long as the block.)
                     self.extend = true;
                     let tmp = self.temp(self.type_of(*inner));
@@ -1123,32 +1165,32 @@ impl Builder {
     fn binary(&mut self, op: token::Kind, op_pos: Pos, xl: &Expr, xr: &Expr, dest: Place) {
         let b = self.ctx().bool_;
         if op == token::AND_AND || op == token::OR_OR {
-            // Short-circuit: dest = x; if (x is false for &&) skip y.
-            self.expr_into(xl, dest.clone());
+            // Short-circuit: if x is false (&&) or true (||) dest is that,
+            // else y. (dest is assigned once on each path: it may be an
+            // immutable binding.)
+            let x = self.operand(xl);
+            if self.cur < 0 {
+                return;
+            }
             let rhs = self.new_block();
+            let short = self.new_block();
             let join = self.new_block();
             let mut vals = Vec::new();
             vals.push(0i64);
             let mut targets = Vec::new();
-            if op == token::AND_AND {
-                targets.push(join);
-                self.terminate(Term::Switch {
-                    x: copy(dest.clone()),
-                    ty: b,
-                    vals,
-                    targets,
-                    els: rhs,
-                });
-            } else {
-                targets.push(rhs);
-                self.terminate(Term::Switch {
-                    x: copy(dest.clone()),
-                    ty: b,
-                    vals,
-                    targets,
-                    els: join,
-                });
-            }
+            let and = op == token::AND_AND;
+            targets.push(if and { short } else { rhs });
+            self.terminate(Term::Switch {
+                x,
+                ty: b,
+                vals,
+                targets,
+                els: if and { rhs } else { short },
+            });
+            self.cur = short as i64;
+            let v = if and { 0 } else { 1 };
+            self.assign(dest.clone(), Rvalue::Use(int_const(C_BOOL, v, b)));
+            self.goto_block(join);
             self.cur = rhs as i64;
             self.expr_into(xr, dest);
             self.goto_block(join);
@@ -2003,6 +2045,58 @@ impl Builder {
         self.pop_defers(n);
     }
 
+    // Records the & expressions of extending expression e (a let's
+    // initializer, and within it: the operand of an extending &; the parts
+    // of an extending array, tuple, struct literal, tuple struct or variant
+    // constructor and cast; an extending block's tail, if's and match's
+    // branches): Rust's temporary lifetime extension.
+    fn extending(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Paren { x, .. } | ExprKind::Cast { x, .. } => self.extending(*x),
+            ExprKind::Ref { x, .. } => {
+                self.extend_refs.push(e.id);
+                self.extending(*x);
+            }
+            ExprKind::Array { elems, .. } | ExprKind::Tuple { elems, .. } => {
+                for x in elems.iter() {
+                    self.extending(*x);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for f in fields.iter() {
+                    self.extending(f.value);
+                }
+            }
+            ExprKind::Call { fun, args, .. } => {
+                if let Some(cl) = self.body.callees.get(&fun.id) {
+                    let k = cl.def.kind;
+                    if k == resolve::DEF_STRUCT || k == resolve::DEF_VARIANT {
+                        for x in args.iter() {
+                            self.extending(*x);
+                        }
+                    }
+                }
+            }
+            ExprKind::Block(b) => {
+                if let Some(t) = b.tail {
+                    self.extending(t);
+                }
+            }
+            ExprKind::If { then, els, .. } => {
+                self.extending(*then);
+                if let Some(x) = els {
+                    self.extending(*x);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms.iter() {
+                    self.extending(a.body);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn block_body(&mut self, x: &Expr, dest: Place) {
         let b = x.block();
         for st in b.stmts.iter() {
@@ -2013,17 +2107,25 @@ impl Builder {
             self.push_scope(false);
             match *st {
                 AStmt::Let(l) => {
-                    if let Some(i) = l.init {
-                        let mut e = i;
-                        while let ExprKind::Paren { x: inner, .. } = &e.kind {
-                            e = *inner;
+                    let saved = std::mem::replace(&mut self.extend_refs, Vec::new());
+                    let saved_scope = self.extend_scope;
+                    if self.own {
+                        // (The block's scope: below the statement's.)
+                        let mut k = self.drops.len();
+                        while k > 0 {
+                            k -= 1;
+                            if self.drops[k].block {
+                                break;
+                            }
                         }
-                        if let ExprKind::Ref { .. } = &e.kind {
-                            self.extend_ref = e.id;
+                        self.extend_scope = k;
+                        if let Some(i) = l.init {
+                            self.extending(i);
                         }
                     }
                     self.let_stmt(*l);
-                    self.extend_ref = 0;
+                    self.extend_refs = saved;
+                    self.extend_scope = saved_scope;
                 }
                 AStmt::Expr { x: e, .. } => {
                     let tmp = self.temp(self.type_of(*e));

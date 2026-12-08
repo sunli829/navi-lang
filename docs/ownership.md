@@ -86,7 +86,7 @@
 | C | MIR：移动检查、NLL 借用检查、drop 展开 | 常见的借用检查对错例子（参照 Rust 的 ui 测试） |
 | D | 无 GC 的代码生成、全局分配器；panic 展开（landing pad、DWARF CFI、SEH） | 新语义的 hello world、集合、panic 时 drop，在 5 个平台 |
 | E | `lib/std2` 的核心：alloc、`Box`/`Rc`/`Arc`/`Cell`/`RefCell`、集合、io、fs、env、process、OS 线程、sync | 原来 tests/run 里对应的用例按新语义改写后都过 |
-| F | async：协程变换、`Future`/`Pin`/`Waker`；std 的执行器和反应器、异步 net | 状态机的大小和正确性；异步 echo 服务端 |
+| F | async：协程变换、`Future`/`Pin`/`Waker`；std 的执行器和反应器；所有 I/O 都只有异步的：net、fs、子进程、标准输入（用户 2026-12-08：不做阻塞 I/O） | 状态机的大小和正确性；异步 echo 服务端 |
 | G | `lib/std2` 其余：http（异步）、tls、json、regex、log、cli…… | 原来的测试按新语义全部改写并通过 |
 | H | 编译器移植到新语义 | 第 1 步的编译器编出它，测试全过 |
 | I | 自举到 stage2 == stage3，删掉旧语义和 `lib/std`，发版 | CI 全绿，bootstrap-version 指向新版 |

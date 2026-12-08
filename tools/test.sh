@@ -284,11 +284,18 @@ for f in tests/own/mir/*.navi; do
 	"$navi" mir-dump "$f" > "$tmp/mir.out" 2>&1
 	if cmp -s "$tmp/mir.out" "${f%.navi}.out"; then echo "ok   $f"; else echo "FAIL $f"; diff "${f%.navi}.out" "$tmp/mir.out" | head -20; fail=1; fi
 done
+exe=
+if [ "$os" = windows ]; then exe=.exe; fi
+# All of lib/std2 checked (types, moves, borrows): a program builds only
+# the std functions it uses, unchecked.
+if "$navi" build -d checkstd -o "$tmp/own_check$exe" tests/own/run/hello.navi > "$tmp/own.out" 2>&1; then
+	echo "ok   lib/std2 (checkstd)"
+else
+	echo "FAIL lib/std2 (checkstd)"; head -20 "$tmp/own.out"; fail=1
+fi
 # tests/own/run: programs compiled and run (docs/codegen-own.md); x.navi's
 # output (stdout and stderr) is x.out, its exit status 0 or what a line
 # "// exit: n" says; its standard input x.in if there is one.
-exe=
-if [ "$os" = windows ]; then exe=.exe; fi
 for f in tests/own/run/*.navi; do
 	want=$(sed -n 's#^// exit: ##p' "$f")
 	if ! "$navi" build -o "$tmp/own_run$exe" "$f" > "$tmp/own.out" 2>&1; then
