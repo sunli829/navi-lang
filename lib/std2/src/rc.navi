@@ -1,0 +1,200 @@
+//! Single-threaded reference counting, as Rust's std::rc: several owners
+//! of one value on the heap, freed with the last (Weak does not keep it).
+
+use crate::{
+    boxed::Box,
+    cell::Cell,
+    option::Option::{self, None, Some},
+    ptr,
+};
+
+struct RcBox<T> {
+    strong: Cell<usize>,
+    // The Weaks, and one for all the Rcs together.
+    weak: Cell<usize>,
+    value: crate::mem::ManuallyDrop<T>,
+}
+
+/// A shared owner of a value on the heap.
+pub struct Rc<T> {
+    ptr: *mut RcBox<T>,
+}
+
+impl<T> !crate::marker::Send for Rc<T> {}
+impl<T> !crate::marker::Sync for Rc<T> {}
+
+impl<T> Rc<T> {
+    /// value on the heap, owned by one Rc.
+    pub fn new(value: T) -> Rc<T> {
+        let b = Box::new(RcBox {
+            strong: Cell::new(1),
+            weak: Cell::new(1),
+            value: crate::mem::ManuallyDrop::new(value),
+        });
+        Rc {
+            ptr: Box::into_raw(b),
+        }
+    }
+
+    fn inner(&self) -> &RcBox<T> {
+        unsafe { &*self.ptr }
+    }
+
+    /// How many Rcs own the value.
+    pub fn strong_count(this: &Rc<T>) -> usize {
+        this.inner().strong.get()
+    }
+
+    /// How many Weaks point to it.
+    pub fn weak_count(this: &Rc<T>) -> usize {
+        this.inner().weak.get() - 1
+    }
+
+    /// A Weak pointing to the value.
+    pub fn downgrade(this: &Rc<T>) -> Weak<T> {
+        let w = this.inner().weak.get();
+        this.inner().weak.set(w + 1);
+        Weak { ptr: this.ptr }
+    }
+
+    /// Whether two Rcs own the same value.
+    pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
+        a.ptr as usize == b.ptr as usize
+    }
+
+    /// The value, if this is its only owner.
+    pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T> {
+        if Rc::strong_count(this) == 1 && Rc::weak_count(this) == 0 {
+            Some(unsafe { &mut *(*this.ptr).value })
+        } else {
+            None
+        }
+    }
+
+    /// The value if this is its only owner, else Err(this).
+    pub fn try_unwrap(this: Rc<T>) -> crate::result::Result<T, Rc<T>> {
+        if Rc::strong_count(&this) != 1 {
+            return crate::result::Result::Err(this);
+        }
+        let p = this.ptr;
+        crate::mem::forget(this);
+        unsafe {
+            (*p).strong.set(0);
+            let v = crate::mem::ManuallyDrop::take(&mut (*p).value);
+            release_weak(p);
+            crate::result::Result::Ok(v)
+        }
+    }
+}
+
+impl<T: crate::clone::Clone> Rc<T> {
+    /// The value, mutable: cloned first if others own it too.
+    pub fn make_mut(this: &mut Rc<T>) -> &mut T {
+        if Rc::strong_count(this) != 1 || Rc::weak_count(this) != 0 {
+            let v = (**this).clone();
+            *this = Rc::new(v);
+        }
+        unsafe { &mut *(*this.ptr).value }
+    }
+}
+
+// Drops the implicit weak reference (or a Weak's): frees the box with the
+// last.
+unsafe fn release_weak<T>(p: *mut RcBox<T>) {
+    let w = (*p).weak.get() - 1;
+    (*p).weak.set(w);
+    if w == 0 {
+        crate::mem::drop(Box::from_raw(p));
+    }
+}
+
+impl<T> crate::clone::Clone for Rc<T> {
+    fn clone(&self) -> Rc<T> {
+        let s = self.inner().strong.get();
+        self.inner().strong.set(s + 1);
+        Rc { ptr: self.ptr }
+    }
+}
+
+impl<T> crate::ops::Deref for Rc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T> crate::ops::Drop for Rc<T> {
+    fn drop(&mut self) {
+        unsafe {
+            let s = (*self.ptr).strong.get() - 1;
+            (*self.ptr).strong.set(s);
+            if s == 0 {
+                crate::mem::ManuallyDrop::drop(&mut (*self.ptr).value);
+                release_weak(self.ptr);
+            }
+        }
+    }
+}
+
+impl<T: crate::fmt::Display> crate::fmt::Display for Rc<T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: crate::fmt::Debug> crate::fmt::Debug for Rc<T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: crate::cmp::PartialEq> crate::cmp::PartialEq for Rc<T> {
+    fn eq(&self, other: &Rc<T>) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: crate::default::Default> crate::default::Default for Rc<T> {
+    fn default() -> Rc<T> {
+        Rc::new(T::default())
+    }
+}
+
+/// A pointer to an Rc's value that does not keep it alive.
+pub struct Weak<T> {
+    ptr: *mut RcBox<T>,
+}
+
+impl<T> Weak<T> {
+    /// An Rc of the value, if it is still alive.
+    pub fn upgrade(&self) -> Option<Rc<T>> {
+        let s = unsafe { (*self.ptr).strong.get() };
+        if s == 0 {
+            return None;
+        }
+        unsafe { (*self.ptr).strong.set(s + 1) };
+        Some(Rc { ptr: self.ptr })
+    }
+
+    /// How many Rcs own the value (0: gone).
+    pub fn strong_count(&self) -> usize {
+        unsafe { (*self.ptr).strong.get() }
+    }
+}
+
+impl<T> crate::clone::Clone for Weak<T> {
+    fn clone(&self) -> Weak<T> {
+        unsafe {
+            let w = (*self.ptr).weak.get();
+            (*self.ptr).weak.set(w + 1);
+        }
+        Weak { ptr: self.ptr }
+    }
+}
+
+impl<T> crate::ops::Drop for Weak<T> {
+    fn drop(&mut self) {
+        unsafe { release_weak(self.ptr) }
+    }
+}

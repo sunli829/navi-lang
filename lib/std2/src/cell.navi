@@ -1,0 +1,305 @@
+//! Shared mutable containers, as Rust's std::cell: mutation through a
+//! shared reference, checked (RefCell) or by copying (Cell), on one thread.
+
+use crate::{
+    marker::Copy,
+    option::Option::{self, None, Some},
+};
+
+/// What everything mutable through & is built on: the value at get() may
+/// be changed through a shared reference (with care: unsafe).
+pub struct UnsafeCell<T: ?Sized> {
+    value: T,
+}
+
+impl<T> UnsafeCell<T> {
+    pub fn new(value: T) -> UnsafeCell<T> {
+        UnsafeCell { value }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+}
+
+impl<T: ?Sized> UnsafeCell<T> {
+    /// A pointer to the value, to change it through.
+    pub fn get(&self) -> *mut T {
+        &self.value as *const T as *mut T
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+impl<T: ?Sized> !crate::marker::Sync for UnsafeCell<T> {}
+
+/// A value changed by replacing it, through a shared reference.
+pub struct Cell<T: ?Sized> {
+    value: UnsafeCell<T>,
+}
+
+impl<T> Cell<T> {
+    pub fn new(value: T) -> Cell<T> {
+        Cell {
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// Puts val in, dropping the old value.
+    pub fn set(&self, val: T) {
+        let old = self.replace(val);
+        crate::mem::drop(old);
+    }
+
+    /// Puts val in, the old value back.
+    pub fn replace(&self, val: T) -> T {
+        unsafe { crate::mem::replace(&mut *self.value.get(), val) }
+    }
+
+    /// Swaps the values of two cells.
+    pub fn swap(&self, other: &Cell<T>) {
+        if crate::ptr::eq(self as *const Cell<T>, other as *const Cell<T>) {
+            return;
+        }
+        unsafe { crate::mem::swap(&mut *self.value.get(), &mut *other.value.get()) }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
+}
+
+impl<T: Copy> Cell<T> {
+    /// A copy of the value.
+    pub fn get(&self) -> T {
+        unsafe { *self.value.get() }
+    }
+}
+
+impl<T: crate::default::Default> Cell<T> {
+    /// The value, T's default left.
+    pub fn take(&self) -> T {
+        self.replace(T::default())
+    }
+}
+
+impl<T: Copy> crate::clone::Clone for Cell<T> {
+    fn clone(&self) -> Cell<T> {
+        Cell::new(self.get())
+    }
+}
+
+impl<T: Copy + crate::fmt::Debug> crate::fmt::Debug for Cell<T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_fmt(`Cell { value: ${self.get():?} }`)
+    }
+}
+
+impl<T: crate::default::Default> crate::default::Default for Cell<T> {
+    fn default() -> Cell<T> {
+        Cell::new(T::default())
+    }
+}
+
+/// A value borrowed at run time through a shared reference: any number of
+/// borrow()s, or one borrow_mut() (a second panics).
+pub struct RefCell<T: ?Sized> {
+    // 0: free; > 0: that many borrow()s; -1: a borrow_mut().
+    borrow: Cell<isize>,
+    value: UnsafeCell<T>,
+}
+
+/// RefCell::try_borrow's error.
+#[derive(Debug)]
+pub struct BorrowError;
+
+/// RefCell::try_borrow_mut's error.
+#[derive(Debug)]
+pub struct BorrowMutError;
+
+impl<T> RefCell<T> {
+    pub fn new(value: T) -> RefCell<T> {
+        RefCell {
+            borrow: Cell::new(0),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
+    }
+
+    /// Puts t in, the old value back.
+    #[track_caller]
+    pub fn replace(&self, t: T) -> T {
+        crate::mem::replace(&mut *self.borrow_mut(), t)
+    }
+}
+
+impl<T: ?Sized> RefCell<T> {
+    /// A shared borrow; panics if it is mutably borrowed.
+    #[track_caller]
+    pub fn borrow<'a>(&'a self) -> Ref<'a, T> {
+        match self.try_borrow() {
+            crate::result::Result::Ok(r) => r,
+            crate::result::Result::Err(_) => crate::panicking::panic_at(
+                "already mutably borrowed: BorrowError",
+                crate::panic::Location::caller(),
+            ),
+        }
+    }
+
+    /// A shared borrow, or Err if it is mutably borrowed.
+    pub fn try_borrow<'a>(&'a self) -> crate::result::Result<Ref<'a, T>, BorrowError> {
+        let b = self.borrow.get();
+        if b < 0 {
+            return crate::result::Result::Err(BorrowError);
+        }
+        self.borrow.set(b + 1);
+        crate::result::Result::Ok(Ref {
+            value: unsafe { &*self.value.get() },
+            borrow: &self.borrow,
+        })
+    }
+
+    /// A mutable borrow; panics if it is borrowed.
+    #[track_caller]
+    pub fn borrow_mut<'a>(&'a self) -> RefMut<'a, T> {
+        match self.try_borrow_mut() {
+            crate::result::Result::Ok(r) => r,
+            crate::result::Result::Err(_) => crate::panicking::panic_at(
+                "already borrowed: BorrowMutError",
+                crate::panic::Location::caller(),
+            ),
+        }
+    }
+
+    /// A mutable borrow, or Err if it is borrowed.
+    pub fn try_borrow_mut<'a>(&'a self) -> crate::result::Result<RefMut<'a, T>, BorrowMutError> {
+        if self.borrow.get() != 0 {
+            return crate::result::Result::Err(BorrowMutError);
+        }
+        self.borrow.set(-1);
+        crate::result::Result::Ok(RefMut {
+            value: unsafe { &mut *self.value.get() },
+            borrow: &self.borrow,
+        })
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
+}
+
+impl<T: crate::clone::Clone> crate::clone::Clone for RefCell<T> {
+    fn clone(&self) -> RefCell<T> {
+        RefCell::new(self.borrow().clone())
+    }
+}
+
+impl<T: crate::default::Default> crate::default::Default for RefCell<T> {
+    fn default() -> RefCell<T> {
+        RefCell::new(T::default())
+    }
+}
+
+impl<T: ?Sized + crate::fmt::Debug> crate::fmt::Debug for RefCell<T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        match self.try_borrow() {
+            crate::result::Result::Ok(r) => f.write_fmt(`RefCell { value: ${&*r:?} }`),
+            crate::result::Result::Err(_) => f.write_str("RefCell { value: <borrowed> }"),
+        }
+    }
+}
+
+/// A shared borrow of a RefCell (released when dropped).
+pub struct Ref<'b, T: ?Sized> {
+    value: &'b T,
+    borrow: &'b Cell<isize>,
+}
+
+impl<'b, T: ?Sized> crate::ops::Deref for Ref<'b, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value
+    }
+}
+
+impl<'b, T: ?Sized> crate::ops::Drop for Ref<'b, T> {
+    fn drop(&mut self) {
+        self.borrow.set(self.borrow.get() - 1);
+    }
+}
+
+/// A mutable borrow of a RefCell (released when dropped).
+pub struct RefMut<'b, T: ?Sized> {
+    value: &'b mut T,
+    borrow: &'b Cell<isize>,
+}
+
+impl<'b, T: ?Sized> crate::ops::Deref for RefMut<'b, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value
+    }
+}
+
+impl<'b, T: ?Sized> crate::ops::DerefMut for RefMut<'b, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value
+    }
+}
+
+impl<'b, T: ?Sized> crate::ops::Drop for RefMut<'b, T> {
+    fn drop(&mut self) {
+        self.borrow.set(0);
+    }
+}
+
+/// A cell set once.
+pub struct OnceCell<T> {
+    inner: UnsafeCell<Option<T>>,
+}
+
+impl<T> OnceCell<T> {
+    pub fn new() -> OnceCell<T> {
+        OnceCell {
+            inner: UnsafeCell::new(None),
+        }
+    }
+
+    /// The value, if it is set.
+    pub fn get(&self) -> Option<&T> {
+        unsafe { (*self.inner.get()).as_ref() }
+    }
+
+    /// Sets the value if it is not set; Err(value) if it is.
+    pub fn set(&self, value: T) -> crate::result::Result<(), T> {
+        if self.get().is_some() {
+            return crate::result::Result::Err(value);
+        }
+        unsafe { *self.inner.get() = Some(value) };
+        crate::result::Result::Ok(())
+    }
+
+    /// The value, f's if it is not set yet.
+    pub fn get_or_init<F: crate::ops::FnOnce() -> T>(&self, f: F) -> &T {
+        if self.get().is_none() {
+            let v = f();
+            unsafe { *self.inner.get() = Some(v) };
+        }
+        self.get().unwrap()
+    }
+
+    pub fn into_inner(self) -> Option<T> {
+        self.inner.into_inner()
+    }
+}
