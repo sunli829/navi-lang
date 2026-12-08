@@ -75,6 +75,7 @@ rustc 的借用错误有好几个位置（借用在这里、在这里又用了�
 
 - C1 已完成（2026-12-08）。`diag::Error.notes`（打印成下面缩进的 `note:` 行；语言服务器的 relatedInformation 等 C2 有了带 notes 的错误时接上）。MIR：`Operand::Move`、`Term::Drop`（`unwind` 先都是 None，C6 加清理块）、`Stmt::StorageDead`、`Rvalue::Ref` 的 `kind`（`BK_PLAIN`/`BK_TWO_PHASE`/`BK_FAKE`）。构建器的 drop 作用域（`Builder.drops`：函数、块、每条语句、if 的条件和 then、match 的每个分支、每轮循环），break/continue/return 和条件、模式失败的路径都离开经过的作用域；赋值先 drop 旧值；`let x = &temp()` 的临时值活到块结束；`&mut` 接收者是两段式借用。是否 move 看 `Info::is_copy`，是否放 drop 看 `Info::needs_drop`（drop 展开在 C6 按 move 再定）。`mir/own.navi`：前端里对所有权语义的程序构建并检查 MIR（`check_specs` 里，`navi mir-dump` 显示），要生成代码的入口报"代码生成在阶段 D"。tests/own/mir/scopes.navi 对比 MIR。
 - 留给 C2：带守卫的 match 分支现在在守卫之前就把值 move 进绑定，要照 rustc 在守卫里按引用绑定、守卫通过后再 move。match 守卫的浅借用（`BK_FAKE`）在 C4 加。
+- C2 已完成（2026-12-08）。`mir/movecheck.navi`：每个局部变量经字段到达的 move 路径，前向数据流（可能未初始化、因 move 而未初始化、可能已初始化），报 use/borrow of (partially) moved value（note 给出 move 的位置和类型；循环里是"上一轮"）、未初始化和可能未初始化、从 `&`/`&mut`/原始指针和下标里 move 出、从实现了 `Drop` 的类型里 move 出字段、不可变绑定赋值两次（note 给出第一次）、部分赋值从未初始化的绑定、给不可变绑定的字段赋值。所有权语义下类型检查不再报"给不可变局部变量赋值"（`let x; x = 1;` 合法），交给这里，同 rustc。守卫执行时绑定就是被匹配的位置（`Builder.guard_alias`），守卫通过后再绑定。MIR 的语句和终结符记下源码位置（`Func.stmt_pos`、`term_pos`）。派生在所有权语义下按引用拆开（`TypeInfo::set_by_ref`，`match self`），`Clone` 直接克隆引用；程序的语义在加载 crate 时就定下（派生要用）。闭包体和构建器分段填写的临时值先不查（C5 重做闭包的环境）。tests/own/borrowck/{ok,err}/moves.navi；测试里写了 `//~ NOTE` 的文件也比对 notes。
 
 对错例子参照 rustc 的 tests/ui/borrowck、tests/ui/nll 里常见的（每类挑有代表性的，改写成 navi 的写法），每一步结束时 verify 和 stress 都要过（旧语义不受影响）。
 

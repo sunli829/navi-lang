@@ -43,6 +43,7 @@ diags() {
 		split(substr($0, RSTART + 1, RLENGTH - 3), at, ":")
 		m = substr($0, RSTART + RLENGTH); k = "ERROR"
 		if (substr(m, 1, 9) == "warning: ") { k = "WARN"; m = substr(m, 10) }
+		if (substr(m, 1, 6) == "note: ") { k = "NOTE"; m = substr(m, 7) }
 		print at[1] "\t" k "\t" m
 	}'
 }
@@ -249,7 +250,13 @@ fi
 # "//~ ERROR text" (see annotations).
 front() {
 	"$navi" "$1" "$2" > "$tmp/front.out" 2>&1
-	grep '^error ' "$tmp/front.out" | diags > "$tmp/diag.got"
+	# (A diagnostic's notes, the indented lines under it, are checked when
+	# the file says one: //~ NOTE text, as rustc's ui tests.)
+	if grep -q '//~.*NOTE' "$2"; then
+		grep -E '^error |^  [^ ].*: note: ' "$tmp/front.out" | diags > "$tmp/diag.got"
+	else
+		grep '^error ' "$tmp/front.out" | diags > "$tmp/diag.got"
+	fi
 	annotations "$2" > "$tmp/diag.want"
 	# "// sig: text": an item's signature (types-dump's sig lines) is text.
 	grep -o '// sig: .*' "$2" | sed 's#// sig: ##' > "$tmp/sig.want"
@@ -271,7 +278,7 @@ for f in tests/resolve/*/*.navi; do front resolve-dump "$f"; done
 old_std=${NAVI_STD-}
 export NAVI_STD="$root/lib/std2"
 for f in tests/own/resolve/*/*.navi; do front resolve-dump "$f"; done
-for f in tests/own/types/*/*.navi; do front types-dump "$f"; done
+for f in tests/own/types/*/*.navi tests/own/borrowck/*/*.navi; do front types-dump "$f"; done
 # tests/own/mir: x.navi's MIR (moves, drops, storage) is x.out.
 for f in tests/own/mir/*.navi; do
 	"$navi" mir-dump "$f" > "$tmp/mir.out" 2>&1

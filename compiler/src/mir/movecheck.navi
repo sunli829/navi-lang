@@ -1,0 +1,758 @@
+//! Move checking (docs/borrowck.md, C2), as rustc's: the paths of each
+//! local that are moved (x, x.a, x.a.b) and a forward dataflow over the
+//! MIR of which may be uninitialized, moved or initialized; a use of a
+//! value that may not be there, a move out of a borrow or of a type with
+//! Drop, and a second assignment to a binding that is not mut are errors.
+
+use std::collections::HashMap;
+
+use crate::{
+    diag::Sink,
+    mir::{cfg::*, own::place_type, *},
+    resolve::Def,
+    syntax::source::Pos,
+    types::{self, Type, collect::Info},
+};
+
+// A path of a local through fields (and the variants they are of): what
+// moves and initializations are tracked of.
+struct MovePath {
+    parent: i64,
+    children: Vec<usize>,
+    place: Place,
+}
+
+struct Checker {
+    info: &mut Info,
+    f: &Func,
+    owner: Option<&mut Def>,
+    paths: Vec<MovePath>,
+    by_key: HashMap<String, usize>,
+    words: usize,
+    // Where each path was moved (for the notes).
+    moved_at: HashMap<usize, Vec<Pos>>,
+    // Where each local was assigned as a whole (for the notes).
+    assigned_at: HashMap<usize, Pos>,
+    errs: &mut Sink,
+    // Locals already reported (one error a local: the rest follow).
+    reported: HashMap<usize, bool>,
+}
+
+// The state at a point: by path, whether it may be uninitialized, whether
+// it may be so because it was moved, whether it may be initialized.
+#[derive(Clone)]
+struct State {
+    uninit: Vec<u64>,
+    moved: Vec<u64>,
+    init: Vec<u64>,
+}
+
+fn has(v: &Vec<u64>, i: usize) -> bool {
+    v[i / 64] & (1u64 << (i % 64)) != 0
+}
+
+fn set(v: &mut Vec<u64>, i: usize) {
+    v[i / 64] = v[i / 64] | (1u64 << (i % 64));
+}
+
+fn clear(v: &mut Vec<u64>, i: usize) {
+    v[i / 64] = v[i / 64] & !(1u64 << (i % 64));
+}
+
+// a |= b; whether a changed.
+fn union(a: &mut Vec<u64>, b: &Vec<u64>) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < a.len() {
+        let n = a[i] | b[i];
+        if n != a[i] {
+            a[i] = n;
+            changed = true;
+        }
+        i += 1;
+    }
+    changed
+}
+
+/// Checks f's moves; errors go to errs. (Not a closure's yet: their
+/// captures are C5's.)
+pub fn check(info: &mut Info, f: &Func, errs: &mut Sink) {
+    if f.closure {
+        return;
+    }
+    let owner = match f.owner {
+        Some(o) => Some(o),
+        None => f.def,
+    };
+    let c = &mut Checker {
+        info,
+        f,
+        owner,
+        paths: Vec::new(),
+        by_key: HashMap::new(),
+        words: 0,
+        moved_at: HashMap::new(),
+        assigned_at: HashMap::new(),
+        errs,
+        reported: HashMap::new(),
+    };
+    c.collect_paths();
+    c.words = (c.paths.len() + 63) / 64;
+    if c.words == 0 {
+        c.words = 1;
+    }
+    c.run();
+}
+
+impl Checker {
+    // --- Move paths ----------------------------------------------------------
+
+    // The path of place p's part before any deref or index (and whether it
+    // went through one).
+    fn path_of(&mut self, p: &Place) -> (usize, bool) {
+        let mut cur = self.local_path(p.local);
+        let mut projs: Vec<Proj> = Vec::new();
+        for pr in p.proj.iter() {
+            if pr.kind == P_DEREF || pr.kind == P_INDEX {
+                return (cur, true);
+            }
+            projs.push(pr.clone());
+            if pr.kind == P_FIELD {
+                cur = self.child_path(cur, p.local, &projs);
+            }
+        }
+        (cur, false)
+    }
+
+    fn local_path(&mut self, l: usize) -> usize {
+        let key = `${l}`.to_string();
+        if let Some(i) = self.by_key.get(&key) {
+            return *i;
+        }
+        self.paths.push(MovePath {
+            parent: -1,
+            children: Vec::new(),
+            place: local_place(l),
+        });
+        let i = self.paths.len() - 1;
+        self.by_key.insert(key, i);
+        i
+    }
+
+    fn child_path(&mut self, parent: usize, local: usize, projs: &Vec<Proj>) -> usize {
+        let mut key = `${local}`.to_string();
+        for pr in projs.iter() {
+            if pr.kind == P_FIELD {
+                key.push_str(&`.${pr.field}`.to_string());
+            } else {
+                key.push_str(&`@${pr.variant}`.to_string());
+            }
+        }
+        if let Some(i) = self.by_key.get(&key) {
+            return *i;
+        }
+        self.paths.push(MovePath {
+            parent: parent as i64,
+            children: Vec::new(),
+            place: Place {
+                local,
+                proj: projs.clone(),
+            },
+        });
+        let i = self.paths.len() - 1;
+        self.paths[parent].children.push(i);
+        self.by_key.insert(key, i);
+        i
+    }
+
+    // Every path the function moves, initializes or uses, made before the
+    // dataflow (its sets have one bit a path).
+    fn collect_paths(&mut self) {
+        let mut l = 0;
+        while l < self.f.locals.len() {
+            self.local_path(l);
+            l += 1;
+        }
+        for b in self.f.blocks.iter() {
+            for s in b.stmts.iter() {
+                if let Stmt::Assign { place, rv } = s {
+                    self.path_of(place);
+                    for o in rvalue_operands(rv).iter() {
+                        if o.is_place() {
+                            self.path_of(o.place());
+                        }
+                    }
+                }
+            }
+            if let Term::Call { args, dest, .. } = &b.term {
+                self.path_of(dest);
+                for a in args.iter() {
+                    if a.is_place() {
+                        self.path_of(a.place());
+                    }
+                }
+            }
+        }
+    }
+
+    // i and every path under it.
+    fn subtree(&self, i: usize, out: &mut Vec<usize>) {
+        out.push(i);
+        for c in self.paths[i].children.iter() {
+            self.subtree(*c, out);
+        }
+    }
+
+    fn new_state(&self) -> State {
+        let mut z: Vec<u64> = Vec::new();
+        let mut i = 0;
+        while i < self.words {
+            z.push(0);
+            i += 1;
+        }
+        State {
+            uninit: z.clone(),
+            moved: z.clone(),
+            init: z,
+        }
+    }
+
+    // --- Transfer ------------------------------------------------------------
+
+    fn uninit_tree(&self, st: &mut State, i: usize, moved: bool) {
+        let mut t: Vec<usize> = Vec::new();
+        self.subtree(i, &mut t);
+        for x in t.iter() {
+            set(&mut st.uninit, *x);
+            clear(&mut st.init, *x);
+            if moved {
+                set(&mut st.moved, *x);
+            } else {
+                clear(&mut st.moved, *x);
+            }
+        }
+    }
+
+    fn init_tree(&self, st: &mut State, i: usize) {
+        let mut t: Vec<usize> = Vec::new();
+        self.subtree(i, &mut t);
+        for x in t.iter() {
+            clear(&mut st.uninit, *x);
+            clear(&mut st.moved, *x);
+            set(&mut st.init, *x);
+        }
+    }
+
+    // A move out of place p (none through a deref or index: those are
+    // errors, reported where checked).
+    fn do_move(&mut self, st: &mut State, p: &Place, pos: Pos) {
+        let (i, indirect) = self.path_of(p);
+        if indirect {
+            return;
+        }
+        self.uninit_tree(st, i, true);
+        if !self.moved_at.contains_key(&i) {
+            self.moved_at.insert(i, Vec::new());
+        }
+        let mut v = self.moved_at[&i];
+        if !v.contains(&pos) {
+            v.push(pos);
+        }
+    }
+
+    fn do_init(&mut self, st: &mut State, p: &Place) {
+        let (i, indirect) = self.path_of(p);
+        if !indirect {
+            self.init_tree(st, i);
+        }
+    }
+
+    // The state after statement s (check: report its errors).
+    fn stmt(&mut self, st: &mut State, s: &Stmt, pos: Pos, check: bool) {
+        match s {
+            Stmt::Assign { place, rv } => {
+                if check {
+                    self.check_rvalue(st, rv, pos);
+                    self.check_assign(st, place, pos);
+                }
+                for o in rvalue_operands(rv).iter() {
+                    if o.is_move() {
+                        self.do_move(st, o.place(), pos);
+                    }
+                }
+                self.do_init(st, place);
+                if place.proj.len() == 0 && check {
+                    self.assigned_at.insert(place.local, pos);
+                }
+            }
+            Stmt::StorageLive(l) | Stmt::StorageDead(l) => {
+                let i = self.local_path(*l);
+                self.uninit_tree(st, i, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn term(&mut self, st: &mut State, t: &Term, pos: Pos, check: bool) {
+        match t {
+            Term::Call {
+                fn_op, args, dest, ..
+            } => {
+                if check {
+                    self.check_operand(st, fn_op, pos);
+                    for a in args.iter() {
+                        self.check_operand(st, a, pos);
+                    }
+                }
+                if fn_op.is_move() {
+                    self.do_move(st, fn_op.place(), pos);
+                }
+                for a in args.iter() {
+                    if a.is_move() {
+                        self.do_move(st, a.place(), pos);
+                    }
+                }
+                self.do_init(st, dest);
+            }
+            Term::Switch { x, .. } => {
+                if check {
+                    self.check_operand(st, x, pos);
+                }
+            }
+            Term::Assert { cond, .. } => {
+                if check {
+                    self.check_operand(st, cond, pos);
+                }
+            }
+            // (What a drop leaves is gone; drop elaboration, C6, decides
+            // which drops run.)
+            Term::Drop { place, .. } => {
+                let (i, indirect) = self.path_of(place);
+                if !indirect {
+                    self.uninit_tree(st, i, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // --- Dataflow ------------------------------------------------------------
+
+    fn run(&mut self) {
+        let f = self.f;
+        let nb = f.blocks.len();
+        let reach = reachable(f);
+        // The entry: every path uninitialized but the arguments'.
+        let mut entry = self.new_state();
+        let mut i = 0;
+        while i < self.paths.len() {
+            set(&mut entry.uninit, i);
+            i += 1;
+        }
+        let mut a = 1;
+        while a <= f.nargs && a < f.locals.len() {
+            let pi = self.local_path(a);
+            self.init_tree(&mut entry, pi);
+            a += 1;
+        }
+        let mut ins: Vec<Option<State>> = Vec::new();
+        let mut b = 0;
+        while b < nb {
+            ins.push(None);
+            b += 1;
+        }
+        ins[0] = Some(entry);
+        let mut work: Vec<usize> = Vec::new();
+        work.push(0);
+        let mut queued: Vec<bool> = Vec::new();
+        b = 0;
+        while b < nb {
+            queued.push(b == 0);
+            b += 1;
+        }
+        while let Some(bi) = work.pop() {
+            queued[bi] = false;
+            let mut st = ins[bi].unwrap().clone();
+            self.block(&mut st, bi, false);
+            for s in successors(&f.blocks[bi].term).iter() {
+                let changed = match ins[*s] {
+                    None => {
+                        ins[*s] = Some(st.clone());
+                        true
+                    }
+                    Some(mut old) => {
+                        let c1 = union(&mut old.uninit, &st.uninit);
+                        let c2 = union(&mut old.moved, &st.moved);
+                        let c3 = union(&mut old.init, &st.init);
+                        c1 || c2 || c3
+                    }
+                };
+                if changed && !queued[*s] {
+                    queued[*s] = true;
+                    work.push(*s);
+                }
+            }
+        }
+        // The checks, each block once from its fixed entry state.
+        b = 0;
+        while b < nb {
+            if reach[b] {
+                if let Some(s0) = ins[b] {
+                    let mut st = s0.clone();
+                    self.block(&mut st, b, true);
+                }
+            }
+            b += 1;
+        }
+    }
+
+    fn block(&mut self, st: &mut State, b: usize, check: bool) {
+        let blk = self.f.blocks[b];
+        let mut i = 0;
+        while i < blk.stmts.len() {
+            let pos = self.f.pos_of(b, i);
+            self.stmt(st, &blk.stmts[i], pos, check);
+            i += 1;
+        }
+        let tp = self.f.term_pos_of(b);
+        self.term(st, &blk.term, tp, check);
+    }
+
+    // --- Checks --------------------------------------------------------------
+
+    fn check_rvalue(&mut self, st: &mut State, rv: &Rvalue, pos: Pos) {
+        match rv {
+            Rvalue::Ref { place, kind, .. } => {
+                if *kind != BK_FAKE {
+                    self.check_use(st, place, pos, "borrow");
+                }
+            }
+            Rvalue::Discr(p) | Rvalue::Len(p) => self.check_use(st, p, pos, "use"),
+            _ => {
+                for o in rvalue_operands(rv).iter() {
+                    self.check_operand(st, o, pos);
+                }
+            }
+        }
+    }
+
+    fn check_operand(&mut self, st: &mut State, o: &Operand, pos: Pos) {
+        if !o.is_place() {
+            return;
+        }
+        let p = o.place();
+        self.check_use(st, p, pos, "use");
+        if o.is_move() {
+            self.check_move_out(p, pos);
+        }
+    }
+
+    // A use of place p: it (what it reaches through) must be initialized.
+    fn check_use(&mut self, st: &mut State, p: &Place, pos: Pos, what: &str) {
+        let (i, _) = self.path_of(p);
+        if self.reported.contains_key(&p.local) {
+            return;
+        }
+        // Its ancestors, it and its descendants.
+        let mut bad: i64 = -1;
+        let mut part = false;
+        let mut x = self.paths[i].parent;
+        while x >= 0 {
+            if has(&st.uninit, x as usize) {
+                bad = x;
+            }
+            x = self.paths[x as usize].parent;
+        }
+        if bad < 0 {
+            let mut t: Vec<usize> = Vec::new();
+            self.subtree(i, &mut t);
+            for y in t.iter() {
+                if bad < 0 && has(&st.uninit, *y) {
+                    bad = *y as i64;
+                    part = *y != i;
+                }
+            }
+        }
+        if bad < 0 {
+            return;
+        }
+        let b = bad as usize;
+        self.reported.insert(p.local, true);
+        let name = self.describe(p);
+        if has(&st.moved, b) {
+            let mut notes: Vec<(Pos, String)> = Vec::new();
+            let ty = self.type_note(b);
+            let mut y = b as i64;
+            let mut here = false;
+            while y >= 0 && notes.len() == 0 {
+                if let Some(ps) = self.moved_at.get(&(y as usize)) {
+                    for mp in ps.iter() {
+                        // (The use's own move is a note only in a loop: an
+                        // earlier round's.)
+                        if *mp == pos {
+                            here = true;
+                        } else {
+                            notes.push((*mp, `value moved here${ty}`.to_string()));
+                        }
+                    }
+                }
+                y = self.paths[y as usize].parent;
+            }
+            if notes.len() == 0 && here {
+                notes.push((
+                    pos,
+                    `value moved here, in the previous round of the loop${ty}`.to_string(),
+                ));
+            }
+            let verb = if what == "borrow" { "borrow" } else { "use" };
+            let msg = if part {
+                `${verb} of partially moved value: ${name}`.to_string()
+            } else {
+                `${verb} of moved value: ${name}`.to_string()
+            };
+            self.errs.errorf_notes(self.f.file, pos, msg, notes);
+            return;
+        }
+        // (A temporary the builder fills in part by part, as a closure's
+        // environment until C5, is not reported.)
+        if self.f.locals[p.local].name.len() == 0 {
+            self.reported.remove(&p.local);
+            return;
+        }
+        let root = self.describe(&local_place(p.local));
+        if has(&st.init, b) {
+            self.errs.errorf(
+                self.f.file,
+                pos,
+                `used binding ${root} is possibly-uninitialized`.to_string(),
+            );
+        } else {
+            self.errs.errorf(
+                self.f.file,
+                pos,
+                `used binding ${root} isn't initialized`.to_string(),
+            );
+        }
+    }
+
+    // (… because x has type T, which is not Copy.)
+    fn type_note(&mut self, path: usize) -> String {
+        let pl = self.paths[path].place.clone();
+        match place_type(self.info, self.f, &pl) {
+            Some(t) => `, because it has type ${t}, which is not Copy`.to_string(),
+            None => String::new(),
+        }
+    }
+
+    // A move out of a borrow, an index or a type with Drop.
+    fn check_move_out(&mut self, p: &Place, pos: Pos) {
+        let mut base = local_place(p.local);
+        for pr in p.proj.iter() {
+            let bt = place_type(self.info, self.f, &base);
+            if pr.kind == P_DEREF {
+                let what = match bt {
+                    Some(t) if t.kind == types::K_REF && t.is_mut => "a mutable reference",
+                    Some(t) if t.kind == types::K_REF => "a shared reference",
+                    _ => "a raw pointer",
+                };
+                let name = self.describe(p);
+                self.errs.errorf(
+                    self.f.file,
+                    pos,
+                    `cannot move out of ${name}, which is behind ${what}`.to_string(),
+                );
+                return;
+            }
+            if pr.kind == P_INDEX {
+                let t = match bt {
+                    Some(x) => type_string(x),
+                    None => "a slice".to_string(),
+                };
+                self.errs.errorf(
+                    self.f.file,
+                    pos,
+                    `cannot move out of an index of ${t}`.to_string(),
+                );
+                return;
+            }
+            if pr.kind == P_FIELD {
+                if let Some(t) = bt {
+                    if t.kind == types::K_ADT && self.has_drop(t) {
+                        self.errs.errorf(
+                            self.f.file,
+                            pos,
+                            `cannot move out of type ${t}, which implements the Drop trait`
+                                .to_string(),
+                        );
+                        return;
+                    }
+                }
+            }
+            base = base.with(pr.clone());
+        }
+    }
+
+    fn has_drop(&mut self, t: &Type) -> bool {
+        let drop = match self.info.lang_def("Drop") {
+            Some(d) => d,
+            None => return false,
+        };
+        for ii in self.info.impls_of_trait(drop.id).iter() {
+            if ii.self_ty.kind == types::K_ADT && ii.self_ty.d().id == t.d().id {
+                return true;
+            }
+        }
+        false
+    }
+
+    // An assignment to place: a field of a binding never initialized, or a
+    // second assignment to a binding that is not mut.
+    fn check_assign(&mut self, st: &mut State, place: &Place, pos: Pos) {
+        let (i, indirect) = self.path_of(place);
+        if indirect {
+            return;
+        }
+        let l = place.local;
+        if place.proj.len() == 0 {
+            let loc = self.f.locals[l];
+            if !loc.mutable && has(&st.init, i) && !self.reported.contains_key(&l) {
+                self.reported.insert(l, true);
+                let mut notes: Vec<(Pos, String)> = Vec::new();
+                if let Some(at) = self.assigned_at.get(&l) {
+                    notes.push((*at, "first assignment".to_string()));
+                }
+                let name = self.describe(place);
+                self.errs.errorf_notes(
+                    self.f.file,
+                    pos,
+                    `cannot assign twice to immutable variable ${name}`.to_string(),
+                    notes,
+                );
+            }
+            return;
+        }
+        // x.a = v with x never initialized (not moved: a moved field may be
+        // put back). (Not a temporary: the builder fills some in part by
+        // part.)
+        if self.f.locals[l].name.len() == 0 {
+            return;
+        }
+        let root = self.local_path(l);
+        // x.a = v with x not mut and holding a value.
+        if !self.f.locals[l].mutable && has(&st.init, root) && !self.reported.contains_key(&l) {
+            self.reported.insert(l, true);
+            let name = self.describe(place);
+            let lname = self.describe(&local_place(l));
+            self.errs.errorf(
+                self.f.file,
+                pos,
+                `cannot assign to ${name}, as ${lname} is not declared as mutable`.to_string(),
+            );
+            return;
+        }
+        if has(&st.uninit, root) && !has(&st.moved, root) && !has(&st.init, root) {
+            let mut x = self.paths[i].parent;
+            let mut any_moved = false;
+            while x >= 0 {
+                if has(&st.moved, x as usize) {
+                    any_moved = true;
+                }
+                x = self.paths[x as usize].parent;
+            }
+            if !any_moved && !self.reported.contains_key(&l) {
+                self.reported.insert(l, true);
+                let name = self.describe(&local_place(l));
+                self.errs.errorf(
+                    self.f.file,
+                    pos,
+                    `partially assigned binding ${name} isn't fully initialized`.to_string(),
+                );
+            }
+        }
+    }
+
+    // --- Names ---------------------------------------------------------------
+
+    // p as the source names it: x, x.field, *r, (*r).0; a temporary is
+    // "value".
+    fn describe(&mut self, p: &Place) -> String {
+        let name = self.f.locals[p.local].name.clone();
+        // (A temporary, or an argument's own local: argN.)
+        let arg = name.starts_with("arg")
+            && name.len() > 3
+            && name.as_bytes()[3..]
+                .iter()
+                .all(|c| *c >= b'0' && *c <= b'9');
+        if name.len() == 0 || arg {
+            return "value".to_string();
+        }
+        let mut s = name;
+        let mut base = local_place(p.local);
+        let mut variant: i64 = -1;
+        for pr in p.proj.iter() {
+            match pr.kind {
+                P_DEREF => {
+                    s = `*${s}`.to_string();
+                    variant = -1;
+                }
+                P_FIELD => {
+                    let fname = match place_type(self.info, self.f, &base) {
+                        Some(t) if t.kind == types::K_ADT => match self.info.adts.get(&t.d().id) {
+                            Some(ai) => {
+                                let fs = if variant >= 0 {
+                                    &ai.variants[variant as usize].fields
+                                } else {
+                                    &ai.fields
+                                };
+                                if pr.field < fs.len() {
+                                    fs[pr.field].name.clone()
+                                } else {
+                                    `${pr.field}`.to_string()
+                                }
+                            }
+                            None => `${pr.field}`.to_string(),
+                        },
+                        _ => `${pr.field}`.to_string(),
+                    };
+                    if s.starts_with("*") {
+                        s = `(${s})`.to_string();
+                    }
+                    s = `${s}.${fname}`.to_string();
+                    variant = -1;
+                }
+                P_DOWNCAST => {
+                    variant = pr.variant as i64;
+                }
+                _ => {
+                    s = `${s}[..]`.to_string();
+                    variant = -1;
+                }
+            }
+            base = base.with(pr.clone());
+        }
+        s
+    }
+}
+
+/// The operands an rvalue reads, in order.
+pub fn rvalue_operands(rv: &Rvalue) -> Vec<Operand> {
+    let mut out: Vec<Operand> = Vec::new();
+    match rv {
+        Rvalue::Use(x)
+        | Rvalue::Un { x, .. }
+        | Rvalue::Cast { x, .. }
+        | Rvalue::Unsize { x, .. }
+        | Rvalue::MakeDyn { x, .. } => out.push(x.clone()),
+        Rvalue::Bin { x, y, .. } => {
+            out.push(x.clone());
+            out.push(y.clone());
+        }
+        Rvalue::Aggregate { ops, .. } => {
+            for o in ops.iter() {
+                out.push(o.clone());
+            }
+        }
+        _ => {}
+    }
+    out
+}
