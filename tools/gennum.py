@@ -2,12 +2,14 @@
 """Generates lib/std/src/num.navi and lib/std/src/num/ext.navi, the
 integer and float types' inherent methods and the conversions between them,
 and lib/std/src/sync/atomic.navi, the atomic integers (Rust writes these
-with macros), from the templates in tools/gennum/.
+with macros), from the templates in tools/gennum/; and lib/std2's num.navi
+and num/ext.navi from the same templates (OWN true).
 
 Usage:
-  tools/gennum.py           writes the three files
+  tools/gennum.py           writes the files
   tools/gennum.py --check   fails if they differ from what it would write
-  tools/gennum.py --stdout FILE   prints one (num.navi, ext.navi or atomic.navi)
+  tools/gennum.py --stdout FILE [--own]   prints one (num.navi, ext.navi or
+                            atomic.navi; --own: lib/std2's)
 
 A template is navi source with these additions:
 
@@ -19,7 +21,8 @@ A template is navi source with these additions:
     Python name or expression (str() of it; ${ is navi's own, left alone).
   - `%# text` is a comment.
 
-The names for an integer type t (see Ty): T (t), U and S (the unsigned and
+OWN is whether the file is lib/std2's (ownership semantics). The names for
+an integer type t (see Ty): T (t), U and S (the unsigned and
 signed type of its width), BITS, NBYTES, MIN, MAX (Python ints), signed,
 size (isize or usize), wide (128 bits); for a float: T, U and S (the
 integer types of its bits), BITS, NBYTES, F64 (f64 or not).
@@ -45,11 +48,14 @@ import numdocs  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 TEMPLATES = os.path.join(ROOT, "tools", "gennum")
-FILES = {
-    "num.navi": "lib/std/src/num.navi",
-    "ext.navi": "lib/std/src/num/ext.navi",
-    "atomic.navi": "lib/std/src/sync/atomic.navi",
-}
+# (template, file, OWN: for lib/std2, ownership semantics' std.)
+FILES = [
+    ("num.navi", "lib/std/src/num.navi", False),
+    ("ext.navi", "lib/std/src/num/ext.navi", False),
+    ("atomic.navi", "lib/std/src/sync/atomic.navi", False),
+    ("num.navi", "lib/std2/src/num.navi", True),
+    ("ext.navi", "lib/std2/src/num/ext.navi", True),
+]
 
 SIGNED = ["i8", "i16", "i32", "i64", "isize"]
 UNSIGNED = ["u8", "u16", "u32", "u64", "usize"]
@@ -192,8 +198,9 @@ def if_else(line):
     return [f"{ind}if {cond} {{", f"{ind}    {a}", f"{ind}}} else {{", f"{ind}    {b}", f"{ind}}}"]
 
 
-def render(name):
-    """The file name (num.navi or ext.navi) from its template."""
+def render(name, own=False):
+    """The file name (num.navi or ext.navi) from its template (for lib/std2
+    if own)."""
     lines = []
     ns = {}
 
@@ -209,7 +216,7 @@ def render(name):
             text = text[:-1]
         exec(compile(compile_template(text, file), file, "exec"), ns)
 
-    ns.update(Ty=Ty, SIGNED=SIGNED, UNSIGNED=UNSIGNED, SMALL=SMALL, INTS=INTS, FLOATS=FLOATS,
+    ns.update(OWN=own, Ty=Ty, SIGNED=SIGNED, UNSIGNED=UNSIGNED, SMALL=SMALL, INTS=INTS, FLOATS=FLOATS,
               from_kind=from_kind, load=load, include=include, _emit=lines.append)
     include(name + ".in")
     # As navi fmt: no blank line after another or before a block's closing
@@ -229,14 +236,14 @@ def render(name):
 def main():
     args = sys.argv[1:]
     if args[:1] == ["--stdout"]:
-        sys.stdout.write(render(args[1]))
+        sys.stdout.write(render(args[1], args[2:] == ["--own"]))
         return
     check = args == ["--check"]
     if args and not check:
         sys.exit(__doc__)
     bad = []
-    for name, path in FILES.items():
-        want = render(name)
+    for name, path, own in FILES:
+        want = render(name, own)
         path = os.path.join(ROOT, path)
         have = None
         if os.path.exists(path):
