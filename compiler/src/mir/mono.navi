@@ -245,6 +245,9 @@ struct Mono {
 
 impl Mono {
     fn func(&mut self, f: &mut Func, depth: usize) {
+        if self.p.own {
+            self.own_drops(f, depth);
+        }
         for b in f.blocks.iter_mut() {
             let mut si = 0;
             while si < b.stmts.len() {
@@ -279,7 +282,7 @@ impl Mono {
                     } = rv
                     {
                         if concrete(*t) {
-                            self.vtable(*t, to.el(), depth);
+                            self.vtable(*t, pointee(*to), depth);
                         }
                     }
                 }
@@ -432,6 +435,165 @@ impl Mono {
         }
     }
 
+    // Ownership semantics: each drop of a value with something to drop
+    // becomes a call of its glue (std::ptr::drop_in_place::<T>, made by
+    // shims::drop_glue); one of a value without is a jump.
+    fn own_drops(&mut self, f: &mut Func, depth: usize) {
+        let ctx = self.p.info.ctx;
+        let mut bi = 0;
+        while bi < f.blocks.len() {
+            let b = f.blocks[bi];
+            if self.own_intrinsic(f, bi) {
+                bi += 1;
+                continue;
+            }
+            let (place, target) = match &b.term {
+                Term::Drop { place, target, .. } => (place.clone(), *target),
+                _ => {
+                    bi += 1;
+                    continue;
+                }
+            };
+            let t = match self.place_type(f, &place) {
+                Some(t) => t,
+                None => {
+                    bi += 1;
+                    continue;
+                }
+            };
+            if !concrete(t) {
+                bi += 1;
+                continue;
+            }
+            if !self.p.info.needs_drop(None, t) {
+                b.term = Term::Goto(target);
+                bi += 1;
+                continue;
+            }
+            let pos = f.term_pos_of(bi);
+            let r = f.add_local(ctx.ptr(true, t), "", b.depth);
+            b.stmts.push(Stmt::Assign {
+                place: local_place(r),
+                rv: Rvalue::Ref {
+                    is_mut: true,
+                    place,
+                    kind: BK_PLAIN,
+                },
+            });
+            while f.stmt_pos[bi].len() + 1 < b.stmts.len() {
+                f.stmt_pos[bi].push(pos);
+            }
+            f.stmt_pos[bi].push(pos);
+            let u = f.add_local(ctx.unit, "", b.depth);
+            let d = match native_def_path(self.p, "ptr::drop_in_place") {
+                Some(d) => d,
+                None => {
+                    bi += 1;
+                    continue;
+                }
+            };
+            let c = cnst(C_FN, None);
+            let mut targs: Vec<&Type> = Vec::new();
+            targs.push(t);
+            c.fn_ref = Some(fn_ref(d, targs, None));
+            let op0 = const_op(c);
+            let op = match self.op(&op0, depth) {
+                Some(o) => o,
+                None => op0,
+            };
+            b.term = Term::Call {
+                fn_op: op,
+                args: {
+                    let mut a = Vec::new();
+                    a.push(Operand::Move(local_place(r)));
+                    a
+                },
+                dest: local_place(u),
+                target: target as i64,
+                pos,
+            };
+            bi += 1;
+        }
+    }
+
+    // Ownership semantics: a call ending block bi of f of the intrinsics
+    // ptr_read, ptr_write or forget becomes what it does, plain MIR (*p
+    // read, *p written without a drop, nothing); whether it was one.
+    fn own_intrinsic(&mut self, f: &mut Func, bi: usize) -> bool {
+        let b = f.blocks[bi];
+        let (fn_op, args, dest, target) = match &b.term {
+            Term::Call {
+                fn_op,
+                args,
+                dest,
+                target,
+                ..
+            } => (fn_op, args, dest.clone(), *target),
+            _ => return false,
+        };
+        if fn_op.is_place() || target < 0 {
+            return false;
+        }
+        let d = match fn_op.constant().fn_ref.and_then(|r| r.def) {
+            Some(d) => d,
+            None => return false,
+        };
+        if !fn_has_attr(d, "intrinsic") {
+            return false;
+        }
+        let name = d.name.as_str();
+        if name != "ptr_read" && name != "ptr_write" && name != "forget" {
+            return false;
+        }
+        let pos = f.term_pos_of(bi);
+        let mut stmts: Vec<Stmt> = Vec::new();
+        if name != "forget" {
+            // The pointer as a place (a constant one in a local).
+            let p = if args[0].is_place() {
+                args[0].place().clone()
+            } else {
+                let t = match self.op_type(f, &args[0]) {
+                    Some(t) => t,
+                    None => return false,
+                };
+                let l = f.add_local(t, "", b.depth);
+                stmts.push(Stmt::Assign {
+                    place: local_place(l),
+                    rv: Rvalue::Use(args[0].clone()),
+                });
+                local_place(l)
+            };
+            if name == "ptr_read" {
+                stmts.push(Stmt::Assign {
+                    place: dest,
+                    rv: Rvalue::Use(copy(p.deref())),
+                });
+            } else {
+                stmts.push(Stmt::Assign {
+                    place: p.deref(),
+                    rv: Rvalue::Use(args[1].clone()),
+                });
+            }
+        }
+        for s in stmts.iter() {
+            while f.stmt_pos[bi].len() < b.stmts.len() {
+                f.stmt_pos[bi].push(pos);
+            }
+            b.stmts.push(s.clone());
+            f.stmt_pos[bi].push(pos);
+        }
+        b.term = Term::Goto(target as usize);
+        true
+    }
+
+    // The type of operand o of f (none if it cannot be told).
+    fn op_type(&mut self, f: &Func, o: &Operand) -> Option<&Type> {
+        if o.is_place() {
+            return self.place_type(f, o.place());
+        }
+        o.constant().ty
+    }
+
     // Ownership semantics: a closure made as a fn pointer (it captures
     // nothing) is its reify thunk's address.
     fn own_reify(&mut self, f: &mut Func) {
@@ -556,6 +718,36 @@ impl Mono {
             return self.ctor_value(c, d, args);
         }
         if fn_has_attr(d, "intrinsic") {
+            // (Ownership semantics: a sized type's drop glue; a dyn value's
+            // is in its vtable, the backend's.)
+            if self.p.own
+                && d.name == "drop_in_place"
+                && args.len() == 1
+                && args[0].kind == crate::types::K_DYN
+            {
+                let dd = native_def_path(self.p, "ptr::drop_dyn")?;
+                return self.call_of(c, dd, args, None, depth);
+            }
+            if self.p.own && d.name == "drop_in_place" && args.len() == 1 {
+                let key = `drop.${args[0].id}`.to_string();
+                let fresh = !self.p.shims.contains_key(&key);
+                let g = self.p.drop_glue(args[0]);
+                if fresh {
+                    self.out.push(g);
+                    self.work.push((g, depth));
+                }
+                return Some(with_ref(
+                    c,
+                    &FnRef {
+                        def: Some(d),
+                        args,
+                        self_ty: None,
+                        closure: None,
+                        ctor: false,
+                        inst: Some(g),
+                    },
+                ));
+            }
             return self.native(c, d, args, depth);
         }
         if special(d) {
@@ -665,6 +857,11 @@ impl Mono {
         if crate::mir::intrinsic::has(d.name.as_str(), crate::mir::intrinsic::INLINE) {
             return None;
         }
+        // (Ownership semantics: the global allocator's are the program's to
+        // choose, a call of a symbol its entry defines.)
+        if self.p.own && d.name.starts_with("global_") {
+            return None;
+        }
         let nd = native_def(self.p, d.name.as_str())?;
         self.call_of(c, nd, args, None, depth)
     }
@@ -723,6 +920,16 @@ impl Mono {
     // (the code generator finds them made).
     fn vtable(&mut self, t: &Type, dyn_ty: &Type, depth: usize) {
         let info = self.p.info;
+        // (Ownership semantics: the vtable's drop glue.)
+        if self.p.own {
+            let key = `drop.${t.id}`.to_string();
+            let fresh = !self.p.shims.contains_key(&key);
+            let g = self.p.drop_glue(t);
+            if fresh {
+                self.out.push(g);
+                self.work.push((g, depth));
+            }
+        }
         for m in dyn_methods(info, dyn_ty).iter() {
             let r = &FnRef {
                 def: Some(*m),
@@ -761,6 +968,10 @@ pub fn dyn_methods(info: &mut crate::types::collect::Info, dyn_ty: &Type) -> Vec
 }
 
 // std::rt::native's function named name.
+fn native_def_path(p: &mut Program, path: &str) -> Option<&mut Def> {
+    resolve::std_item(&p.info.res.crates, path, resolve::VALUE_NS)
+}
+
 fn native_def(p: &mut Program, name: &str) -> Option<&mut Def> {
     let path = `rt::native::${name}`.to_string();
     resolve::std_item(&p.info.res.crates, path.as_str(), resolve::VALUE_NS)

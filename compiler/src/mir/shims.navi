@@ -399,6 +399,162 @@ impl Sb {
     }
 
     /// The place of element i of a tuple or array place.
+    // Drops the value at p, of type t: Drop::drop if t has it, then its
+    // parts.
+    fn drop_value(&mut self, t: &Type, p: Place) {
+        let info = self.p.info;
+        let m = self.trait_item("Drop", "drop");
+        let has_drop = match info.resolve_method(m, t, &Vec::new()) {
+            Some(r) => r.builtin.len() == 0 && !std::ptr::eq(r.def, m),
+            None => false,
+        };
+        if has_drop {
+            let rt = self.ctx.reference(true, t);
+            let r = self.local(rt);
+            self.assign(
+                r.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: p.clone(),
+                    kind: BK_PLAIN,
+                },
+            );
+            let unit = self.ctx.unit;
+            let u = self.local(unit);
+            self.call(m, Some(t), Vec::new(), vec1(Operand::Move(r)), u);
+        }
+        match t.kind {
+            types::K_TUPLE => {
+                let mut i = 0;
+                while i < t.elems.len() {
+                    self.drop_part(t.elems[i], p.field(i));
+                    i += 1;
+                }
+            }
+            types::K_ARRAY => {
+                if !info.needs_drop(None, t.el()) {
+                    return;
+                }
+                // for i in 0..len: drop_in_place(&mut p[i])
+                let us = self.ctx.usize_();
+                let i = self.local(us);
+                self.assign(i.clone(), Rvalue::Use(int_const(C_INT, 0, us)));
+                let head = self.block();
+                let body = self.block();
+                let done = self.block();
+                self.term(Term::Goto(head));
+                self.cur = head;
+                let b = self.ctx.bool_;
+                let c = self.local(b);
+                self.assign(
+                    c.clone(),
+                    Rvalue::Bin {
+                        op: LT,
+                        x: copy(i.clone()),
+                        y: int_const(C_INT, t.len, us),
+                        ty: us,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                self.branch(copy(c), body, done);
+                self.cur = body;
+                self.drop_part(t.el(), p.index(i.local));
+                self.assign(
+                    i.clone(),
+                    Rvalue::Bin {
+                        op: ADD,
+                        x: copy(i.clone()),
+                        y: int_const(C_INT, 1, us),
+                        ty: us,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                self.term(Term::Goto(head));
+                self.cur = done;
+            }
+            types::K_CLOSURE => {
+                if let Some(e) = info.closure_env(t) {
+                    self.drop_value(e, p);
+                }
+            }
+            types::K_ADT => {
+                let ai = info.adts[&t.d().id];
+                if !ai.is_enum {
+                    let fts = self.lay.field_types(t, -1);
+                    let mut i = 0;
+                    while i < fts.len() {
+                        self.drop_part(fts[i], p.field(i));
+                        i += 1;
+                    }
+                    return;
+                }
+                // match on the variant: each one's fields.
+                let isize_ = self.ctx.int(types::ISIZE);
+                let d = self.local(isize_);
+                self.assign(d.clone(), Rvalue::Discr(p.clone()));
+                let done = self.block();
+                let mut vals: Vec<i64> = Vec::new();
+                let mut targets: Vec<usize> = Vec::new();
+                let mut arms: Vec<(usize, usize)> = Vec::new();
+                let mut v = 0;
+                while v < ai.variants.len() {
+                    let fts = self.lay.field_types(t, v as i64);
+                    if fts.iter().any(|ft| info.needs_drop(None, *ft)) {
+                        let b = self.block();
+                        vals.push(v as i64);
+                        targets.push(b);
+                        arms.push((v, b));
+                    }
+                    v += 1;
+                }
+                self.term(Term::Switch {
+                    x: copy(d),
+                    ty: isize_,
+                    vals,
+                    targets,
+                    els: done,
+                });
+                for (v, b) in arms.iter() {
+                    self.cur = *b;
+                    let fts = self.lay.field_types(t, *v as i64);
+                    let vp = p.downcast(*v);
+                    let mut i = 0;
+                    while i < fts.len() {
+                        self.drop_part(fts[i], vp.field(i));
+                        i += 1;
+                    }
+                    self.term(Term::Goto(done));
+                }
+                self.cur = done;
+            }
+            _ => {}
+        }
+    }
+
+    // Drops part p (of type t) of a value: a call of its glue,
+    // std::ptr::drop_in_place::<t>.
+    fn drop_part(&mut self, t: &Type, p: Place) {
+        if !self.p.info.needs_drop(None, t) {
+            return;
+        }
+        let pt = self.ctx.ptr(true, t);
+        let r = self.local(pt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        let unit = self.ctx.unit;
+        let u = self.local(unit);
+        let d = self.std_fn(&["ptr", "drop_in_place"]);
+        self.call(d, None, vec1(t), vec1(Operand::Move(r)), u);
+    }
+
     fn elem_place(&mut self, t: &Type, p: Place, i: usize) -> Place {
         if t.kind == types::K_TUPLE {
             return p.field(i);
@@ -1268,6 +1424,35 @@ impl Program {
 
     /// A function that builds a struct or variant from its arguments, for
     /// constructors used as function values (`.map(Some)`).
+    /// Ownership semantics: drop_in_place::<t>, t's drop glue
+    /// (docs/codegen-own.md): its Drop::drop if it has one, then its parts
+    /// in order (a struct's fields, an enum's variant's, a tuple's, an
+    /// array's elements, a closure's environment), each by its own glue.
+    pub fn drop_glue(&mut self, t: &Type) -> &mut Func {
+        let key = `drop.${t.id}`.to_string();
+        if let Some(f) = self.shims.get(&key) {
+            return *f;
+        }
+        let ctx = self.info.ctx;
+        let f = new_func(`drop_in_place::<${t}>`.to_string(), None, None, None);
+        f.shim = true;
+        f.add_local(ctx.unit, "", 0);
+        f.add_local(ctx.ptr(true, t), "", 0);
+        f.nargs = 1;
+        self.shims.insert(key, f);
+        let s = &mut Sb {
+            p: self,
+            f,
+            cur: 0,
+            ctx,
+            lay: layout::new_computer(self.info),
+        };
+        s.cur = s.block();
+        s.drop_value(t, local_place(1).deref());
+        s.ret();
+        f
+    }
+
     /// Ownership semantics: the function a closure that captures nothing is
     /// as a fn pointer: cf called with its (empty) environment.
     pub fn reify_thunk(&mut self, cf: &mut Func) -> &mut Func {
