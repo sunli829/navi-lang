@@ -1,0 +1,500 @@
+//! Channels, as Rust's std::sync::mpsc: many senders, one receiver.
+//! channel() has no bound (send never blocks); sync_channel(n) holds at
+//! most n values (send waits for room; with 0, until the value is taken).
+//! When every sender is gone, recv gives what is left, then Err; when the
+//! receiver is gone, send gives the value back as Err. (A Mutex of a queue
+//! and two Condvars.)
+
+use crate::{
+    clone::Clone,
+    collections::VecDeque,
+    error, fmt,
+    iter::{IntoIterator, Iterator},
+    marker::{Send, Sync},
+    ops::Drop,
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+struct State<T> {
+    queue: VecDeque<T>,
+    // None: no bound.
+    cap: Option<usize>,
+    senders: usize,
+    receiver: bool,
+    // (A rendezvous channel's: values sent and taken, so that a sender
+    // waits for its own to be taken.)
+    sent: u64,
+    taken: u64,
+    // Receivers waiting in recv now (a rendezvous try_send's chance).
+    waiting: usize,
+}
+
+struct Shared<T> {
+    state: Mutex<State<T>>,
+    // Values to take, or no senders left.
+    not_empty: Condvar,
+    // Room, a value taken, or no receiver.
+    not_full: Condvar,
+}
+
+impl<T> Shared<T> {
+    fn lock(&self) -> MutexGuard<State<T>> {
+        match self.state.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        }
+    }
+}
+
+fn new_shared<T>(cap: Option<usize>) -> Arc<Shared<T>> {
+    Arc::new(Shared {
+        state: Mutex::new(State {
+            queue: VecDeque::new(),
+            cap,
+            senders: 1,
+            receiver: true,
+            sent: 0,
+            taken: 0,
+            waiting: 0,
+        }),
+        not_empty: Condvar::new(),
+        not_full: Condvar::new(),
+    })
+}
+
+/// A channel with no bound: its Sender and Receiver.
+pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+    let s = new_shared(None);
+    (Sender { shared: s.clone() }, Receiver { shared: s })
+}
+
+/// A channel holding at most bound values (0: each send waits for its
+/// value to be taken): its SyncSender and Receiver.
+pub fn sync_channel<T>(bound: usize) -> (SyncSender<T>, Receiver<T>) {
+    let s = new_shared(Some(bound));
+    (SyncSender { shared: s.clone() }, Receiver { shared: s })
+}
+
+/// send's error: the receiver is gone; the value back.
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub struct SendError<T>(pub T);
+
+/// recv's error: no value will come (the senders are gone).
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct RecvError;
+
+/// try_recv's error.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum TryRecvError {
+    Empty,
+    Disconnected,
+}
+
+/// recv_timeout's error.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum RecvTimeoutError {
+    Timeout,
+    Disconnected,
+}
+
+/// try_send's error: full, or the receiver gone; the value back.
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum TrySendError<T> {
+    Full(T),
+    Disconnected(T),
+}
+
+impl<T> fmt::Debug for SendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("SendError { .. }")
+    }
+}
+
+impl<T> fmt::Display for SendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("sending on a closed channel")
+    }
+}
+
+impl<T> error::Error for SendError<T> {}
+
+impl<T> fmt::Debug for TrySendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            TrySendError::Full(_) => f.write_str("Full(..)"),
+            TrySendError::Disconnected(_) => f.write_str("Disconnected(..)"),
+        }
+    }
+}
+
+impl<T> fmt::Display for TrySendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            TrySendError::Full(_) => f.write_str("sending on a full channel"),
+            TrySendError::Disconnected(_) => f.write_str("sending on a closed channel"),
+        }
+    }
+}
+
+impl<T> error::Error for TrySendError<T> {}
+
+impl<T> crate::convert::From<SendError<T>> for TrySendError<T> {
+    fn from(e: SendError<T>) -> TrySendError<T> {
+        TrySendError::Disconnected(e.0)
+    }
+}
+
+impl fmt::Display for RecvError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("receiving on a closed channel")
+    }
+}
+
+impl error::Error for RecvError {}
+
+impl fmt::Display for TryRecvError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            TryRecvError::Empty => f.write_str("receiving on an empty channel"),
+            TryRecvError::Disconnected => f.write_str("receiving on a closed channel"),
+        }
+    }
+}
+
+impl error::Error for TryRecvError {}
+
+impl crate::convert::From<RecvError> for TryRecvError {
+    fn from(_e: RecvError) -> TryRecvError {
+        TryRecvError::Disconnected
+    }
+}
+
+impl fmt::Display for RecvTimeoutError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            RecvTimeoutError::Timeout => f.write_str("timed out waiting on channel"),
+            RecvTimeoutError::Disconnected => {
+                f.write_str("channel is empty and sending half is closed")
+            }
+        }
+    }
+}
+
+impl error::Error for RecvTimeoutError {}
+
+impl crate::convert::From<RecvError> for RecvTimeoutError {
+    fn from(_e: RecvError) -> RecvTimeoutError {
+        RecvTimeoutError::Disconnected
+    }
+}
+
+// Sends t, waiting for room (and with a rendezvous channel for t to be
+// taken) if wait; Err(t, full) if it cannot.
+fn send_in<T>(shared: &Shared<T>, t: T, wait: bool) -> Result<(), (T, bool)> {
+    let mut g = shared.lock();
+    if !g.receiver {
+        return Err((t, false));
+    }
+    if let Some(cap) = g.cap {
+        if cap > 0 {
+            while g.queue.len() >= cap && g.receiver {
+                if !wait {
+                    return Err((t, true));
+                }
+                g = match shared.not_full.wait(g) {
+                    Ok(x) => x,
+                    Err(e) => e.into_inner(),
+                };
+            }
+            if !g.receiver {
+                return Err((t, false));
+            }
+        } else if !wait && (g.waiting == 0 || g.queue.len() >= g.waiting) {
+            // (A rendezvous try_send: only to a receiver waiting now.)
+            return Err((t, true));
+        }
+    }
+    g.queue.push_back(t);
+    g.sent += 1;
+    let ticket = g.sent;
+    shared.not_empty.notify_one();
+    if g.cap == Some(0) && wait {
+        while g.taken < ticket && g.receiver {
+            g = match shared.not_full.wait(g) {
+                Ok(x) => x,
+                Err(e) => e.into_inner(),
+            };
+        }
+        if g.taken < ticket {
+            // (The receiver went away with it untaken: it comes back.)
+            let back = g.queue.pop_back();
+            g.sent -= 1;
+            if let Some(v) = back {
+                return Err((v, false));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A channel's sending half (channel's); cloned, one more sender.
+pub struct Sender<T> {
+    shared: Arc<Shared<T>>,
+}
+
+unsafe impl<T: Send> Send for Sender<T> {}
+
+unsafe impl<T: Send> Sync for Sender<T> {}
+
+impl<T> Sender<T> {
+    /// Sends t (never waits): Err(t) if the receiver is gone.
+    pub fn send(&self, t: T) -> Result<(), SendError<T>> {
+        match send_in(&self.shared, t, true) {
+            Ok(()) => Ok(()),
+            Err((v, _)) => Err(SendError(v)),
+        }
+    }
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Sender<T> {
+        self.shared.lock().senders += 1;
+        Sender {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+fn drop_sender<T>(shared: &Shared<T>) {
+    let mut g = shared.lock();
+    g.senders -= 1;
+    if g.senders == 0 {
+        shared.not_empty.notify_all();
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) {
+        drop_sender(&self.shared);
+    }
+}
+
+impl<T> fmt::Debug for Sender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Sender { .. }")
+    }
+}
+
+/// A bounded channel's sending half (sync_channel's).
+pub struct SyncSender<T> {
+    shared: Arc<Shared<T>>,
+}
+
+unsafe impl<T: Send> Send for SyncSender<T> {}
+
+unsafe impl<T: Send> Sync for SyncSender<T> {}
+
+impl<T> SyncSender<T> {
+    /// Sends t, waiting for room: Err(t) if the receiver is gone.
+    pub fn send(&self, t: T) -> Result<(), SendError<T>> {
+        match send_in(&self.shared, t, true) {
+            Ok(()) => Ok(()),
+            Err((v, _)) => Err(SendError(v)),
+        }
+    }
+
+    /// Sends t if there is room now.
+    pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
+        match send_in(&self.shared, t, false) {
+            Ok(()) => Ok(()),
+            Err((v, true)) => Err(TrySendError::Full(v)),
+            Err((v, false)) => Err(TrySendError::Disconnected(v)),
+        }
+    }
+}
+
+impl<T> Clone for SyncSender<T> {
+    fn clone(&self) -> SyncSender<T> {
+        self.shared.lock().senders += 1;
+        SyncSender {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<T> Drop for SyncSender<T> {
+    fn drop(&mut self) {
+        drop_sender(&self.shared);
+    }
+}
+
+impl<T> fmt::Debug for SyncSender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("SyncSender { .. }")
+    }
+}
+
+/// A channel's receiving half.
+pub struct Receiver<T> {
+    shared: Arc<Shared<T>>,
+}
+
+unsafe impl<T: Send> Send for Receiver<T> {}
+
+impl<T> !Sync for Receiver<T> {}
+
+impl<T> Receiver<T> {
+    // A value taken (the senders told), from g.
+    fn take(&self, g: &mut MutexGuard<State<T>>) -> Option<T> {
+        let v = g.queue.pop_front()?;
+        g.taken += 1;
+        self.shared.not_full.notify_all();
+        Some(v)
+    }
+
+    /// Waits for a value: Err once the senders are gone and none is left.
+    pub fn recv(&self) -> Result<T, RecvError> {
+        let mut g = self.shared.lock();
+        loop {
+            if let Some(v) = self.take(&mut g) {
+                return Ok(v);
+            }
+            if g.senders == 0 {
+                return Err(RecvError);
+            }
+            g.waiting += 1;
+            g = match self.shared.not_empty.wait(g) {
+                Ok(x) => x,
+                Err(e) => e.into_inner(),
+            };
+            g.waiting -= 1;
+        }
+    }
+
+    /// A value if there is one now.
+    pub fn try_recv(&self) -> Result<T, TryRecvError> {
+        let mut g = self.shared.lock();
+        match self.take(&mut g) {
+            Some(v) => Ok(v),
+            None => {
+                if g.senders == 0 {
+                    Err(TryRecvError::Disconnected)
+                } else {
+                    Err(TryRecvError::Empty)
+                }
+            }
+        }
+    }
+
+    /// recv, waiting at most timeout.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.shared.lock();
+        loop {
+            if let Some(v) = self.take(&mut g) {
+                return Ok(v);
+            }
+            if g.senders == 0 {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            g.waiting += 1;
+            g = match self.shared.not_empty.wait_timeout(g, deadline - now) {
+                Ok((x, _)) => x,
+                Err(e) => e.into_inner().0,
+            };
+            g.waiting -= 1;
+        }
+    }
+
+    /// The values as they come, until the senders are gone.
+    pub fn iter(&self) -> Iter<T> {
+        Iter { rx: self }
+    }
+
+    /// The values there are now.
+    pub fn try_iter(&self) -> TryIter<T> {
+        TryIter { rx: self }
+    }
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        let mut g = self.shared.lock();
+        g.receiver = false;
+        // (What is left goes with the channel; waiting senders hear.)
+        let left = crate::mem::replace(&mut g.queue, VecDeque::new());
+        self.shared.not_full.notify_all();
+        drop(g);
+        drop(left);
+    }
+}
+
+impl<T> fmt::Debug for Receiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Receiver { .. }")
+    }
+}
+
+/// Receiver::iter's.
+pub struct Iter<'a, T> {
+    rx: &'a Receiver<T>,
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.rx.recv().ok()
+    }
+}
+
+/// Receiver::try_iter's.
+pub struct TryIter<'a, T> {
+    rx: &'a Receiver<T>,
+}
+
+impl<'a, T> Iterator for TryIter<'a, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.rx.try_recv().ok()
+    }
+}
+
+/// Receiver's into_iter.
+pub struct IntoIter<T> {
+    rx: Receiver<T>,
+}
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.rx.recv().ok()
+    }
+}
+
+impl<T> IntoIterator for Receiver<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        IntoIter { rx: self }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Receiver<T> {
+    type Item = T;
+    type IntoIter = Iter<'a, T>;
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}

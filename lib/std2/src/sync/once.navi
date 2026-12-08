@@ -1,0 +1,404 @@
+//! One-time initialization, as Rust's std::sync: Once, OnceLock and
+//! LazyLock (a futex state machine: Rust's).
+
+use crate::{
+    cell::UnsafeCell,
+    default::Default,
+    fmt,
+    marker::{Send, Sync},
+    mem::{ManuallyDrop, MaybeUninit},
+    ops::{Deref, Drop, FnOnce},
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    sync::atomic::{AtomicU32, Ordering},
+    sys::{futex_wait, futex_wake_all},
+};
+
+const INCOMPLETE: u32 = 0;
+const POISONED: u32 = 1;
+const RUNNING: u32 = 2;
+const QUEUED: u32 = 3;
+const COMPLETE: u32 = 4;
+
+/// A one-time initialization: call_once runs its closure on one thread,
+/// once; the others wait for it.
+pub struct Once {
+    state: AtomicU32,
+}
+
+unsafe impl Sync for Once {}
+
+unsafe impl Send for Once {}
+
+/// The state call_once_force gives its closure.
+pub struct OnceState {
+    poisoned: bool,
+    set_state_to: u32,
+}
+
+impl OnceState {
+    /// Whether an earlier call panicked.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+}
+
+// Sets the state when the closure ends (POISONED if it unwound), waking
+// the waiters.
+struct CompletionGuard<'a> {
+    state: &'a AtomicU32,
+    set_to: u32,
+}
+
+impl<'a> Drop for CompletionGuard<'a> {
+    fn drop(&mut self) {
+        if self.state.swap(self.set_to, Ordering::Release) == QUEUED {
+            futex_wake_all(self.state);
+        }
+    }
+}
+
+impl Once {
+    pub const fn new() -> Once {
+        Once {
+            state: AtomicU32::new(INCOMPLETE),
+        }
+    }
+
+    /// Runs f if no call_once has (waiting for one running); panics if an
+    /// earlier one panicked.
+    #[track_caller]
+    pub fn call_once<F: FnOnce()>(&self, f: F) {
+        if self.is_completed() {
+            return;
+        }
+        let mut f = Some(f);
+        self.call(false, &mut |_s: &mut OnceState| {
+            if let Some(g) = f.take() {
+                g();
+            }
+        });
+    }
+
+    /// call_once, run even if an earlier call panicked (f is told).
+    pub fn call_once_force<F: FnOnce(&OnceState)>(&self, f: F) {
+        if self.is_completed() {
+            return;
+        }
+        let mut f = Some(f);
+        self.call(true, &mut |s: &mut OnceState| {
+            if let Some(g) = f.take() {
+                g(s);
+            }
+        });
+    }
+
+    /// Whether a call completed.
+    pub fn is_completed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == COMPLETE
+    }
+
+    /// Waits for a call to complete.
+    pub fn wait(&self) {
+        loop {
+            let s = self.state.load(Ordering::Acquire);
+            if s == COMPLETE {
+                return;
+            }
+            if s == POISONED {
+                crate::panic::panic("Once instance has previously been poisoned");
+            }
+            if s == RUNNING {
+                let _ = self.state.compare_exchange(
+                    RUNNING,
+                    QUEUED,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                continue;
+            }
+            if s == QUEUED {
+                futex_wait(&self.state, QUEUED, None);
+                continue;
+            }
+            futex_wait(&self.state, s, None);
+        }
+    }
+
+    #[track_caller]
+    fn call(&self, ignore_poison: bool, f: &mut dyn crate::ops::FnMut(&mut OnceState)) {
+        loop {
+            let s = self.state.load(Ordering::Acquire);
+            if s == COMPLETE {
+                return;
+            }
+            if s == POISONED && !ignore_poison {
+                crate::panicking::panic_str(
+                    "Once instance has previously been poisoned",
+                    crate::panic::Location::caller(),
+                );
+            }
+            if s == INCOMPLETE || s == POISONED {
+                if self
+                    .state
+                    .compare_exchange(s, RUNNING, Ordering::Acquire, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                let mut guard = CompletionGuard {
+                    state: &self.state,
+                    set_to: POISONED,
+                };
+                let mut st = OnceState {
+                    poisoned: s == POISONED,
+                    set_state_to: COMPLETE,
+                };
+                f(&mut st);
+                guard.set_to = st.set_state_to;
+                return;
+            }
+            if s == RUNNING {
+                if self
+                    .state
+                    .compare_exchange(RUNNING, QUEUED, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+            futex_wait(&self.state, QUEUED, None);
+        }
+    }
+}
+
+impl fmt::Debug for Once {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Once { .. }")
+    }
+}
+
+/// A value set once (by any thread), then read.
+pub struct OnceLock<T> {
+    once: Once,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+unsafe impl<T: Sync + Send> Sync for OnceLock<T> {}
+
+unsafe impl<T: Send> Send for OnceLock<T> {}
+
+impl<T> OnceLock<T> {
+    pub const fn new() -> OnceLock<T> {
+        OnceLock {
+            once: Once::new(),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+
+    /// The value, if it is set.
+    pub fn get(&self) -> Option<&T> {
+        if self.once.is_completed() {
+            Some(unsafe { (*self.value.get()).assume_init_ref() })
+        } else {
+            None
+        }
+    }
+
+    /// The value, mutably, if it is set.
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        if self.once.is_completed() {
+            Some(unsafe { (*self.value.get()).assume_init_mut() })
+        } else {
+            None
+        }
+    }
+
+    /// Waits for the value to be set.
+    pub fn wait(&self) -> &T {
+        self.once.wait();
+        unsafe { (*self.value.get()).assume_init_ref() }
+    }
+
+    /// Sets the value if it is not set: Err(value) if it was.
+    pub fn set(&self, value: T) -> Result<(), T> {
+        let mut v = Some(value);
+        self.get_or_init(|| v.take().unwrap());
+        match v {
+            None => Ok(()),
+            Some(x) => Err(x),
+        }
+    }
+
+    /// The value, f's set first if it is not set.
+    pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
+        if let Some(v) = self.get() {
+            return v;
+        }
+        let slot = self.value.get();
+        let mut f = Some(f);
+        self.once.call_once_force(|_s: &OnceState| {
+            let v = (f.take().unwrap())();
+            unsafe { (*slot).write(v) };
+        });
+        unsafe { (*self.value.get()).assume_init_ref() }
+    }
+
+    /// The value, the lock consumed.
+    pub fn into_inner(self) -> Option<T> {
+        let mut s = ManuallyDrop::new(self);
+        s.take()
+    }
+
+    /// Takes the value out, the lock left unset.
+    pub fn take(&mut self) -> Option<T> {
+        if self.once.is_completed() {
+            self.once = Once::new();
+            Some(unsafe { (*self.value.get()).assume_init_read() })
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> Drop for OnceLock<T> {
+    fn drop(&mut self) {
+        if self.once.is_completed() {
+            unsafe { (*self.value.get()).assume_init_drop() };
+        }
+    }
+}
+
+impl<T> Default for OnceLock<T> {
+    fn default() -> OnceLock<T> {
+        OnceLock::new()
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for OnceLock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.get() {
+            Some(v) => f.debug_tuple("OnceLock").field(v).finish(),
+            None => f.write_str("OnceLock(<uninit>)"),
+        }
+    }
+}
+
+impl<T: crate::clone::Clone> crate::clone::Clone for OnceLock<T> {
+    fn clone(&self) -> OnceLock<T> {
+        let c = OnceLock::new();
+        if let Some(v) = self.get() {
+            let _ = c.set(v.clone());
+        }
+        c
+    }
+}
+
+impl<T> crate::convert::From<T> for OnceLock<T> {
+    fn from(v: T) -> OnceLock<T> {
+        let c = OnceLock::new();
+        let _ = c.set(v);
+        c
+    }
+}
+
+/// A value made by f on first use (by any thread), then read.
+pub struct LazyLock<T, F = fn() -> T> {
+    cell: OnceLock<T>,
+    init: UnsafeCell<Option<F>>,
+}
+
+unsafe impl<T: Sync + Send, F: Send> Sync for LazyLock<T, F> {}
+
+impl<T, F: FnOnce() -> T> LazyLock<T, F> {
+    pub const fn new(f: F) -> LazyLock<T, F> {
+        LazyLock {
+            cell: OnceLock::new(),
+            init: UnsafeCell::new(Some(f)),
+        }
+    }
+
+    /// The value, made first if it is not yet.
+    pub fn force(this: &LazyLock<T, F>) -> &T {
+        let init = this.init.get();
+        this.cell.get_or_init(|| match unsafe { (*init).take() } {
+            Some(f) => f(),
+            None => crate::panic::panic("LazyLock instance has previously been poisoned"),
+        })
+    }
+}
+
+impl<T, F: FnOnce() -> T> Deref for LazyLock<T, F> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        LazyLock::force(self)
+    }
+}
+
+impl<T: fmt::Debug, F> fmt::Debug for LazyLock<T, F> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.cell.get() {
+            Some(v) => f.debug_tuple("LazyLock").field(v).finish(),
+            None => f.write_str("LazyLock(<uninit>)"),
+        }
+    }
+}
+
+/// Lets threads wait for each other: the n-th to call wait releases them.
+pub struct Barrier {
+    lock: crate::sync::Mutex<(usize, usize)>,
+    cvar: crate::sync::Condvar,
+    n: usize,
+}
+
+/// Barrier::wait's: whether this thread was the leader (the last).
+pub struct BarrierWaitResult(bool);
+
+impl BarrierWaitResult {
+    pub fn is_leader(&self) -> bool {
+        self.0
+    }
+}
+
+impl fmt::Debug for BarrierWaitResult {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("BarrierWaitResult")
+            .field("is_leader", &self.0)
+            .finish()
+    }
+}
+
+impl Barrier {
+    pub fn new(n: usize) -> Barrier {
+        Barrier {
+            lock: crate::sync::Mutex::new((0, 0)),
+            cvar: crate::sync::Condvar::new(),
+            n,
+        }
+    }
+
+    /// Waits for n threads to call wait.
+    pub fn wait(&self) -> BarrierWaitResult {
+        let mut g = self.lock.lock().unwrap();
+        let gen = g.1;
+        g.0 += 1;
+        if g.0 < self.n {
+            while gen == g.1 {
+                g = self.cvar.wait(g).unwrap();
+            }
+            BarrierWaitResult(false)
+        } else {
+            g.0 = 0;
+            g.1 = g.1.wrapping_add(1);
+            self.cvar.notify_all();
+            BarrierWaitResult(true)
+        }
+    }
+}
+
+impl fmt::Debug for Barrier {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Barrier { .. }")
+    }
+}

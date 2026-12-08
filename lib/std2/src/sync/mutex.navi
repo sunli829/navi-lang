@@ -1,0 +1,578 @@
+//! Locks, as Rust's std::sync: Mutex, RwLock and Condvar on the futex
+//! primitives (sync::futex), poisoned when a thread panics holding them.
+
+use crate::{
+    cell::UnsafeCell,
+    default::Default,
+    error, fmt,
+    marker::{Send, Sync},
+    ops::{Deref, DerefMut, Drop, FnMut},
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        futex::{RawCondvar, RawMutex, RawRwLock},
+    },
+    time::{Duration, Instant},
+};
+
+/// A lock whose holder panicked: the guard is in it all the same.
+pub struct PoisonError<T> {
+    guard: T,
+}
+
+impl<T> PoisonError<T> {
+    pub fn new(guard: T) -> PoisonError<T> {
+        PoisonError { guard }
+    }
+
+    /// The guard.
+    pub fn into_inner(self) -> T {
+        self.guard
+    }
+
+    pub fn get_ref(&self) -> &T {
+        &self.guard
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> fmt::Debug for PoisonError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("PoisonError").finish_non_exhaustive()
+    }
+}
+
+impl<T> fmt::Display for PoisonError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("poisoned lock: another task failed inside")
+    }
+}
+
+impl<T> error::Error for PoisonError<T> {}
+
+/// try_lock's error: poisoned, or held by another.
+pub enum TryLockError<T> {
+    Poisoned(PoisonError<T>),
+    WouldBlock,
+}
+
+impl<T> crate::convert::From<PoisonError<T>> for TryLockError<T> {
+    fn from(e: PoisonError<T>) -> TryLockError<T> {
+        TryLockError::Poisoned(e)
+    }
+}
+
+impl<T> fmt::Debug for TryLockError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            TryLockError::Poisoned(_) => f.write_str("Poisoned(..)"),
+            TryLockError::WouldBlock => f.write_str("WouldBlock"),
+        }
+    }
+}
+
+impl<T> fmt::Display for TryLockError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            TryLockError::Poisoned(_) => f.write_str("poisoned lock: another task failed inside"),
+            TryLockError::WouldBlock => {
+                f.write_str("try_lock failed because the operation would block")
+            }
+        }
+    }
+}
+
+impl<T> error::Error for TryLockError<T> {}
+
+pub type LockResult<G> = Result<G, PoisonError<G>>;
+pub type TryLockResult<G> = Result<G, TryLockError<G>>;
+
+// Whether a lock was poisoned; a guard's note of whether its thread was
+// panicking when it locked (a panic since poisons it).
+struct Flag {
+    failed: AtomicBool,
+}
+
+impl Flag {
+    const fn new() -> Flag {
+        Flag {
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    fn get(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn done(&self, panicking_at_lock: bool) {
+        if !panicking_at_lock && crate::thread::panicking() {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn clear(&self) {
+        self.failed.store(false, Ordering::Relaxed);
+    }
+}
+
+fn result<G>(poisoned: bool, guard: G) -> LockResult<G> {
+    if poisoned {
+        Err(PoisonError::new(guard))
+    } else {
+        Ok(guard)
+    }
+}
+
+/// A value one thread at a time may use (lock: a guard).
+pub struct Mutex<T: ?Sized> {
+    inner: RawMutex,
+    poison: Flag,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: ?Sized + Send> Send for Mutex<T> {}
+
+unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
+
+/// A Mutex held: the value through it; dropped, the lock is released.
+pub struct MutexGuard<'a, T: ?Sized + 'a> {
+    lock: &'a Mutex<T>,
+    panicking: bool,
+}
+
+unsafe impl<'a, T: ?Sized + Sync> Sync for MutexGuard<'a, T> {}
+
+impl<'a, T: ?Sized> !Send for MutexGuard<'a, T> {}
+
+impl<T> Mutex<T> {
+    pub const fn new(t: T) -> Mutex<T> {
+        Mutex {
+            inner: RawMutex::new(),
+            poison: Flag::new(),
+            data: UnsafeCell::new(t),
+        }
+    }
+
+    /// The value, the Mutex consumed.
+    pub fn into_inner(self) -> LockResult<T> {
+        let p = self.poison.get();
+        result(p, self.data.into_inner())
+    }
+}
+
+impl<T: ?Sized> Mutex<T> {
+    fn guard(&self) -> MutexGuard<T> {
+        MutexGuard {
+            lock: self,
+            panicking: crate::thread::panicking(),
+        }
+    }
+
+    /// Waits for the lock: its guard (Err if a holder panicked).
+    pub fn lock(&self) -> LockResult<MutexGuard<T>> {
+        self.inner.lock();
+        let g = self.guard();
+        result(self.poison.get(), g)
+    }
+
+    /// The lock if it is free.
+    pub fn try_lock(&self) -> TryLockResult<MutexGuard<T>> {
+        if !self.inner.try_lock() {
+            return Err(TryLockError::WouldBlock);
+        }
+        let g = self.guard();
+        if self.poison.get() {
+            Err(TryLockError::Poisoned(PoisonError::new(g)))
+        } else {
+            Ok(g)
+        }
+    }
+
+    /// Whether a holder panicked.
+    pub fn is_poisoned(&self) -> bool {
+        self.poison.get()
+    }
+
+    /// Unpoisons it.
+    pub fn clear_poison(&self) {
+        self.poison.clear();
+    }
+
+    /// The value, by the only reference there is.
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        let p = self.poison.get();
+        result(p, self.data.get_mut())
+    }
+}
+
+impl<T: Default> Default for Mutex<T> {
+    fn default() -> Mutex<T> {
+        Mutex::new(T::default())
+    }
+}
+
+impl<T> crate::convert::From<T> for Mutex<T> {
+    fn from(t: T) -> Mutex<T> {
+        Mutex::new(t)
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut d = f.debug_struct("Mutex");
+        match self.try_lock() {
+            Ok(g) => {
+                d.field("data", &&*g);
+            }
+            Err(TryLockError::Poisoned(e)) => {
+                d.field("data", &&**e.get_ref());
+            }
+            Err(TryLockError::WouldBlock) => {
+                d.field("data", &Locked);
+            }
+        }
+        d.field("poisoned", &self.poison.get());
+        d.finish_non_exhaustive()
+    }
+}
+
+// (Debug of a locked Mutex's data.)
+struct Locked;
+
+impl fmt::Debug for Locked {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("<locked>")
+    }
+}
+
+impl<'a, T: ?Sized> Deref for MutexGuard<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<'a, T: ?Sized> DerefMut for MutexGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<'a, T: ?Sized> Drop for MutexGuard<'a, T> {
+    fn drop(&mut self) {
+        self.lock.poison.done(self.panicking);
+        self.lock.inner.unlock();
+    }
+}
+
+impl<'a, T: ?Sized + fmt::Debug> fmt::Debug for MutexGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let v: &T = self;
+        v.fmt(f)
+    }
+}
+
+impl<'a, T: ?Sized + fmt::Display> fmt::Display for MutexGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let v: &T = self;
+        v.fmt(f)
+    }
+}
+
+/// Readers or one writer at a time.
+pub struct RwLock<T: ?Sized> {
+    inner: RawRwLock,
+    poison: Flag,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: ?Sized + Send> Send for RwLock<T> {}
+
+unsafe impl<T: ?Sized + Send + Sync> Sync for RwLock<T> {}
+
+/// A read lock held.
+pub struct RwLockReadGuard<'a, T: ?Sized + 'a> {
+    lock: &'a RwLock<T>,
+}
+
+/// The write lock held.
+pub struct RwLockWriteGuard<'a, T: ?Sized + 'a> {
+    lock: &'a RwLock<T>,
+    panicking: bool,
+}
+
+impl<T> RwLock<T> {
+    pub const fn new(t: T) -> RwLock<T> {
+        RwLock {
+            inner: RawRwLock::new(),
+            poison: Flag::new(),
+            data: UnsafeCell::new(t),
+        }
+    }
+
+    pub fn into_inner(self) -> LockResult<T> {
+        let p = self.poison.get();
+        result(p, self.data.into_inner())
+    }
+}
+
+impl<T: ?Sized> RwLock<T> {
+    /// Waits for a read lock.
+    pub fn read(&self) -> LockResult<RwLockReadGuard<T>> {
+        self.inner.read();
+        result(self.poison.get(), RwLockReadGuard { lock: self })
+    }
+
+    /// A read lock if one can be had now.
+    pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<T>> {
+        if !self.inner.try_read() {
+            return Err(TryLockError::WouldBlock);
+        }
+        let g = RwLockReadGuard { lock: self };
+        if self.poison.get() {
+            Err(TryLockError::Poisoned(PoisonError::new(g)))
+        } else {
+            Ok(g)
+        }
+    }
+
+    /// Waits for the write lock.
+    pub fn write(&self) -> LockResult<RwLockWriteGuard<T>> {
+        self.inner.write();
+        let g = RwLockWriteGuard {
+            lock: self,
+            panicking: crate::thread::panicking(),
+        };
+        result(self.poison.get(), g)
+    }
+
+    /// The write lock if it is free.
+    pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<T>> {
+        if !self.inner.try_write() {
+            return Err(TryLockError::WouldBlock);
+        }
+        let g = RwLockWriteGuard {
+            lock: self,
+            panicking: crate::thread::panicking(),
+        };
+        if self.poison.get() {
+            Err(TryLockError::Poisoned(PoisonError::new(g)))
+        } else {
+            Ok(g)
+        }
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poison.get()
+    }
+
+    pub fn clear_poison(&self) {
+        self.poison.clear();
+    }
+
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        let p = self.poison.get();
+        result(p, self.data.get_mut())
+    }
+}
+
+impl<T: Default> Default for RwLock<T> {
+    fn default() -> RwLock<T> {
+        RwLock::new(T::default())
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut d = f.debug_struct("RwLock");
+        match self.try_read() {
+            Ok(g) => {
+                d.field("data", &&*g);
+            }
+            Err(TryLockError::Poisoned(e)) => {
+                d.field("data", &&**e.get_ref());
+            }
+            Err(TryLockError::WouldBlock) => {
+                d.field("data", &Locked);
+            }
+        }
+        d.field("poisoned", &self.poison.get());
+        d.finish_non_exhaustive()
+    }
+}
+
+impl<'a, T: ?Sized> Deref for RwLockReadGuard<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<'a, T: ?Sized> Drop for RwLockReadGuard<'a, T> {
+    fn drop(&mut self) {
+        self.lock.inner.read_unlock();
+    }
+}
+
+impl<'a, T: ?Sized> Deref for RwLockWriteGuard<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<'a, T: ?Sized> DerefMut for RwLockWriteGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<'a, T: ?Sized> Drop for RwLockWriteGuard<'a, T> {
+    fn drop(&mut self) {
+        self.lock.poison.done(self.panicking);
+        self.lock.inner.write_unlock();
+    }
+}
+
+/// Whether a timed wait timed out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WaitTimeoutResult(bool);
+
+impl WaitTimeoutResult {
+    pub fn timed_out(&self) -> bool {
+        self.0
+    }
+}
+
+/// A condition variable: threads wait (with a Mutex's guard) to be
+/// notified.
+pub struct Condvar {
+    inner: RawCondvar,
+}
+
+impl Condvar {
+    pub const fn new() -> Condvar {
+        Condvar {
+            inner: RawCondvar::new(),
+        }
+    }
+
+    /// Unlocks guard's Mutex, waits for a notification, locks it again.
+    /// (It may return without one: callers check their condition.)
+    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
+        let lock = guard.lock;
+        self.inner.wait(&lock.inner, None);
+        result(lock.poison.get(), guard)
+    }
+
+    /// Waits while condition holds.
+    pub fn wait_while<'a, T, F: FnMut(&mut T) -> bool>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        mut condition: F,
+    ) -> LockResult<MutexGuard<'a, T>> {
+        let mut g = guard;
+        while condition(&mut *g) {
+            g = match self.wait(g) {
+                Ok(x) => x,
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(g)
+    }
+
+    /// wait, for at most dur.
+    pub fn wait_timeout<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        dur: Duration,
+    ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
+        let lock = guard.lock;
+        let ok = self.inner.wait(&lock.inner, Some(dur));
+        result(lock.poison.get(), (guard, WaitTimeoutResult(!ok)))
+    }
+
+    /// wait_while, for at most dur.
+    pub fn wait_timeout_while<'a, T, F: FnMut(&mut T) -> bool>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        dur: Duration,
+        mut condition: F,
+    ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
+        let start = Instant::now();
+        let mut g = guard;
+        loop {
+            if !condition(&mut *g) {
+                return Ok((g, WaitTimeoutResult(false)));
+            }
+            let left = match dur.checked_sub(start.elapsed()) {
+                Some(d) => d,
+                None => return Ok((g, WaitTimeoutResult(true))),
+            };
+            g = match self.wait_timeout(g, left) {
+                Ok((x, _)) => x,
+                Err(e) => {
+                    let (x, r) = e.into_inner();
+                    return Err(PoisonError::new((x, r)));
+                }
+            };
+        }
+    }
+
+    /// Wakes one waiting thread.
+    pub fn notify_one(&self) {
+        self.inner.notify_one();
+    }
+
+    /// Wakes every waiting thread.
+    pub fn notify_all(&self) {
+        self.inner.notify_all();
+    }
+}
+
+impl Default for Condvar {
+    fn default() -> Condvar {
+        Condvar::new()
+    }
+}
+
+impl fmt::Debug for Condvar {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Condvar { .. }")
+    }
+}
+
+impl<'a, T: ?Sized + fmt::Debug> fmt::Debug for RwLockReadGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let v: &T = self;
+        v.fmt(f)
+    }
+}
+
+impl<'a, T: ?Sized + fmt::Display> fmt::Display for RwLockReadGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let v: &T = self;
+        v.fmt(f)
+    }
+}
+
+impl<'a, T: ?Sized + fmt::Debug> fmt::Debug for RwLockWriteGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let v: &T = self;
+        v.fmt(f)
+    }
+}
+
+impl<'a, T: ?Sized + fmt::Display> fmt::Display for RwLockWriteGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let v: &T = self;
+        v.fmt(f)
+    }
+}
