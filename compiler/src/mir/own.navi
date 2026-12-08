@@ -1,7 +1,7 @@
 //! Ownership semantics' MIR (docs/borrowck.md): a program whose std says
 //! #![ownership] has its bodies built with moves, drops and the ends of
-//! their locals' storage, and checked; it is not compiled further before
-//! phase D.
+//! their locals' storage, and checked; then, for code generation, its
+//! drops elaborated (docs/codegen-own.md).
 
 use crate::{
     diag::Error,
@@ -44,6 +44,7 @@ pub fn check_program(info: &mut Info) -> (Vec<&mut Func>, Vec<Error>) {
             crate::mir::borrowck::check(info, *f, r, sink);
         }
         crate::mir::movecheck::elaborate(info, *f);
+        crate::mir::repeat::expand(info, *f);
     }
     (funcs, sink.sorted())
 }
@@ -69,6 +70,7 @@ fn owner_of(f: &Func) -> Option<&mut Def> {
 /// Turns each read of a place whose type is not Copy into a move (the
 /// builder reads places as the old semantics does: copies).
 pub fn mark_moves(info: &mut Info, f: &mut Func) {
+    reborrow_args(info, f);
     let owner = owner_of(f);
     for b in f.blocks.iter_mut() {
         let mut stmts: Vec<Stmt> = Vec::new();
@@ -99,6 +101,98 @@ pub fn mark_moves(info: &mut Info, f: &mut Func) {
             t => t.clone(),
         };
     }
+}
+
+// A &mut passed where the function's parameter is a reference is
+// reborrowed (Rust's reborrow coercion: f(r) is f(&mut *r), r usable
+// after), not moved; one passed as a type parameter's value is moved.
+fn reborrow_args(info: &mut Info, f: &mut Func) {
+    let mut bi = 0;
+    while bi < f.blocks.len() {
+        let b = f.blocks[bi];
+        let mut args = match &b.term {
+            Term::Call { fn_op, args, .. } => {
+                let params = declared_params(info, fn_op);
+                if params.len() == 0 {
+                    bi += 1;
+                    continue;
+                }
+                let mut out = args.clone();
+                let mut k = 0;
+                while k < out.len() && k < params.len() {
+                    let pt = params[k];
+                    // (A temporary is a reference made for the call
+                    // already: moved.)
+                    let temp = |p: &Place| p.proj.len() == 0 && f.locals[p.local].name.len() == 0;
+                    if let Operand::Copy(p) = &out[k] {
+                        if temp(p) {
+                            k += 1;
+                            continue;
+                        }
+                        let at = place_type(info, f, p);
+                        if pt.kind == types::K_REF
+                            && pt.is_mut
+                            && at
+                                .map(|t| t.kind == types::K_REF && t.is_mut)
+                                .unwrap_or(false)
+                        {
+                            let t = at.unwrap();
+                            let tmp = f.add_local(t, "", b.depth);
+                            let pos = f.term_pos_of(bi);
+                            b.stmts.push(Stmt::Assign {
+                                place: local_place(tmp),
+                                rv: Rvalue::Ref {
+                                    is_mut: true,
+                                    place: p.deref(),
+                                    kind: BK_PLAIN,
+                                },
+                            });
+                            while f.stmt_pos[bi].len() + 1 < b.stmts.len() {
+                                f.stmt_pos[bi].push(0);
+                            }
+                            f.stmt_pos[bi].push(pos);
+                            out[k] = Operand::Move(local_place(tmp));
+                        }
+                    }
+                    k += 1;
+                }
+                out
+            }
+            _ => {
+                bi += 1;
+                continue;
+            }
+        };
+        if let Term::Call { args: a, .. } = &mut b.term {
+            std::mem::swap(a, &mut args);
+        }
+        bi += 1;
+    }
+}
+
+// The parameter types (self first) of the function item fn_op calls, as
+// declared (none if it is not a function item).
+fn declared_params(info: &mut Info, fn_op: &Operand) -> Vec<&Type> {
+    let mut out: Vec<&Type> = Vec::new();
+    if fn_op.is_place() {
+        return out;
+    }
+    let c = fn_op.constant();
+    let d = match c.fn_ref.and_then(|r| r.def) {
+        Some(d) => d,
+        None => return out,
+    };
+    let fs = match info.fns.get(&d.id) {
+        Some(s) => *s,
+        None => return out,
+    };
+    if let Some(s) = fs.self_ty {
+        out.push(s);
+    }
+    for p in fs.params.iter() {
+        out.push(*p);
+    }
+    out
 }
 
 fn moves_rvalue(info: &mut Info, f: &Func, owner: Option<&mut Def>, rv: &Rvalue) -> Rvalue {
@@ -151,16 +245,51 @@ fn move_ops(
 }
 
 // The function called: a closure value is moved only if it is FnOnce (a
-// Fn or FnMut one is borrowed for the call).
+// Fn or FnMut one is borrowed for the call), as a type parameter's only if
+// it is not bound by Fn or FnMut; a reference to one is not (&mut F is
+// FnMut, as Rust's impls say).
 fn callee_op(info: &mut Info, f: &Func, owner: Option<&mut Def>, o: &Operand) -> Operand {
     if let Operand::Copy(p) = o {
         if let Some(t) = place_type(info, f, p) {
             if t.kind == types::K_CLOSURE && !t.is_self && t.int != 1 {
                 return o.clone();
             }
+            if t.kind == types::K_REF {
+                return o.clone();
+            }
+            if t.kind == types::K_PARAM && called_by_ref(info, owner, t) {
+                return o.clone();
+            }
         }
     }
     move_op(info, f, owner, o)
+}
+
+// Whether type parameter t of owner is bound by Fn or FnMut (or a trait
+// they are supertraits of).
+fn called_by_ref(info: &mut Info, owner: Option<&mut Def>, t: &Type) -> bool {
+    let o = match owner {
+        Some(o) => o,
+        None => return false,
+    };
+    let mut g: Option<&mut types::Generics> = Some(info.generics_of(o));
+    while let Some(gg) = g {
+        for p in gg.preds.iter() {
+            let tr = p.trait_ref;
+            match tr.self_ty {
+                Some(s) if s.kind == types::K_PARAM && s.d().id == t.d().id => {}
+                _ => continue,
+            }
+            for st in info.supertraits(tr).iter() {
+                let n = info.lang_name(st.trait_def());
+                if n == "Fn" || n == "FnMut" {
+                    return true;
+                }
+            }
+        }
+        g = gg.parent;
+    }
+    false
 }
 
 // o, a move if it reads a place whose type is not Copy.

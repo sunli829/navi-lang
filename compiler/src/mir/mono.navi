@@ -297,7 +297,10 @@ impl Mono {
                 }
             }
         }
-        if !crate::dflags::on("noknown") {
+        if self.p.own {
+            self.own_reify(f);
+        }
+        if !crate::dflags::on("noknown") || self.p.own {
             self.known_closures(f, depth);
         }
     }
@@ -372,6 +375,10 @@ impl Mono {
                 Some(c) => c,
                 None => continue,
             };
+            if self.p.own {
+                own_closure_call(self.p, f, bi - 1, &fp, t, cf);
+                continue;
+            }
             if !crate::mir::inline::closure_inlinable(cf) {
                 continue;
             }
@@ -421,6 +428,43 @@ impl Mono {
                     target: *target,
                     pos: *pos,
                 };
+            }
+        }
+    }
+
+    // Ownership semantics: a closure made as a fn pointer (it captures
+    // nothing) is its reify thunk's address.
+    fn own_reify(&mut self, f: &mut Func) {
+        for b in f.blocks.iter_mut() {
+            let mut si = 0;
+            while si < b.stmts.len() {
+                if let Stmt::Assign {
+                    place,
+                    rv:
+                        Rvalue::Aggregate {
+                            closure: Some(cf), ..
+                        },
+                } = &b.stmts[si]
+                {
+                    let dt = self.place_type(f, place);
+                    if dt.map(|t| t.kind == crate::types::K_FN).unwrap_or(false) {
+                        let th = self.p.reify_thunk(*cf);
+                        let c = cnst(C_FN, dt);
+                        c.fn_ref = Some(&FnRef {
+                            def: cf.owner,
+                            args: Vec::new(),
+                            self_ty: None,
+                            closure: None,
+                            ctor: false,
+                            inst: Some(th),
+                        });
+                        b.stmts[si] = Stmt::Assign {
+                            place: place.clone(),
+                            rv: Rvalue::Use(const_op(c)),
+                        };
+                    }
+                }
+                si += 1;
             }
         }
     }
@@ -740,6 +784,69 @@ fn with_ref(c: &Const, r: &FnRef) -> Operand {
 }
 
 // The closure of expression id that f (or a closure in it) makes.
+// Ownership semantics: the call ending block bi of f, of closure value fp
+// (of type t, closure cf), becomes a direct call of cf with the value (or a
+// reference to it, as cf takes it: Fn, FnMut) as its first argument
+// (docs/codegen-own.md).
+fn own_closure_call(p: &mut Program, f: &mut Func, bi: usize, fp: &Place, t: &Type, cf: &mut Func) {
+    let host = match cf.owner {
+        Some(o) => o,
+        None => return,
+    };
+    let b = f.blocks[bi];
+    let pt = cf.locals[1].ty;
+    let env = if pt.kind == crate::types::K_REF {
+        let rt = p.info.ctx.reference(pt.is_mut, t);
+        let r = f.add_local(rt, "", b.depth);
+        b.stmts.push(Stmt::Assign {
+            place: local_place(r),
+            rv: Rvalue::Ref {
+                is_mut: pt.is_mut,
+                place: fp.clone(),
+                kind: BK_PLAIN,
+            },
+        });
+        let pos = f.term_pos_of(bi);
+        while f.stmt_pos[bi].len() + 1 < b.stmts.len() {
+            f.stmt_pos[bi].push(pos);
+        }
+        f.stmt_pos[bi].push(pos);
+        Operand::Move(local_place(r))
+    } else {
+        Operand::Move(fp.clone())
+    };
+    if let Term::Call {
+        args,
+        dest,
+        target,
+        pos,
+        ..
+    } = &b.term
+    {
+        let mut all: Vec<Operand> = Vec::new();
+        all.push(env);
+        for a in args.iter() {
+            all.push(a.clone());
+        }
+        let c = cnst(C_FN, Some(t.el()));
+        c.fn_ref = Some(&FnRef {
+            def: Some(host),
+            args: Vec::new(),
+            self_ty: None,
+            closure: None,
+            ctor: false,
+            inst: Some(cf),
+        });
+        b.term = Term::Call {
+            fn_op: const_op(c),
+            args: all,
+            dest: dest.clone(),
+            target: *target,
+            pos: *pos,
+        };
+    }
+}
+
 fn closure_in(f: &Func, id: u32) -> Option<&mut Func> {
     for b in f.blocks.iter() {
         for s in b.stmts.iter() {

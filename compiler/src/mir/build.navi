@@ -67,6 +67,12 @@ pub struct Program {
     /// (late_built: the code generator's) skipped them.
     pub optimized: bool,
     pub late_built: Vec<String>,
+    /// The program has ownership semantics (std's #![ownership]).
+    pub own: bool,
+    /// Its bodies are built for code generation: moves marked and drops
+    /// elaborated as each is finished (not when they are built to be
+    /// checked: crate::mir::own).
+    pub lower_own: bool,
 }
 
 /// What every function the MIR builders make (bodies, closures, shims,
@@ -75,6 +81,18 @@ pub struct Program {
 /// and, for the functions escape analysis does not see (made after it, or
 /// with it off), the locals whose address is taken in heap cells.
 pub fn finish_func(p: &mut Program, f: &mut Func) {
+    if p.own {
+        // (Nothing is boxed: values stay where they are.)
+        if !p.lower_own {
+            return;
+        }
+        crate::mir::own::mark_moves(p.info, f);
+        crate::mir::movecheck::elaborate(p.info, f);
+        crate::mir::repeat::expand(p.info, f);
+        crate::mir::int128::lower(p, f);
+        crate::mir::buildinfo::rewrite(p.info, f);
+        return;
+    }
     crate::mir::int128::lower(p, f);
     crate::mir::buildinfo::rewrite(p.info, f);
     if !p.escape {
@@ -96,6 +114,7 @@ pub fn build_program(
     // runtime; see the boxing below.)
     let escape = true;
     let p = new_program(info, ext, escape);
+    p.lower_own = p.own;
     let defs = info.res.defs.clone();
     match roots {
         Some(rs) => p.build_reachable(rs),
@@ -130,6 +149,8 @@ pub fn new_program(info: &mut Info, ext: Option<&mut Ext>, escape: bool) -> &mut
         late: None,
         optimized: false,
         late_built: Vec::new(),
+        own: crate::mir::own::is_owned(info),
+        lower_own: false,
     };
     p.find_lang_fns();
     p
@@ -144,6 +165,9 @@ fn build_rest(
     library: bool,
 ) -> &mut Program {
     crate::driver::phase("mir: build");
+    if p.own {
+        return build_rest_own(p, defs);
+    }
     if escape {
         let mut all: Vec<&mut Func> = Vec::new();
         for d in defs.iter() {
@@ -415,6 +439,50 @@ fn build_rest(
     p
 }
 
+// build_rest of an ownership program (docs/codegen-own.md): cleaned up and
+// monomorphized; no escape analysis or boxing (values stay in their
+// frames), and none of the optimizations yet.
+fn build_rest_own(p: &mut Program, defs: Vec<&mut Def>) -> &mut Program {
+    let mut all: Vec<&mut Func> = Vec::new();
+    for d in defs.iter() {
+        if let Some(f) = p.funcs.get(&d.id) {
+            all.push(*f);
+        }
+    }
+    for c in p.closures.iter() {
+        all.push(*c);
+    }
+    for (_, t) in p.templates.iter() {
+        all.push(*t);
+    }
+    crate::util::par_for(all.len(), 16, |i| {
+        crate::mir::simplify::simplify(all[i]);
+    });
+    mircheck(&all, "build");
+    let mut conc: Vec<&mut Func> = Vec::new();
+    for f in all.iter() {
+        if !crate::mir::mono::is_generic(p, *f) {
+            conc.push(*f);
+        }
+    }
+    let made = crate::mir::mono::monomorphize(p, &conc);
+    for f in made.iter() {
+        conc.push(*f);
+    }
+    mircheck(&conc, "mono");
+    crate::driver::phase("mir: simplify and mono");
+    if let Some(w) = crate::dflags::value("mirdump") {
+        for f in conc.iter() {
+            if f.name == w || f.name.ends_with(`::${w}`.to_string().as_str()) {
+                eprintln(f.to_string());
+            }
+        }
+    }
+    p.escape = false;
+    p.optimized = true;
+    p
+}
+
 // With -d mircheck: what is wrong in funcs after pass, reported
 // (docs/refactor.md D2).
 fn mircheck(funcs: &Vec<&mut Func>, pass: &str) {
@@ -485,6 +553,10 @@ pub const RUNTIME_ROOTS: [&str; 16] = [
     "js_callback",
     "exit_flush",
 ];
+
+/// RUNTIME_ROOTS of a program of ownership semantics (no runtime beside it:
+/// docs/codegen-own.md).
+pub const OWN_RUNTIME_ROOTS: [&str; 3] = ["panic_raw", "panic_bounds", "set_args"];
 
 const LANG_FNS: [&str; 7] = [
     "format=fmt::format",
@@ -731,6 +803,8 @@ impl Program {
             late: self.late,
             optimized: self.optimized,
             late_built: self.late_built,
+            own: self.own,
+            lower_own: self.lower_own,
         }
     }
 
@@ -1253,9 +1327,7 @@ impl Builder {
         }
         self.return_();
         self.drops.pop();
-        if !self.own {
-            finish_func(self.p, self.fn_);
-        }
+        finish_func(self.p, self.fn_);
         self.fn_
     }
 
@@ -1390,11 +1462,8 @@ impl Builder {
         let mut t = self.fn_.locals[l].ty;
         // (A closure value is its environment: what it captures.)
         if t.kind == types::K_CLOSURE && !t.is_self {
-            for c in self.p.closures.iter() {
-                if c.closure_id == t.len as u32 {
-                    t = self.info.ctx.tuple(c.captures.clone());
-                    break;
-                }
+            if let Some(e) = self.info.closure_env(t) {
+                t = e;
             }
         }
         if !self.info.needs_drop(Some(self.body.owner), t) {

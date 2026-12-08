@@ -284,6 +284,22 @@ for f in tests/own/mir/*.navi; do
 	"$navi" mir-dump "$f" > "$tmp/mir.out" 2>&1
 	if cmp -s "$tmp/mir.out" "${f%.navi}.out"; then echo "ok   $f"; else echo "FAIL $f"; diff "${f%.navi}.out" "$tmp/mir.out" | head -20; fail=1; fi
 done
+# tests/own/run: programs compiled and run (docs/codegen-own.md); x.navi's
+# output (stdout and stderr) is x.out, its exit status 0 or what a line
+# "// exit: n" says.
+exe=
+if [ "$os" = windows ]; then exe=.exe; fi
+for f in tests/own/run/*.navi; do
+	want=$(sed -n 's#^// exit: ##p' "$f")
+	if ! "$navi" build -o "$tmp/own_run$exe" "$f" > "$tmp/own.out" 2>&1; then
+		echo "FAIL $f (build)"; head -20 "$tmp/own.out"; fail=1; continue
+	fi
+	st=0
+	"$tmp/own_run$exe" > "$tmp/own.out" 2>&1 || st=$?
+	if [ "$st" != "${want:-0}" ]; then
+		echo "FAIL $f (exit status $st)"; head -20 "$tmp/own.out"; fail=1
+	elif cmp -s "$tmp/own.out" "${f%.navi}.out"; then echo "ok   $f"; else echo "FAIL $f"; diff "${f%.navi}.out" "$tmp/own.out" | head -20; fail=1; fi
+done
 if [ -n "$old_std" ]; then NAVI_STD=$old_std; else unset NAVI_STD; fi
 # Dependencies (see compiler/src/deps.navi): app needs foo (a path, as f)
 # and bar v1.0.0 (git); foo needs util (a path) and bar v1.1.0, so both

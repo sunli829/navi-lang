@@ -121,11 +121,25 @@ impl FnCtx {
     }
 
     /// A std ADT type by lang name.
-    pub fn lang_adt(&mut self, name: &str, args: Vec<&Type>) -> &Type {
+    /// Lang item name's type with args; an error at pos if std has none
+    /// (lib/std2 grows phase by phase: docs/ownership.md).
+    pub fn lang_adt(&mut self, name: &str, args: Vec<&Type>, pos: Pos) -> &Type {
         match self.lang(name) {
-            None => self.ctx().err,
+            None => {
+                self.missing_lang(name, pos);
+                self.ctx().err
+            }
             Some(d) => self.ctx().adt(d, args),
         }
+    }
+
+    /// Reports that std has no lang item name, which code at pos needs.
+    pub fn missing_lang(&mut self, name: &str, pos: Pos) {
+        self.errorf(
+            pos,
+            `this std has no std::${crate::types::collect::lang_path(name)}, which this needs`
+                .to_string(),
+        );
     }
 
     fn infer_inner(&mut self, x: &Expr, hint: Option<&Type>) -> &Type {
@@ -188,7 +202,7 @@ impl FnCtx {
             }
             ExprKind::Range {
                 lo, hi, inclusive, ..
-            } => self.range_expr(*lo, *hi, *inclusive, h),
+            } => self.range_expr(*lo, *hi, *inclusive, h, x.pos()),
             ExprKind::Call { fun, lparen, args } => self.call(*fun, *lparen, args, hint),
             ExprKind::MethodCall {
                 recv,
@@ -515,7 +529,7 @@ impl FnCtx {
         // A template is a lazy fmt::Arguments, whatever the context (a String
         // is made explicitly: .to_string()).
         let _ = hint;
-        let t = self.lang_adt("Arguments", Vec::new());
+        let t = self.lang_adt("Arguments", Vec::new(), x.pos());
         self.body.templates.insert(x.id, t);
         t
     }
@@ -812,8 +826,9 @@ impl FnCtx {
             // no object's (C memory, the stack, a static, a number): an
             // integer is no root, the collector and stack moves see pointers
             // only (docs/rtframes.md). Arithmetic on an object's address
-            // stays a pointer (byte_add).
-            if self.owner.krate.is_std {
+            // stays a pointer (byte_add). (Not with ownership semantics:
+            // no collector.)
+            if self.owner.krate.is_std && !self.owner.krate.ownership {
                 self.errorf(
                     ty.pos(),
                     "in std a pointer becomes an integer only through std::ptr::untraced (an address that is no object's) or stays a pointer (byte_add): an integer keeps nothing alive (docs/rtframes.md)".to_string(),
@@ -853,6 +868,7 @@ impl FnCtx {
         hi: Option<&Expr>,
         inclusive: bool,
         h: Option<&Type>,
+        pos: Pos,
     ) -> &Type {
         let mut elem: Option<&Type> = None;
         if let Some(ht) = h {
@@ -873,21 +889,21 @@ impl FnCtx {
         let mut args = Vec::new();
         args.push(el);
         if lo.is_none() && hi.is_none() {
-            return self.lang_adt("RangeFull", Vec::new());
+            return self.lang_adt("RangeFull", Vec::new(), pos);
         }
         if lo.is_none() && inclusive {
-            return self.lang_adt("RangeToInclusive", args);
+            return self.lang_adt("RangeToInclusive", args, pos);
         }
         if lo.is_none() {
-            return self.lang_adt("RangeTo", args);
+            return self.lang_adt("RangeTo", args, pos);
         }
         if hi.is_none() {
-            return self.lang_adt("RangeFrom", args);
+            return self.lang_adt("RangeFrom", args, pos);
         }
         if inclusive {
-            return self.lang_adt("RangeInclusive", args);
+            return self.lang_adt("RangeInclusive", args, pos);
         }
-        self.lang_adt("Range", args)
+        self.lang_adt("Range", args, pos)
     }
 
     // --- Calls, fields, indexing ---------------------------------------------
@@ -1486,9 +1502,17 @@ impl FnCtx {
             }
             Some(e) => e,
         };
-        let tt = self.check_block(then, hint);
-        // A diverging then-branch says nothing about the else-branch's type.
-        let else_hint = if self.inf.shallow(tt).kind == K_NEVER {
+        // (infer: the block's type recorded, as the else-branch's, for a
+        // coercion of it.)
+        let tt = self.infer(then, hint);
+        // The else-branch is checked against what is expected of the if, as
+        // the then-branch (each coerces to it: &[T; 2] and &[T; 3] as
+        // &[T]); else against the then-branch's type, unless that diverges.
+        let known = match hint {
+            Some(ht) => self.inf.shallow(ht).kind != K_INFER,
+            None => false,
+        };
+        let else_hint = if known || self.inf.shallow(tt).kind == K_NEVER {
             hint
         } else {
             Some(tt)
@@ -1558,6 +1582,9 @@ impl FnCtx {
             }
         }
         let mut item = self.ctx().err;
+        if self.lang("IntoIterator").is_none() {
+            self.missing_lang("IntoIterator", iter_x.pos());
+        }
         if let Some(into) = self.lang("IntoIterator") {
             let tr = &TraitRef {
                 tdef: Some(into),
@@ -1770,7 +1797,12 @@ impl FnCtx {
                 r || self.consumes_all(args, inside)
             }
             ExprKind::Call { fun, args, .. } => {
-                self.consumes(*fun, inside) || self.consumes_all(args, inside)
+                let f = if self.called_by_ref(*fun) {
+                    self.uses(*fun, inside)
+                } else {
+                    self.consumes(*fun, inside)
+                };
+                f || self.consumes_all(args, inside)
             }
             ExprKind::Tuple { elems, .. } | ExprKind::Array { elems, .. } => {
                 self.consumes_all(elems, inside)
@@ -1895,6 +1927,34 @@ impl FnCtx {
     }
 
     // Whether x's type is Copy (a type not yet known taken as Copy).
+    // Whether calling the value of x borrows it: a closure that is not
+    // FnOnce only, a reference, or a value whose type is FnMut (Fn is too),
+    // as rustc's call of an FnMut or Fn is.
+    fn called_by_ref(&mut self, x: &Expr) -> bool {
+        let t = match self.body.types.get(&x.id) {
+            Some(t) => self.inf.shallow(*t),
+            None => return false,
+        };
+        if t.kind == K_REF {
+            return true;
+        }
+        if t.kind == K_CLOSURE {
+            return t.is_self || t.int != 1;
+        }
+        let fm = match self.lang("FnMut") {
+            Some(c) => c,
+            None => return false,
+        };
+        let n = self.inf.snapshot();
+        let a = self.inf.fresh();
+        let mut args = Vec::new();
+        args.push(a);
+        let tr = trait_ref(fm, Some(t), args);
+        let r = self.holds(tr) == SEL_YES;
+        self.inf.rollback(n);
+        r
+    }
+
     fn is_copy_expr(&mut self, x: &Expr) -> bool {
         let t = match self.body.types.get(&x.id) {
             Some(t) => self.inf.shallow(*t),
