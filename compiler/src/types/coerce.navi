@@ -2,7 +2,7 @@
 
 use crate::{
     syntax::{ast::Expr, source::Pos},
-    types::{body::*, solve::*, *},
+    types::{body::*, infer::*, solve::*, *},
 };
 
 impl FnCtx {
@@ -23,6 +23,62 @@ impl FnCtx {
         }
         self.mismatch(pos, want, got);
         false
+    }
+
+    // Whether dyn g coerces to dyn w by leaving out auto traits (dyn Error
+    // + Send + Sync to dyn Error: the same vtable), as Rust's: each of w's
+    // traits is one of g's, and g's others are auto traits.
+    fn drops_auto_traits(&mut self, g: &Type, w: &Type) -> bool {
+        let snap = self.inf.snapshot();
+        let mut used: Vec<bool> = Vec::new();
+        for _ in g.bounds.iter() {
+            used.push(false);
+        }
+        for wb in w.bounds.iter() {
+            let mut found = false;
+            let mut i = 0;
+            while i < g.bounds.len() {
+                let gb = g.bounds[i];
+                if !used[i]
+                    && gb.trait_def().id == wb.trait_def().id
+                    && gb.args.len() == wb.args.len()
+                {
+                    let mut ok = true;
+                    let mut k = 0;
+                    while k < gb.args.len() {
+                        if !self.inf.try_unify(gb.args[k], wb.args[k]) {
+                            ok = false;
+                        }
+                        k += 1;
+                    }
+                    if ok {
+                        used[i] = true;
+                        found = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if !found {
+                self.inf.rollback(snap);
+                return false;
+            }
+        }
+        let mut i = 0;
+        while i < g.bounds.len() {
+            if !used[i] && !self.is_auto_trait(g.bounds[i].trait_def()) {
+                self.inf.rollback(snap);
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn is_auto_trait(&mut self, d: &crate::resolve::Def) -> bool {
+        d.krate.is_std
+            && (d.name == "Send" || d.name == "Sync" || d.name == "Unpin")
+            && d.kind == crate::resolve::DEF_TRAIT
     }
 
     /// The implicit conversions: ! to any type, &mut T to &T, &[T; N] to
@@ -65,11 +121,17 @@ impl FnCtx {
         {
             let ge = self.inf.shallow(g.args[0]);
             let we = self.inf.shallow(w.args[0]);
+            // (A literal's number type: its obligations wait for its
+            // default.)
+            let literal = ge.kind == K_INFER && self.inf.var_kind_of(ge) != Some(VAR_GENERAL);
+            if we.kind == K_DYN && ge.kind == K_DYN && self.drops_auto_traits(ge, we) {
+                return true;
+            }
             if we.kind == K_DYN
                 && ge.kind != K_DYN
                 && ge.kind != K_STR
                 && ge.kind != K_SLICE
-                && ge.kind != K_INFER
+                && (ge.kind != K_INFER || literal)
             {
                 let pos = match x {
                     Some(e) => e.pos(),
@@ -95,6 +157,9 @@ impl FnCtx {
                 }
                 let ge = self.inf.shallow(g.el());
                 let we = self.inf.shallow(w.el());
+                if ge.kind == K_DYN && we.kind == K_DYN && self.drops_auto_traits(ge, we) {
+                    return true;
+                }
                 if ge.kind == K_ARRAY && we.kind == K_SLICE && self.inf.try_unify(ge.el(), we.el())
                 {
                     self.adjust(x).unsize = true;
