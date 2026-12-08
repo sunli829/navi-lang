@@ -1,0 +1,1110 @@
+//! Region inference (docs/borrowck.md, C3), as rustc's NLL: every place a
+//! region can be in a MIR local's type gets a variable (its arguments' and
+//! result's are the signature's universal regions), the MIR is type checked
+//! with them (assignments, borrows, calls and constructors relate types by
+//! variance into outlives constraints; a reborrow is outlived by the
+//! reference it goes through), a variable holds the points where a local
+//! with it in its type is live, and the constraints are solved: each
+//! region is a set of points and of universal regions' ends. A universal
+//! region found to outlive another the signature does not say it does is
+//! an error ("lifetime may not live long enough"). The borrows and their
+//! regions are what the borrow conflict check (C4) needs.
+
+use std::collections::HashMap;
+
+use crate::{
+    diag::Sink,
+    mir::{cfg::*, *},
+    resolve::Def,
+    syntax::source::Pos,
+    types::{self, Generics, Type, collect::Info, lower::*, variance::*},
+};
+
+/// A borrow (&place) and its region variable.
+pub struct Borrow {
+    pub region: usize,
+    pub place: Place,
+    pub is_mut: bool,
+    pub kind: BorrowKind,
+    /// Where it is: block and statement.
+    pub block: usize,
+    pub stmt: usize,
+    pub pos: Pos,
+}
+
+/// The result of region inference for one function.
+pub struct Regions {
+    /// How many region variables (0 is 'static; then the universal ones;
+    /// then the inferred).
+    pub nvars: usize,
+    pub nuniv: usize,
+    /// The first point of each block; a point is a statement, or a block's
+    /// terminator (at index stmts.len()).
+    pub block_start: Vec<usize>,
+    pub npoints: usize,
+    /// By variable: the points it holds, then the universal regions whose
+    /// end it holds (bit npoints + u).
+    pub values: Vec<Vec<u64>>,
+    pub borrows: Vec<Borrow>,
+    /// Each local's type with its regions.
+    pub ltypes: Vec<&Type>,
+}
+
+impl Regions {
+    pub fn point(&self, b: usize, i: usize) -> usize {
+        self.block_start[b] + i
+    }
+
+    /// Whether region variable r holds point p.
+    pub fn holds(&self, r: usize, p: usize) -> bool {
+        has(&self.values[r], p)
+    }
+}
+
+fn has(v: &Vec<u64>, i: usize) -> bool {
+    v[i / 64] & (1u64 << (i % 64)) != 0
+}
+
+fn set(v: &mut Vec<u64>, i: usize) -> bool {
+    let old = v[i / 64];
+    v[i / 64] = old | (1u64 << (i % 64));
+    old != v[i / 64]
+}
+
+// a |= b; whether a changed.
+fn union(a: &mut Vec<u64>, b: &Vec<u64>) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < a.len() {
+        let n = a[i] | b[i];
+        if n != a[i] {
+            a[i] = n;
+            changed = true;
+        }
+        i += 1;
+    }
+    changed
+}
+
+struct Nll {
+    info: &mut Info,
+    f: &Func,
+    owner: Option<&mut Def>,
+    variances: &HashMap<u32, Vec<Variance>>,
+    nvars: usize,
+    // The universal regions: by lifetime parameter def id, its variable.
+    univ: HashMap<u32, usize>,
+    univ_names: Vec<String>,
+    // a: b (a outlives b), where.
+    constraints: Vec<(usize, usize, Pos)>,
+    ltypes: Vec<&Type>,
+    borrows: Vec<Borrow>,
+    errs: &mut Sink,
+}
+
+/// Infers f's regions; errors (universal regions' relations) go to errs.
+/// None for what is not checked yet (closures: C5).
+pub fn infer(
+    info: &mut Info,
+    f: &Func,
+    variances: &HashMap<u32, Vec<Variance>>,
+    errs: &mut Sink,
+) -> Option<&mut Regions> {
+    if f.closure {
+        return None;
+    }
+    let owner = match f.owner {
+        Some(o) => Some(o),
+        None => f.def,
+    };
+    let n = &mut Nll {
+        info,
+        f,
+        owner,
+        variances,
+        nvars: 1,
+        univ: HashMap::new(),
+        univ_names: Vec::new(),
+        constraints: Vec::new(),
+        ltypes: Vec::new(),
+        borrows: Vec::new(),
+        errs,
+    };
+    n.univ_names.push("'static".to_string());
+    n.universals();
+    let nuniv = n.nvars;
+    n.local_types();
+    n.typecheck();
+    let r = n.solve(nuniv);
+    n.check_universals(r);
+    Some(r)
+}
+
+impl Nll {
+    fn ctx(&mut self) -> &mut types::Ctx {
+        self.info.ctx
+    }
+
+    fn fresh(&mut self) -> &Type {
+        let v = self.nvars;
+        self.nvars += 1;
+        self.ctx().region_var(v as i32)
+    }
+
+    // --- Universal regions and the locals' types
+    // ------------------------------
+
+    // The function's lifetime parameters (its own, its impl's or trait's):
+    // a variable each, after 'static (0).
+    fn universals(&mut self) {
+        let d = match self.f.def {
+            Some(d) => d,
+            None => return,
+        };
+        let fs = match self.info.fns.get(&d.id) {
+            Some(s) => *s,
+            None => return,
+        };
+        let mut g: Option<&mut Generics> = Some(fs.generics);
+        while let Some(gg) = g {
+            for l in gg.lifetimes.iter() {
+                self.univ.insert(l.id, self.nvars);
+                self.univ_names.push(`'${l.name}`.to_string());
+                self.nvars += 1;
+            }
+            g = gg.parent;
+        }
+    }
+
+    // A region's variable (None: a bound one, not related here).
+    fn var_of(&self, r: &Type) -> Option<usize> {
+        match r.int {
+            types::R_STATIC => Some(0),
+            types::R_PARAM => self.univ.get(&r.d().id).map(|v| *v),
+            types::R_VAR => Some(r.index as usize),
+            _ => None,
+        }
+    }
+
+    // t with a new variable in each place a region can be.
+    fn renumber(&mut self, t: &Type) -> &Type {
+        match t.kind {
+            types::K_REF => {
+                let e = self.renumber(t.el());
+                let r = self.fresh();
+                self.ctx().reference_r(Some(r), t.is_mut, e)
+            }
+            types::K_PTR => {
+                let e = self.renumber(t.el());
+                self.ctx().ptr(t.is_mut, e)
+            }
+            types::K_SLICE => {
+                let e = self.renumber(t.el());
+                self.ctx().slice(e)
+            }
+            types::K_ARRAY => {
+                let e = self.renumber(t.el());
+                match t.ret {
+                    Some(l) => self.ctx().array_n(e, l),
+                    None => self.ctx().array(e, t.len),
+                }
+            }
+            types::K_TUPLE => {
+                let mut es: Vec<&Type> = Vec::new();
+                for e in t.elems.iter() {
+                    es.push(self.renumber(*e));
+                }
+                self.ctx().tuple(es)
+            }
+            types::K_ADT => {
+                let mut args: Vec<&Type> = Vec::new();
+                let nl = match self.info.adts.get(&t.d().id) {
+                    Some(ai) => ai.generics.lifetimes.len(),
+                    None => 0,
+                };
+                let mut i = 0;
+                while i < nl {
+                    args.push(self.fresh());
+                    i += 1;
+                }
+                for a in t.args.iter() {
+                    if a.kind != types::K_REGION {
+                        args.push(self.renumber(*a));
+                    }
+                }
+                self.ctx().adt(t.d(), args)
+            }
+            types::K_DYN => {
+                let r = self.fresh();
+                self.ctx().dyn_r(t.bounds.clone(), Some(r))
+            }
+            // (fn pointers' regions are bound by them: not related here.)
+            _ => t,
+        }
+    }
+
+    fn local_types(&mut self) {
+        let f = self.f;
+        let mut sig: Option<&types::RegionSig> = None;
+        if let Some(d) = f.def {
+            if let Some(fs) = self.info.fns.get(&d.id) {
+                sig = fs.rsig;
+            }
+        }
+        let mut l = 0;
+        while l < f.locals.len() {
+            let t = f.locals[l].ty;
+            let mut rt: Option<&Type> = None;
+            if let Some(s) = sig {
+                // The result and arguments: the signature's regions.
+                if l == 0 && !types::lower::mentions(s.ret, types::K_OPAQUE, false) {
+                    rt = Some(s.ret);
+                } else if l >= 1 && l <= f.nargs {
+                    let mut i = l - 1;
+                    match s.self_ty {
+                        Some(st) => {
+                            if i == 0 {
+                                rt = Some(st);
+                            } else {
+                                i -= 1;
+                                if i < s.params.len() {
+                                    rt = Some(s.params[i]);
+                                }
+                            }
+                        }
+                        None => {
+                            if i < s.params.len() {
+                                rt = Some(s.params[i]);
+                            }
+                        }
+                    }
+                }
+            }
+            let ty = match rt {
+                Some(x) => x,
+                None => self.renumber(t),
+            };
+            self.ltypes.push(ty);
+            l += 1;
+        }
+    }
+
+    // --- Types of places and values ------------------------------------------
+
+    fn place_type(&mut self, p: &Place) -> Option<&Type> {
+        let mut t = self.ltypes[p.local];
+        let mut variant: i64 = -1;
+        for pr in p.proj.iter() {
+            let k = t.kind;
+            if pr.kind == P_DEREF {
+                if k != types::K_REF && k != types::K_PTR {
+                    return None;
+                }
+                t = t.el();
+                variant = -1;
+            } else if pr.kind == P_FIELD {
+                if k == types::K_TUPLE {
+                    if pr.field >= t.elems.len() {
+                        return None;
+                    }
+                    t = t.elems[pr.field];
+                } else if k == types::K_ADT {
+                    let ai = *self.info.adts.get(&t.d().id)?;
+                    let fields = if variant >= 0 {
+                        &ai.variants[variant as usize].fields
+                    } else {
+                        &ai.fields
+                    };
+                    if pr.field >= fields.len() {
+                        return None;
+                    }
+                    let fd = fields[pr.field];
+                    let ft = fd.rty.unwrap_or(fd.ty);
+                    let m = param_map(Some(ai.generics), &t.args);
+                    t = subst(self.ctx(), ft, &m, None);
+                } else {
+                    return None;
+                }
+                variant = -1;
+            } else if pr.kind == P_DOWNCAST {
+                variant = pr.variant as i64;
+            } else if pr.kind == P_INDEX {
+                if k != types::K_ARRAY && k != types::K_SLICE {
+                    return None;
+                }
+                t = t.el();
+            }
+        }
+        Some(t)
+    }
+
+    fn operand_type(&mut self, o: &Operand) -> Option<&Type> {
+        if o.is_place() {
+            return self.place_type(o.place());
+        }
+        let c = o.constant();
+        let t = c.ty?;
+        // (String and byte string literals are 'static.)
+        if (c.kind == C_STR || c.kind == C_BYTES) && t.kind == types::K_REF {
+            let s = self.ctx().region_static();
+            return Some(self.ctx().reference_r(Some(s), false, t.el()));
+        }
+        Some(self.renumber(t))
+    }
+
+    // --- Constraints ---------------------------------------------------------
+
+    fn outlives(&mut self, a: &Type, b: &Type, pos: Pos) {
+        if let (Some(x), Some(y)) = (self.var_of(a), self.var_of(b)) {
+            if x != y {
+                self.constraints.push((x, y, pos));
+            }
+        }
+    }
+
+    // sub <: sup at variance v (COVARIANT: sub's regions outlive sup's).
+    fn relate(&mut self, sub: &Type, sup: &Type, v: Variance, pos: Pos) {
+        if v == BIVARIANT {
+            return;
+        }
+        if sub.kind != sup.kind {
+            return;
+        }
+        match sub.kind {
+            types::K_REGION => {
+                if v == COVARIANT || v == INVARIANT {
+                    self.outlives(sub, sup, pos);
+                }
+                if v == CONTRAVARIANT || v == INVARIANT {
+                    self.outlives(sup, sub, pos);
+                }
+            }
+            types::K_REF => {
+                if let (Some(a), Some(b)) = (sub.ret, sup.ret) {
+                    self.relate(a, b, v, pos);
+                }
+                let ev = if sub.is_mut { xform(v, INVARIANT) } else { v };
+                self.relate(sub.el(), sup.el(), ev, pos);
+            }
+            types::K_PTR => {
+                let ev = if sub.is_mut { xform(v, INVARIANT) } else { v };
+                self.relate(sub.el(), sup.el(), ev, pos);
+            }
+            types::K_SLICE | types::K_ARRAY => self.relate(sub.el(), sup.el(), v, pos),
+            types::K_TUPLE => {
+                let mut i = 0;
+                while i < sub.elems.len() && i < sup.elems.len() {
+                    self.relate(sub.elems[i], sup.elems[i], v, pos);
+                    i += 1;
+                }
+            }
+            types::K_ADT => {
+                if sub.d().id != sup.d().id {
+                    return;
+                }
+                let vs = match self.variances.get(&sub.d().id) {
+                    Some(x) => x.clone(),
+                    None => Vec::new(),
+                };
+                let mut i = 0;
+                while i < sub.args.len() && i < sup.args.len() {
+                    let av = if i < vs.len() { vs[i] } else { INVARIANT };
+                    self.relate(sub.args[i], sup.args[i], xform(v, av), pos);
+                    i += 1;
+                }
+            }
+            types::K_DYN => {
+                if let (Some(a), Some(b)) = (sub.ret, sup.ret) {
+                    self.relate(a, b, v, pos);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Every region in t outlives r (T: 'r).
+    fn all_outlive(&mut self, t: &Type, r: &Type, pos: Pos) {
+        match t.kind {
+            types::K_REGION => self.outlives(t, r, pos),
+            types::K_REF | types::K_PTR | types::K_SLICE | types::K_ARRAY => {
+                if let Some(x) = t.ret {
+                    if t.kind == types::K_REF {
+                        self.outlives(x, r, pos);
+                    }
+                }
+                self.all_outlive(t.el(), r, pos);
+            }
+            types::K_TUPLE => {
+                for e in t.elems.iter() {
+                    self.all_outlive(*e, r, pos);
+                }
+            }
+            types::K_ADT => {
+                for a in t.args.iter() {
+                    self.all_outlive(*a, r, pos);
+                }
+            }
+            types::K_DYN => {
+                if let Some(x) = t.ret {
+                    self.outlives(x, r, pos);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // --- The MIR, type checked with regions ----------------------------------
+
+    fn typecheck(&mut self) {
+        let f = self.f;
+        let mut b = 0;
+        while b < f.blocks.len() {
+            let blk = f.blocks[b];
+            let mut i = 0;
+            while i < blk.stmts.len() {
+                let pos = f.pos_of(b, i);
+                if let Stmt::Assign { place, rv } = &blk.stmts[i] {
+                    let dest = self.place_type(place);
+                    if let Some(rt) = self.rvalue_type(rv, b, i, pos) {
+                        if let Some(dt) = dest {
+                            self.relate(rt, dt, COVARIANT, pos);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if let Term::Call {
+                fn_op, args, dest, ..
+            } = &blk.term
+            {
+                let pos = f.term_pos_of(b);
+                self.call(fn_op, args, dest, pos);
+            }
+            b += 1;
+        }
+    }
+
+    fn rvalue_type(&mut self, rv: &Rvalue, b: usize, i: usize, pos: Pos) -> Option<&Type> {
+        match rv {
+            Rvalue::Use(x) => self.operand_type(x),
+            Rvalue::Ref {
+                is_mut,
+                place,
+                kind,
+            } => {
+                let pt = self.place_type(place)?;
+                let r = self.fresh();
+                let rv = self.var_of(r).unwrap();
+                self.borrows.push(Borrow {
+                    region: rv,
+                    place: place.clone(),
+                    is_mut: *is_mut,
+                    kind: *kind,
+                    block: b,
+                    stmt: i,
+                    pos,
+                });
+                self.reborrow(place, r, pos);
+                Some(self.ctx().reference_r(Some(r), *is_mut, pt))
+            }
+            Rvalue::Aggregate {
+                kind,
+                ty,
+                variant,
+                ops,
+                ..
+            } => {
+                let t = self.renumber(*ty);
+                if *kind == AGG_ADT && t.kind == types::K_ADT {
+                    let ai = *self.info.adts.get(&t.d().id)?;
+                    let fields = if ai.is_enum {
+                        &ai.variants[*variant].fields
+                    } else {
+                        &ai.fields
+                    };
+                    let m = param_map(Some(ai.generics), &t.args);
+                    let mut k = 0;
+                    while k < ops.len() && k < fields.len() {
+                        let fd = fields[k];
+                        let ft = subst(self.ctx(), fd.rty.unwrap_or(fd.ty), &m, None);
+                        if let Some(ot) = self.operand_type(&ops[k]) {
+                            self.relate(ot, ft, COVARIANT, pos);
+                        }
+                        k += 1;
+                    }
+                } else if *kind == AGG_TUPLE && t.kind == types::K_TUPLE {
+                    let mut k = 0;
+                    while k < ops.len() && k < t.elems.len() {
+                        if let Some(ot) = self.operand_type(&ops[k]) {
+                            self.relate(ot, t.elems[k], COVARIANT, pos);
+                        }
+                        k += 1;
+                    }
+                } else if *kind == AGG_ARRAY && t.kind == types::K_ARRAY {
+                    for o in ops.iter() {
+                        if let Some(ot) = self.operand_type(o) {
+                            self.relate(ot, t.el(), COVARIANT, pos);
+                        }
+                    }
+                }
+                Some(t)
+            }
+            Rvalue::Unsize { x, to, .. } => {
+                let xt = self.operand_type(x)?;
+                if xt.kind == types::K_REF && xt.el().kind == types::K_ARRAY {
+                    let s = self.ctx().slice(xt.el().el());
+                    return Some(self.ctx().reference_r(xt.ret, xt.is_mut, s));
+                }
+                Some(self.renumber(*to))
+            }
+            Rvalue::MakeDyn { x, to, .. } => {
+                let xt = self.operand_type(x)?;
+                let t = self.renumber(*to);
+                // &'a T as &'b dyn Trait + 'o: 'a: 'b, T: 'o.
+                if xt.kind == types::K_REF && t.kind == types::K_REF {
+                    if let (Some(a), Some(b2)) = (xt.ret, t.ret) {
+                        self.outlives(a, b2, pos);
+                    }
+                    if let Some(o) = t.el().ret {
+                        self.all_outlive(xt.el(), o, pos);
+                    }
+                }
+                Some(t)
+            }
+            Rvalue::Cast { to, .. } => Some(self.renumber(*to)),
+            _ => None,
+        }
+    }
+
+    // A borrow through references: each reference it goes through (up to
+    // the first shared one) outlives it.
+    fn reborrow(&mut self, p: &Place, r: &Type, pos: Pos) {
+        let mut i = p.proj.len();
+        while i > 0 {
+            i -= 1;
+            if p.proj[i].kind != P_DEREF {
+                continue;
+            }
+            let base = Place {
+                local: p.local,
+                proj: p.proj[..i].to_vec(),
+            };
+            let bt = match self.place_type(&base) {
+                Some(t) => t,
+                None => return,
+            };
+            if bt.kind != types::K_REF {
+                return;
+            }
+            if let Some(br) = bt.ret {
+                self.outlives(br, r, pos);
+            }
+            if !bt.is_mut {
+                return;
+            }
+        }
+    }
+
+    // A call of a function item: its signature instantiated with new
+    // variables for its regions, the arguments' types under its parameters',
+    // its result's under the destination's.
+    fn call(&mut self, fn_op: &Operand, args: &Vec<Operand>, dest: &Place, pos: Pos) {
+        if fn_op.is_place() {
+            return;
+        }
+        let c = fn_op.constant();
+        let r = match c.fn_ref {
+            Some(x) => x,
+            None => return,
+        };
+        let d = match r.def {
+            Some(x) => x,
+            None => return,
+        };
+        let fs = match self.info.fns.get(&d.id) {
+            Some(s) => *s,
+            None => return,
+        };
+        let sig = match fs.rsig {
+            Some(s) => s,
+            None => return,
+        };
+        let mut m: ParamMap = HashMap::new();
+        let mut g: Option<&mut Generics> = Some(fs.generics);
+        while let Some(gg) = g {
+            for l in gg.lifetimes.iter() {
+                let v = self.fresh();
+                m.insert(l.id, v);
+            }
+            g = gg.parent;
+        }
+        let all = fs.generics.all();
+        let mut i = 0;
+        while i < all.len() && i < r.args.len() {
+            let a = self.renumber(r.args[i]);
+            m.insert(all[i].def.id, a);
+            i += 1;
+        }
+        let st = match r.self_ty {
+            Some(s) => Some(self.renumber(s)),
+            None => None,
+        };
+        let mut params: Vec<&Type> = Vec::new();
+        if let Some(s) = sig.self_ty {
+            params.push(subst(self.ctx(), s, &m, st));
+        }
+        for p in sig.params.iter() {
+            params.push(subst(self.ctx(), *p, &m, st));
+        }
+        let mut k = 0;
+        while k < args.len() && k < params.len() {
+            if let Some(at) = self.operand_type(&args[k]) {
+                self.relate(at, params[k], COVARIANT, pos);
+            }
+            k += 1;
+        }
+        if !types::lower::mentions(sig.ret, types::K_OPAQUE, false) {
+            let ret = subst(self.ctx(), sig.ret, &m, st);
+            if let Some(dt) = self.place_type(dest) {
+                self.relate(ret, dt, COVARIANT, pos);
+            }
+        }
+    }
+
+    // --- Liveness and solving
+    // -------------------------------------------------
+
+    // The region variables in t.
+    fn regions_in(&self, t: &Type, out: &mut Vec<usize>) {
+        match t.kind {
+            types::K_REGION => {
+                if let Some(v) = self.var_of(t) {
+                    out.push(v);
+                }
+            }
+            types::K_REF | types::K_DYN => {
+                if let Some(r) = t.ret {
+                    self.regions_in(r, out);
+                }
+                if t.kind == types::K_REF {
+                    self.regions_in(t.el(), out);
+                }
+            }
+            types::K_PTR | types::K_SLICE | types::K_ARRAY => self.regions_in(t.el(), out),
+            types::K_TUPLE => {
+                for e in t.elems.iter() {
+                    self.regions_in(*e, out);
+                }
+            }
+            types::K_ADT => {
+                for a in t.args.iter() {
+                    self.regions_in(*a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn solve(&mut self, nuniv: usize) -> &mut Regions {
+        let f = self.f;
+        let nb = f.blocks.len();
+        let mut block_start: Vec<usize> = Vec::new();
+        let mut np = 0;
+        for b in f.blocks.iter() {
+            block_start.push(np);
+            np += b.stmts.len() + 1;
+        }
+        let words = (np + nuniv + 63) / 64;
+        let mut values: Vec<Vec<u64>> = Vec::new();
+        let mut v = 0;
+        while v < self.nvars {
+            let mut row: Vec<u64> = Vec::new();
+            let mut w = 0;
+            while w < words {
+                row.push(0);
+                w += 1;
+            }
+            values.push(row);
+            v += 1;
+        }
+        // A universal region holds every point and its own end; 'static
+        // every end.
+        let mut u = 0;
+        while u < nuniv {
+            let mut p = 0;
+            while p < np {
+                set(&mut values[u], p);
+                p += 1;
+            }
+            set(&mut values[u], np + u);
+            if u == 0 {
+                let mut x = 0;
+                while x < nuniv {
+                    set(&mut values[0], np + x);
+                    x += 1;
+                }
+            }
+            u += 1;
+        }
+        // Liveness: a local is live from a use back to its last definition;
+        // its type's regions hold the points it is live at.
+        let mut lregs: Vec<Vec<usize>> = Vec::new();
+        for t in self.ltypes.iter() {
+            let mut rs: Vec<usize> = Vec::new();
+            self.regions_in(*t, &mut rs);
+            lregs.push(rs);
+        }
+        let nl = f.locals.len();
+        let lw = (nl + 63) / 64;
+        let mut live_in: Vec<Vec<u64>> = Vec::new();
+        let mut b = 0;
+        while b < nb {
+            let mut row: Vec<u64> = Vec::new();
+            let mut w = 0;
+            while w < lw {
+                row.push(0);
+                w += 1;
+            }
+            live_in.push(row);
+            b += 1;
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut bi = nb;
+            while bi > 0 {
+                bi -= 1;
+                let live = block_live_out(f, bi, &live_in, lw);
+                let st = transfer_block(f, bi, live, None);
+                if union(&mut live_in[bi], &st) {
+                    changed = true;
+                }
+            }
+        }
+        b = 0;
+        while b < nb {
+            let live = block_live_out(f, b, &live_in, lw);
+            let start = block_start[b];
+            transfer_block(
+                f,
+                b,
+                live,
+                Some(&mut |p: usize, lv: &Vec<u64>| {
+                    let mut l = 0;
+                    while l < nl {
+                        if has(lv, l) {
+                            for r in lregs[l].iter() {
+                                set(&mut values[*r], start + p);
+                            }
+                        }
+                        l += 1;
+                    }
+                }),
+            );
+            b += 1;
+        }
+        // The constraints: a: b makes a hold what b does, to a fixed point.
+        changed = true;
+        while changed {
+            changed = false;
+            for (a, bb, _) in self.constraints.iter() {
+                let src = values[*bb].clone();
+                if union(&mut values[*a], &src) {
+                    changed = true;
+                }
+            }
+        }
+        let borrows = std::mem::take(&mut self.borrows);
+        &mut Regions {
+            nvars: self.nvars,
+            nuniv,
+            block_start,
+            npoints: np,
+            values,
+            borrows,
+            ltypes: self.ltypes.clone(),
+        }
+    }
+
+    // --- Universal regions ---------------------------------------------------
+
+    // Each universal region may hold the ends only of those it is known to
+    // outlive: 'static, itself, its declared bounds ('a: 'b), what the
+    // arguments' types imply (&'a &'b T: 'b: 'a), transitively.
+    fn check_universals(&mut self, r: &Regions) {
+        let nu = r.nuniv;
+        if nu <= 1 {
+            return;
+        }
+        let mut known: Vec<Vec<bool>> = Vec::new();
+        let mut i = 0;
+        while i < nu {
+            let mut row: Vec<bool> = Vec::new();
+            let mut j = 0;
+            while j < nu {
+                row.push(i == j || i == 0);
+                j += 1;
+            }
+            known.push(row);
+            i += 1;
+        }
+        if let Some(d) = self.f.def {
+            if let Some(fsr) = self.info.fns.get(&d.id) {
+                let fs = *fsr;
+                let mut g: Option<&mut Generics> = Some(fs.generics);
+                while let Some(gg) = g {
+                    for o in gg.outlives.iter() {
+                        if o.ty.kind == types::K_REGION {
+                            if let (Some(a), Some(b)) = (self.var_of(o.ty), self.var_of(o.bound)) {
+                                known[a][b] = true;
+                            }
+                        }
+                    }
+                    g = gg.parent;
+                }
+                if let Some(s) = fs.rsig {
+                    let mut tys: Vec<&Type> = s.params.clone();
+                    if let Some(st) = s.self_ty {
+                        tys.push(st);
+                    }
+                    tys.push(s.ret);
+                    for t in tys.iter() {
+                        self.implied(*t, &mut known);
+                    }
+                }
+            }
+        }
+        // Transitively.
+        let mut k = 0;
+        while k < nu {
+            i = 0;
+            while i < nu {
+                if known[i][k] {
+                    let mut j = 0;
+                    while j < nu {
+                        if known[k][j] {
+                            known[i][j] = true;
+                        }
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+            k += 1;
+        }
+        let mut a = 1;
+        while a < nu {
+            let mut b = 0;
+            while b < nu {
+                if b != a && has(&r.values[a], r.npoints + b) && !known[a][b] {
+                    let pos = self.blame(r, a, b);
+                    let an = self.univ_names[a].clone();
+                    let bn = self.univ_names[b].clone();
+                    self.errs.errorf(
+                        self.f.file,
+                        pos,
+                        `lifetime may not live long enough: ${an} must outlive ${bn} (add the bound ${an}: ${bn})`
+                            .to_string(),
+                    );
+                    return;
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+    }
+
+    // What a type of the signature implies: &'a T has T: 'a.
+    fn implied(&self, t: &Type, known: &mut Vec<Vec<bool>>) {
+        if t.kind == types::K_REF {
+            if let Some(ar) = t.ret {
+                if let Some(a) = self.var_of(ar) {
+                    let mut inner: Vec<usize> = Vec::new();
+                    self.regions_in(t.el(), &mut inner);
+                    for x in inner.iter() {
+                        if *x < known.len() && a < known.len() {
+                            known[*x][a] = true;
+                        }
+                    }
+                }
+            }
+            self.implied(t.el(), known);
+            return;
+        }
+        match t.kind {
+            types::K_TUPLE => {
+                for e in t.elems.iter() {
+                    self.implied(*e, known);
+                }
+            }
+            types::K_ADT => {
+                for x in t.args.iter() {
+                    self.implied(*x, known);
+                }
+            }
+            types::K_SLICE | types::K_ARRAY | types::K_PTR => self.implied(t.el(), known),
+            _ => {}
+        }
+    }
+
+    // Where a: b came from: the path of constraints from a to b (a: x, x:
+    // y, ..., z: b); the last of its with a position.
+    fn blame(&self, r: &Regions, a: usize, b: usize) -> Pos {
+        let mut from: Vec<i64> = Vec::new();
+        let mut v = 0;
+        while v < r.nvars {
+            from.push(-1);
+            v += 1;
+        }
+        from[a] = -2;
+        let mut queue: Vec<usize> = Vec::new();
+        queue.push(a);
+        let mut k = 0;
+        while k < queue.len() {
+            let x = queue[k];
+            k += 1;
+            if x == b {
+                break;
+            }
+            let mut ci = 0;
+            while ci < self.constraints.len() {
+                let (cx, cy, _) = self.constraints[ci];
+                if cx == x && from[cy] == -1 {
+                    from[cy] = ci as i64;
+                    queue.push(cy);
+                }
+                ci += 1;
+            }
+        }
+        // Back from b along the path.
+        let mut y = b;
+        while from[y] >= 0 {
+            let (cx, _, pos) = self.constraints[from[y] as usize];
+            if pos != 0 {
+                return pos;
+            }
+            y = cx;
+        }
+        0
+    }
+}
+
+// --- Liveness of locals
+// -------------------------------------------------------
+
+fn block_live_out(f: &Func, b: usize, live_in: &Vec<Vec<u64>>, lw: usize) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut w = 0;
+    while w < lw {
+        out.push(0);
+        w += 1;
+    }
+    for s in successors(&f.blocks[b].term).iter() {
+        union(&mut out, &live_in[*s]);
+    }
+    out
+}
+
+fn use_local(live: &mut Vec<u64>, p: &Place) {
+    set(live, p.local);
+    for pr in p.proj.iter() {
+        if pr.kind == P_INDEX {
+            set(live, pr.index);
+        }
+    }
+}
+
+fn kill_local(live: &mut Vec<u64>, l: usize) {
+    live[l / 64] = live[l / 64] & !(1u64 << (l % 64));
+}
+
+// The live locals before each point of block b, backwards from its end
+// (live: what is live after it); at(p, live) sees each; returns what is
+// live at the block's start.
+fn transfer_block(
+    f: &Func,
+    b: usize,
+    live0: Vec<u64>,
+    at: Option<&mut dyn FnMut(usize, &Vec<u64>)>,
+) -> Vec<u64> {
+    let mut live = live0;
+    let blk = f.blocks[b];
+    // The terminator.
+    match &blk.term {
+        Term::Call {
+            fn_op, args, dest, ..
+        } => {
+            if dest.proj.len() == 0 {
+                kill_local(&mut live, dest.local);
+            } else {
+                use_local(&mut live, dest);
+            }
+            if fn_op.is_place() {
+                use_local(&mut live, fn_op.place());
+            }
+            for a in args.iter() {
+                if a.is_place() {
+                    use_local(&mut live, a.place());
+                }
+            }
+        }
+        Term::Switch { x, .. } => {
+            if x.is_place() {
+                use_local(&mut live, x.place());
+            }
+        }
+        Term::Assert { cond, .. } => {
+            if cond.is_place() {
+                use_local(&mut live, cond.place());
+            }
+        }
+        Term::Drop { place, .. } => use_local(&mut live, place),
+        // (The result is read as the function returns.)
+        Term::Return => {
+            set(&mut live, 0);
+        }
+        _ => {}
+    }
+    if let Some(mut g) = at {
+        g(blk.stmts.len(), &live);
+        let mut i = blk.stmts.len();
+        while i > 0 {
+            i -= 1;
+            stmt_live(&blk.stmts[i], &mut live);
+            g(i, &live);
+        }
+        return live;
+    }
+    let mut i = blk.stmts.len();
+    while i > 0 {
+        i -= 1;
+        stmt_live(&blk.stmts[i], &mut live);
+    }
+    live
+}
+
+fn stmt_live(s: &Stmt, live: &mut Vec<u64>) {
+    match s {
+        Stmt::Assign { place, rv } => {
+            if place.proj.len() == 0 {
+                kill_local(live, place.local);
+            } else {
+                use_local(live, place);
+            }
+            match rv {
+                Rvalue::Ref { place: p, .. } | Rvalue::Discr(p) | Rvalue::Len(p) => {
+                    use_local(live, p)
+                }
+                _ => {
+                    for o in crate::mir::movecheck::rvalue_operands(rv).iter() {
+                        if o.is_place() {
+                            use_local(live, o.place());
+                        }
+                    }
+                }
+            }
+        }
+        Stmt::StorageDead(l) => kill_local(live, *l),
+        _ => {}
+    }
+}
