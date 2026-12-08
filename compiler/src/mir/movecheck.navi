@@ -875,7 +875,7 @@ pub fn elaborate(info: &mut Info, f: &mut Func) {
         flag_local.insert(*x, l);
     }
     if flag_local.len() > 0 {
-        c.set_flags(f, &flag_local);
+        c.set_flags(f, &flag_local, false);
     }
     // The drops rewritten.
     let ids: Vec<usize> = plans.keys().map(|k| *k).collect();
@@ -1055,7 +1055,9 @@ impl Checker {
     // Sets the flags (flag_local: by path, its local) as their paths are
     // initialized (true) and moved or end (false): false at the entry
     // (the arguments' true).
-    fn set_flags(&mut self, f: &mut Func, flag_local: &HashMap<usize, usize>) {
+    // (at_drops: a drop's place's flags cleared before it, for landing
+    // pads; drop elaboration's own drops test them instead.)
+    fn set_flags(&mut self, f: &mut Func, flag_local: &HashMap<usize, usize>, at_drops: bool) {
         let bool_ = self.info.ctx.bool_;
         let set_to = |l: usize, v: bool| -> Stmt {
             Stmt::Assign {
@@ -1174,9 +1176,153 @@ impl Checker {
                     };
                 }
             }
+            // A drop's place is gone, even if the drop unwinds (D4).
+            if let (true, Term::Drop { place, .. }) = (at_drops, &blk.term) {
+                let (pi, ind) = self.path_of(place);
+                if !ind {
+                    let mut gone: Vec<Stmt> = Vec::new();
+                    under(self, pi, false, &mut gone);
+                    let tp = f.term_pos_of(b);
+                    for g in gone.iter() {
+                        stmts.push(g.clone());
+                        poss.push(tp);
+                    }
+                }
+            }
             f.blocks[b].stmts = stmts;
             f.stmt_pos[b] = poss;
             b += 1;
         }
     }
+}
+
+/// Ownership semantics, phase D4 (docs/codegen-own.md): what unwinding
+/// through each call, drop and assertion of f drops (its landing pad), from
+/// the same dataflow as drop elaboration: each local that may hold a value
+/// there, last declared first (what a call moves or a drop drops is gone),
+/// fields left after partial moves, and drop flags where it depends on the
+/// way there (made and kept here). Run on concrete code, its drops not yet
+/// calls.
+pub fn plan_unwinds(info: &mut Info, f: &mut Func) -> Vec<&mut Unwind> {
+    let owner = match f.owner {
+        Some(o) => Some(o),
+        None => f.def,
+    };
+    let c = &mut Checker {
+        info,
+        f,
+        owner,
+        paths: Vec::new(),
+        by_key: HashMap::new(),
+        words: 0,
+        moved_at: HashMap::new(),
+        assigned_at: HashMap::new(),
+        errs: Sink::new(),
+        reported: HashMap::new(),
+        drop_live: Vec::new(),
+        cur_drop_live: true,
+    };
+    c.collect_paths();
+    c.words = (c.paths.len() + 63) / 64;
+    if c.words == 0 {
+        c.words = 1;
+    }
+    let ins = c.dataflow();
+    let mut plans: Vec<(usize, Vec<DropOf>)> = Vec::new();
+    let mut flagged: HashMap<usize, bool> = HashMap::new();
+    let mut b = 0;
+    while b < f.blocks.len() {
+        let blk = f.blocks[b];
+        let panics = match &blk.term {
+            Term::Call { .. } | Term::Drop { .. } | Term::Assert { .. } => true,
+            _ => false,
+        };
+        let s0 = match ins[b] {
+            Some(s) => s,
+            None => {
+                b += 1;
+                continue;
+            }
+        };
+        if !panics {
+            b += 1;
+            continue;
+        }
+        let mut st = s0.clone();
+        let mut i = 0;
+        while i < blk.stmts.len() {
+            let pos = f.pos_of(b, i);
+            c.stmt(&mut st, &blk.stmts[i], pos, false);
+            i += 1;
+        }
+        let pos = f.term_pos_of(b);
+        match &blk.term {
+            Term::Call { fn_op, args, .. } => {
+                if fn_op.is_move() {
+                    c.do_move(&mut st, fn_op.place(), pos);
+                }
+                for a in args.iter() {
+                    if a.is_move() {
+                        c.do_move(&mut st, a.place(), pos);
+                    }
+                }
+            }
+            Term::Drop { place, .. } => {
+                let (pi, ind) = c.path_of(place);
+                if !ind {
+                    c.uninit_tree(&mut st, pi, false);
+                }
+            }
+            _ => {}
+        }
+        let mut out: Vec<DropOf> = Vec::new();
+        let mut l = f.locals.len();
+        while l > 1 {
+            l -= 1;
+            if !c.info.needs_drop(owner, f.locals[l].ty) {
+                continue;
+            }
+            let lp = local_place(l);
+            let (pi, ind) = c.path_of(&lp);
+            if ind {
+                continue;
+            }
+            c.plan(&lp, pi, &st, &mut out);
+        }
+        for d in out.iter() {
+            if let Some(x) = d.flag {
+                flagged.insert(x, true);
+            }
+        }
+        if out.len() > 0 {
+            plans.push((b, out));
+        }
+        b += 1;
+    }
+    let bool_ = c.info.ctx.bool_;
+    let mut flag_local: HashMap<usize, usize> = HashMap::new();
+    let keys: Vec<usize> = flagged.keys().map(|k| *k).collect();
+    for x in keys.iter() {
+        let l = f.add_local(bool_, "", 0);
+        flag_local.insert(*x, l);
+    }
+    if flag_local.len() > 0 {
+        c.set_flags(f, &flag_local, true);
+    }
+    let mut res: Vec<&mut Unwind> = Vec::new();
+    for (b, out) in plans.iter() {
+        let mut drops: Vec<UnwindDrop> = Vec::new();
+        for d in out.iter() {
+            drops.push(UnwindDrop {
+                place: d.place.clone(),
+                flag: match d.flag {
+                    Some(x) => Some(flag_local[&x]),
+                    None => None,
+                },
+                glue: None,
+            });
+        }
+        res.push(&mut Unwind { block: *b, drops });
+    }
+    res
 }

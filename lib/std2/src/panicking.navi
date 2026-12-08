@@ -1,9 +1,17 @@
 //! What a panic does (docs/codegen-own.md): its message on the standard
-//! error, then (phase D4) the stack unwound; with [profile] panic =
-//! "abort", or past the main thread's last frame, the process ends.
+//! error, then the stack unwound (each frame's landing pad drops what it
+//! holds, as the code generator's unwind records say) up to the innermost
+//! catch_unwind; with [profile] panic = "abort", or with no catch_unwind
+//! left (exit code 101), or when a drop panics while unwinding, the
+//! process ends.
 
 use crate::{
+    any::Any,
+    boxed::Box,
     fmt::{Display, Formatter},
+    intrinsics,
+    marker::Send,
+    option::Option,
     panic::Location,
 };
 
@@ -23,10 +31,146 @@ pub fn panic_at<M: Display + ?Sized>(msg: &M, loc: Location) -> ! {
     let mut f = Formatter::to_fd(2);
     let _ = msg.fmt(&mut f);
     put("\n");
-    if crate::intrinsics::panic_abort() {
+    begin_unwind(Box::new(()))
+}
+
+/// Panics with payload at loc (panic_any: `Box<dyn Any>` as the message).
+pub fn panic_payload(payload: Box<dyn Any + Send>, loc: Location) -> ! {
+    put("thread 'main' panicked at ");
+    put(loc.file());
+    put(":");
+    crate::io::eprint(loc.line());
+    put(":");
+    crate::io::eprint(loc.column());
+    put(":\nBox<dyn Any>\n");
+    begin_unwind(payload)
+}
+
+// A catch_unwind's: where it resumes (setjmp's buffer), its frame, the one
+// outside it.
+struct Catch {
+    buf: [usize; 13],
+    fp: usize,
+    prev: *mut Catch,
+    payload: Option<Box<dyn Any + Send>>,
+}
+
+// The innermost catch_unwind (null: none), the payload unwinding now
+// (null: no panic), whether a panic is unwinding. (One thread: per thread
+// with OS threads, phase E.)
+static mut CATCH: *mut Catch = 0usize as *mut Catch;
+static mut PAYLOAD: Option<Box<dyn Any + Send>> = Option::None;
+static mut UNWINDING: bool = false;
+
+/// Unwinds the stack with payload (after the message): to the innermost
+/// catch_unwind, running the landing pads of the frames on the way.
+pub fn begin_unwind(payload: Box<dyn Any + Send>) -> ! {
+    if intrinsics::panic_abort() {
         crate::sys::abort();
     }
-    crate::sys::exit(101)
+    unsafe {
+        if UNWINDING {
+            put("thread panicked while processing panic. aborting.\n");
+            crate::sys::abort();
+        }
+        UNWINDING = true;
+        PAYLOAD = Option::Some(payload);
+    }
+    unwind(intrinsics::frame_address())
+}
+
+/// Goes on unwinding from the caller of the frame fp: a landing pad calls
+/// this when it is done (through rt::native::unwind_resume).
+pub fn unwind(fp: usize) -> ! {
+    let mut fp = fp;
+    let top = unsafe { *(intrinsics::data_stack_top() as *const usize) };
+    loop {
+        let ret = unsafe { *((fp + 8) as *const usize) };
+        let up = unsafe { *(fp as *const usize) };
+        // Past the innermost catch_unwind's frame: it returns Err.
+        unsafe {
+            if !CATCH.is_null() && up > (*CATCH).fp {
+                let c = CATCH;
+                (*c).payload = PAYLOAD.take();
+                UNWINDING = false;
+                intrinsics::resume_context(&mut (*c).buf as *mut [usize; 13] as *mut usize, 1);
+            }
+        }
+        if up == 0 || up > top {
+            // No catch_unwind: the main thread is done (Rust's 101).
+            crate::sys::exit(101);
+        }
+        if let Some((pad, frame)) = landing_pad(ret) {
+            intrinsics::unwind_jump(pad, up, up - frame);
+        }
+        fp = up;
+    }
+}
+
+// The landing pad of the call returning to ret, and its function's frame
+// size, from _navi_ftab: [n (u32), names offset (u32), text start (u64),
+// maps offset, gcdata offset (u32)], then n entries (function offset,
+// size, record offset: u32 each).
+fn landing_pad(ret: usize) -> Option<(usize, usize)> {
+    unsafe {
+        let t = intrinsics::func_table();
+        let n = *(t as *const u32) as usize;
+        let text = *(t.add(8) as *const u64) as usize;
+        let maps = *(t.add(16) as *const u32) as usize;
+        if ret < text {
+            return Option::None;
+        }
+        let rel = ret - text;
+        let mut i = 0;
+        while i < n {
+            let e = t.add(24 + 12 * i) as *const u32;
+            let fo = *e as usize;
+            let size = *e.add(1) as usize;
+            if rel >= fo && rel < fo + size {
+                let rec = t.add(maps + *e.add(2) as usize) as *const u64;
+                let frame = *rec as usize;
+                let k = *rec.add(1) as usize;
+                let off = (rel - fo) as u64;
+                let mut j = 0;
+                while j < k {
+                    let w = *rec.add(2 + j);
+                    if w >> 32 == off {
+                        return Option::Some((text + fo + (w & 0xffffffff) as usize, frame));
+                    }
+                    j += 1;
+                }
+                return Option::None;
+            }
+            i += 1;
+        }
+        Option::None
+    }
+}
+
+/// Calls f; a panic in it unwinds to here and is its Err.
+pub fn catch_unwind<R, F: crate::ops::FnOnce() -> R>(
+    f: F,
+) -> crate::result::Result<R, Box<dyn Any + Send>> {
+    let mut c = Catch {
+        buf: [0; 13],
+        fp: intrinsics::frame_address(),
+        prev: unsafe { CATCH },
+        payload: Option::None,
+    };
+    unsafe {
+        CATCH = &mut c as *mut Catch;
+        if intrinsics::save_context(&mut c.buf as *mut [usize; 13] as *mut usize) == 0 {
+            let r = f();
+            CATCH = c.prev;
+            return crate::result::Result::Ok(r);
+        }
+        // Unwound to here: c is as save_context left it.
+        CATCH = c.prev;
+        match c.payload.take() {
+            Option::Some(p) => crate::result::Result::Err(p),
+            Option::None => crate::sys::abort(),
+        }
+    }
 }
 
 // The message of a failed assert_eq.
