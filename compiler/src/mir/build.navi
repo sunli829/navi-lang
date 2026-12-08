@@ -95,6 +95,23 @@ pub fn build_program(
     // (-d noescape: the same pipeline, its conclusions ignored outside the
     // runtime; see the boxing below.)
     let escape = true;
+    let p = new_program(info, ext, escape);
+    let defs = info.res.defs.clone();
+    match roots {
+        Some(rs) => p.build_reachable(rs),
+        None => {
+            for d in defs.iter() {
+                if has_body(*d) {
+                    p.func(*d);
+                }
+            }
+        }
+    }
+    build_rest(p, info, defs, escape, library)
+}
+
+/// A program to build bodies into.
+pub fn new_program(info: &mut Info, ext: Option<&mut Ext>, escape: bool) -> &mut Program {
     let p = &mut Program {
         info,
         ext,
@@ -115,17 +132,17 @@ pub fn build_program(
         late_built: Vec::new(),
     };
     p.find_lang_fns();
-    let defs = info.res.defs.clone();
-    match roots {
-        Some(rs) => p.build_reachable(rs),
-        None => {
-            for d in defs.iter() {
-                if has_body(*d) {
-                    p.func(*d);
-                }
-            }
-        }
-    }
+    p
+}
+
+// build_program after its bodies are built.
+fn build_rest(
+    p: &mut Program,
+    info: &mut Info,
+    defs: Vec<&mut Def>,
+    escape: bool,
+    library: bool,
+) -> &mut Program {
     crate::driver::phase("mir: build");
     if escape {
         let mut all: Vec<&mut Func> = Vec::new();
@@ -494,7 +511,7 @@ fn body_kept(d: &Def) -> bool {
 }
 
 /// Whether d has a body to type-check and lower.
-fn has_body(d: &Def) -> bool {
+pub fn has_body(d: &Def) -> bool {
     match &d.node {
         Node::Item(Item::Fn(n)) => {
             n.body.is_some() && (d.kind == resolve::DEF_FN || d.kind == resolve::DEF_ASSOC_FN)
@@ -773,7 +790,7 @@ impl Program {
     }
 
     fn op_refs(&mut self, o: &Operand, work: &mut Vec<&mut Def>) {
-        if o.is_copy() {
+        if o.is_place() {
             return;
         }
         let c = o.constant();
@@ -1072,11 +1089,22 @@ pub fn ast_path_name(p: &ast::Path) -> String {
     s
 }
 
+/// A scope whose locals are dropped (last first) and end their storage
+/// as it is left (ownership semantics; docs/borrowck.md).
+pub struct DropScope {
+    pub locals: Vec<usize>,
+    /// The function's or a block's: let bindings go to the innermost one.
+    /// Else a statement's: its temporaries.
+    pub block: bool,
+}
+
 pub struct LoopScope {
     pub node: u32,
     /// How many blocks with defers were open outside the loop (break and
     /// continue run the defers of those inside it).
     pub depth: usize,
+    /// How many drop scopes were open outside it (ownership semantics).
+    pub drop_depth: usize,
     /// The block to go to on break.
     pub brk: usize,
     /// The block to go to on continue.
@@ -1112,6 +1140,17 @@ pub struct Builder {
     pub defer_closures: HashMap<u32, &Expr>,
     /// The places of the bindings of the or-pattern being lowered.
     pub or_bound: Option<HashMap<u32, Place>>,
+    /// The body is of ownership semantics: values not Copy are moved,
+    /// dropped as their scopes end (drops), their storage ended
+    /// (docs/borrowck.md).
+    pub own: bool,
+    pub drops: Vec<DropScope>,
+    /// Temporaries made now live as long as the innermost block.
+    pub extend: bool,
+    /// The & expression at the top of a let's initializer: its operand's
+    /// temporary lives as long as the block (let x = &temp(): Rust's
+    /// temporary lifetime extension).
+    pub extend_ref: u32,
 }
 
 fn new_builder(p: &mut Program, body: &mut BodyInfo) -> &mut Builder {
@@ -1133,6 +1172,10 @@ fn new_builder(p: &mut Program, body: &mut BodyInfo) -> &mut Builder {
         closure_caps: HashMap::new(),
         defer_closures: HashMap::new(),
         or_bound: None,
+        own: def.krate.ownership,
+        drops: Vec::new(),
+        extend: false,
+        extend_ref: 0,
     }
 }
 
@@ -1147,6 +1190,8 @@ impl Builder {
         let unit = self.ctx().unit;
         self.new_local(unit, ""); // return place
         self.cur = self.new_block() as i64;
+        // (The function's scope: its arguments.)
+        self.push_scope(true);
         match &def.node {
             Node::Item(Item::Fn(n)) => {
                 let sig = self.info.fns[&def.id];
@@ -1164,6 +1209,12 @@ impl Builder {
                     self.fn_.nargs += 1;
                     arg_locals.push(self.new_local(sig.params[i], `arg${i}`.to_string().as_str()));
                     i += 1;
+                }
+                if let Some((_, idx)) = self_arg {
+                    self.scope_local(idx, true);
+                }
+                for a in arg_locals.iter() {
+                    self.scope_local(*a, true);
                 }
                 // After every argument has its local (binding a captured self
                 // makes a cell local).
@@ -1185,8 +1236,11 @@ impl Builder {
             }
             _ => {}
         }
-        self.terminate(Term::Return);
-        finish_func(self.p, self.fn_);
+        self.return_();
+        self.drops.pop();
+        if !self.own {
+            finish_func(self.p, self.fn_);
+        }
         self.fn_
     }
 
@@ -1229,7 +1283,126 @@ impl Builder {
     pub fn temp(&mut self, t: &Type) -> Place {
         let l = self.new_local(t, "");
         self.emit(Stmt::StorageLive(l));
+        let ext = self.extend;
+        self.scope_local(l, ext);
         local_place(l)
+    }
+
+    // --- Drop scopes (ownership semantics) -----------------------------------
+
+    /// Opens a drop scope (a block's, or a statement's for its
+    /// temporaries).
+    pub fn push_scope(&mut self, block: bool) {
+        if self.own {
+            self.drops.push(DropScope {
+                locals: Vec::new(),
+                block,
+            });
+        }
+    }
+
+    /// Closes the innermost drop scope: its locals dropped, last first, and
+    /// their storage ended.
+    pub fn pop_scope(&mut self) {
+        if !self.own {
+            return;
+        }
+        let s = self.drops.pop().unwrap();
+        self.exit_locals(&s.locals);
+    }
+
+    /// Closes the innermost drop scope as pop_scope does, and returns its
+    /// locals, for the paths that left it elsewhere (a condition's or a
+    /// pattern's failing: leave_locals there).
+    pub fn pop_scope_keep(&mut self) -> Vec<usize> {
+        if !self.own {
+            return Vec::new();
+        }
+        let s = self.drops.pop().unwrap();
+        self.exit_locals(&s.locals);
+        s.locals
+    }
+
+    /// Leaves locals of a scope closed (pop_scope_keep) on this path.
+    pub fn leave_locals(&mut self, ls: &Vec<usize>) {
+        self.exit_locals(ls);
+    }
+
+    /// Leaves the drop scopes above depth (break, continue, return) without
+    /// closing them (the code after goes on inside them).
+    pub fn exit_scopes_to(&mut self, depth: usize) {
+        if !self.own {
+            return;
+        }
+        let mut i = self.drops.len();
+        while i > depth {
+            i -= 1;
+            let ls = self.drops[i].locals.clone();
+            self.exit_locals(&ls);
+        }
+    }
+
+    // Registers local l in the innermost drop scope (or block scope).
+    pub fn scope_local(&mut self, l: usize, block: bool) {
+        if !self.own {
+            return;
+        }
+        let mut i = self.drops.len();
+        while i > 0 {
+            i -= 1;
+            if !block || self.drops[i].block {
+                self.drops[i].locals.push(l);
+                return;
+            }
+        }
+    }
+
+    fn exit_locals(&mut self, ls: &Vec<usize>) {
+        let mut i = ls.len();
+        while i > 0 {
+            i -= 1;
+            self.drop_local(ls[i]);
+            self.emit(Stmt::StorageDead(ls[i]));
+        }
+    }
+
+    // Drops local l if its type may hold something to drop (drop
+    // elaboration decides with the moves: docs/borrowck.md, C6).
+    fn drop_local(&mut self, l: usize) {
+        if self.cur < 0 {
+            return;
+        }
+        let t = self.fn_.locals[l].ty;
+        if !self.info.needs_drop(Some(self.body.owner), t) {
+            return;
+        }
+        let next = self.new_block();
+        self.terminate(Term::Drop {
+            place: local_place(l),
+            target: next,
+            unwind: None,
+        });
+        self.cur = next as i64;
+    }
+
+    /// Drops the value at place p (before a new one is assigned).
+    pub fn drop_place(&mut self, p: Place) {
+        if self.cur < 0 {
+            return;
+        }
+        let next = self.new_block();
+        self.terminate(Term::Drop {
+            place: p,
+            target: next,
+            unwind: None,
+        });
+        self.cur = next as i64;
+    }
+
+    /// Returns from the function: its scopes left first.
+    pub fn return_(&mut self) {
+        self.exit_scopes_to(0);
+        self.terminate(Term::Return);
     }
 
     pub fn new_block(&mut self) -> usize {
@@ -1304,6 +1477,7 @@ impl Builder {
     pub fn declare(&mut self, l: &RLocal, t: &Type) -> Place {
         let idx = self.new_local(t, l.name.as_str());
         self.emit(Stmt::StorageLive(idx));
+        self.scope_local(idx, true);
         self.locals.insert(l.id, idx);
         local_place(idx)
     }
@@ -1336,6 +1510,7 @@ impl Builder {
             Rvalue::Ref {
                 is_mut: true,
                 place: local_place(idx),
+                kind: BK_PLAIN,
             },
         );
         copy(t)

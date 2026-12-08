@@ -156,6 +156,7 @@ impl Builder {
                 Rvalue::Ref {
                     is_mut: a.autoref == 2,
                     place: p,
+                    kind: BK_PLAIN,
                 },
             );
             return copy(out);
@@ -210,7 +211,14 @@ impl Builder {
         let m = self.info.trait_item(trait_name, method).unwrap();
         let rt = self.ctx().reference(is_mut, t);
         let r = self.temp(rt);
-        self.assign(r.clone(), Rvalue::Ref { is_mut, place: p });
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
         let ot = self.ctx().reference(is_mut, target);
         let out = self.temp(ot);
         let mut args = Vec::new();
@@ -709,6 +717,7 @@ impl Builder {
             Rvalue::Ref {
                 is_mut,
                 place: base,
+                kind: BK_PLAIN,
             },
         );
         let ot = self.ctx().reference(is_mut, self.type_of(x));
@@ -771,12 +780,22 @@ impl Builder {
             ExprKind::Ref {
                 is_mut, x: inner, ..
             } => {
-                let p = self.place(*inner, *is_mut);
+                let p = if self.own && self.extend_ref == x.id && !is_place_expr(*inner) {
+                    // (Its operand's temporary lives as long as the block.)
+                    self.extend = true;
+                    let tmp = self.temp(self.type_of(*inner));
+                    self.extend = false;
+                    self.expr_into(*inner, tmp.clone());
+                    tmp
+                } else {
+                    self.place(*inner, *is_mut)
+                };
                 self.assign(
                     dest,
                     Rvalue::Ref {
                         is_mut: *is_mut,
                         place: p,
+                        kind: BK_PLAIN,
                     },
                 );
             }
@@ -916,6 +935,8 @@ impl Builder {
                     let c = self.loops[i].cont;
                     let n = self.defers_in_loop(i);
                     self.pop_defers(n);
+                    let dd = self.loops[i].drop_depth;
+                    self.exit_scopes_to(dd);
                     self.terminate(Term::Goto(c));
                 }
             }
@@ -924,7 +945,7 @@ impl Builder {
                     Some(v) => self.expr_into(*v, local_place(0)),
                     None => self.assign(local_place(0), Rvalue::Use(unit)),
                 }
-                self.terminate(Term::Return);
+                self.return_();
             }
             ExprKind::Closure { .. } => self.closure(x, dest),
             ExprKind::Select { pos, arms } => self.select_expr(*pos, arms, dest),
@@ -1092,7 +1113,7 @@ impl Builder {
         if is_prim(t) {
             return op;
         }
-        if op.is_copy() {
+        if op.is_place() {
             return copy(op.place().deref());
         }
         let tmp = self.temp(t);
@@ -1114,6 +1135,7 @@ impl Builder {
             Rvalue::Ref {
                 is_mut: false,
                 place: p,
+                kind: BK_PLAIN,
             },
         );
         copy(r)
@@ -1195,7 +1217,7 @@ impl Builder {
 
     /// Stores an operand in a temporary and returns a reference to it.
     pub fn ref_to(&mut self, op: Operand, t: &Type) -> Operand {
-        let p = if op.is_copy() {
+        let p = if op.is_place() {
             op.place().clone()
         } else {
             let tmp = self.temp(t);
@@ -1209,6 +1231,7 @@ impl Builder {
             Rvalue::Ref {
                 is_mut: false,
                 place: p,
+                kind: BK_PLAIN,
             },
         );
         copy(r)
@@ -1218,6 +1241,14 @@ impl Builder {
         if op == token::EQ {
             let v = self.operand(xr);
             let p = self.place(xl, true);
+            // (The value it held is dropped first: ownership semantics.)
+            if self.own
+                && self
+                    .info
+                    .needs_drop(Some(self.body.owner), self.type_of(xl))
+            {
+                self.drop_place(p.clone());
+            }
             self.assign(p, Rvalue::Use(v));
             return;
         }
@@ -1245,6 +1276,7 @@ impl Builder {
             Rvalue::Ref {
                 is_mut: true,
                 place: p,
+                kind: BK_PLAIN,
             },
         );
         let mut targs = Vec::new();
@@ -1419,7 +1451,7 @@ impl Builder {
         // entersyscall): the collector scans the G from the frame that
         // called it, which must be there until the call is over.
         let ft = self.type_of(fun);
-        if blocking_call(&f) || (f.is_copy() && ft.kind == types::K_FN && ft.abi == "C") {
+        if blocking_call(&f) || (f.is_place() && ft.kind == types::K_FN && ft.abi == "C") {
             if let (Some(enter), Some(exit)) = (
                 self.p.lang_fn("enter_blocked"),
                 self.p.lang_fn("exit_blocked"),
@@ -1547,6 +1579,7 @@ impl Builder {
             Rvalue::Ref {
                 is_mut: true,
                 place: w,
+                kind: BK_PLAIN,
             },
         );
         let disp_fmt = self.info.trait_item("Display", "fmt").unwrap();
@@ -1617,7 +1650,14 @@ impl Builder {
                 // slice.
                 let art = self.ctx().reference(is_mut, t);
                 let arr_ref = self.temp(art);
-                self.assign(arr_ref.clone(), Rvalue::Ref { is_mut, place: p });
+                self.assign(
+                    arr_ref.clone(),
+                    Rvalue::Ref {
+                        is_mut,
+                        place: p,
+                        kind: BK_PLAIN,
+                    },
+                );
                 let s = self.ctx().slice(t.el());
                 let st = if a.autoref == 0 {
                     self.ctx().reference(false, s)
@@ -1637,7 +1677,20 @@ impl Builder {
             } else if a.autoref > 0 {
                 let r_t = self.ctx().reference(is_mut, t);
                 let r = self.temp(r_t);
-                self.assign(r.clone(), Rvalue::Ref { is_mut, place: p });
+                // (A &mut receiver is a two-phase borrow: v.push(v.len()).)
+                let kind = if is_mut && self.own {
+                    BK_TWO_PHASE
+                } else {
+                    BK_PLAIN
+                };
+                self.assign(
+                    r.clone(),
+                    Rvalue::Ref {
+                        is_mut,
+                        place: p,
+                        kind,
+                    },
+                );
                 copy(r)
             } else {
                 copy(p)
@@ -1709,7 +1762,11 @@ impl Builder {
 
     fn block(&mut self, x: &Expr, dest: Place) {
         self.defer_scopes.push(0);
+        self.push_scope(true);
         self.block_body(x, dest);
+        // (Its tail's temporaries first, then its locals, last first: Rust
+        // 2024's order.)
+        self.pop_scope();
         // The block's defers run as it ends (last first).
         let n = self.defer_scopes.pop().unwrap();
         self.pop_defers(n);
@@ -1721,8 +1778,22 @@ impl Builder {
             if self.cur < 0 {
                 return;
             }
+            // (Each statement's temporaries end with it.)
+            self.push_scope(false);
             match *st {
-                AStmt::Let(l) => self.let_stmt(*l),
+                AStmt::Let(l) => {
+                    if let Some(i) = l.init {
+                        let mut e = i;
+                        while let ExprKind::Paren { x: inner, .. } = &e.kind {
+                            e = *inner;
+                        }
+                        if let ExprKind::Ref { .. } = &e.kind {
+                            self.extend_ref = e.id;
+                        }
+                    }
+                    self.let_stmt(*l);
+                    self.extend_ref = 0;
+                }
                 AStmt::Expr { x: e, .. } => {
                     let tmp = self.temp(self.type_of(*e));
                     self.expr_into(*e, tmp);
@@ -1730,6 +1801,7 @@ impl Builder {
                 AStmt::Defer { x: e, .. } => self.defer_stmt(*e),
                 _ => {}
             }
+            self.pop_scope();
         }
         if self.cur < 0 {
             return;
@@ -1851,7 +1923,14 @@ impl Builder {
             if a.autoref > 0 {
                 let rt = self.ctx().reference(is_mut, t);
                 let r = self.temp(rt);
-                self.assign(r.clone(), Rvalue::Ref { is_mut, place: p });
+                self.assign(
+                    r.clone(),
+                    Rvalue::Ref {
+                        is_mut,
+                        place: p,
+                        kind: BK_PLAIN,
+                    },
+                );
                 copy(r)
             } else {
                 copy(p)
@@ -1883,12 +1962,17 @@ impl Builder {
     fn if_expr(&mut self, cond: &Expr, then: &Expr, els: Option<&Expr>, dest: Place) {
         let else_blk = self.new_block();
         let join = self.new_block();
+        // (if let's bindings and its scrutinee's temporaries end with the
+        // then branch: Rust 2024.)
+        self.push_scope(true);
         self.cond_into(cond, else_blk);
         self.expr_into(then, dest.clone());
+        let ls = self.pop_scope_keep();
         if self.cur >= 0 {
             self.terminate(Term::Goto(join));
         }
         self.cur = else_blk as i64;
+        self.leave_locals(&ls);
         match els {
             Some(e) => self.expr_into(e, dest),
             None => {
@@ -1954,14 +2038,17 @@ impl Builder {
         self.loops.push(&mut LoopScope {
             node: x.id,
             depth: self.defer_scopes.len(),
+            drop_depth: self.drops.len(),
             brk: exit,
             cont: head,
             dest,
             has_value: true,
         });
+        self.push_scope(true);
         let unit = self.ctx().unit;
         let tmp = self.temp(unit);
         self.expr_into(body, tmp);
+        self.pop_scope();
         self.loops.pop();
         if self.cur >= 0 {
             self.terminate(Term::Goto(head));
@@ -1976,17 +2063,23 @@ impl Builder {
         let head = self.new_block();
         let body_blk = self.new_block();
         self.goto_block(head);
+        // (A round's scope: the condition's bindings and temporaries, the
+        // body.)
+        let outer = self.drops.len();
+        self.push_scope(true);
+        let fail = self.new_block();
         if ast::has_let(cond) {
-            self.cond_into(cond, exit);
+            self.cond_into(cond, fail);
             self.goto_block(body_blk);
         } else {
             let c = self.operand(cond);
-            self.bool_switch(c, exit, body_blk);
+            self.bool_switch(c, fail, body_blk);
             self.cur = body_blk as i64;
         }
         self.loops.push(&mut LoopScope {
             node: x.id,
             depth: self.defer_scopes.len(),
+            drop_depth: outer,
             brk: exit,
             cont: head,
             dest: local_place(0),
@@ -1995,10 +2088,15 @@ impl Builder {
         let unit = self.ctx().unit;
         let tmp = self.temp(unit);
         self.expr_into(body, tmp);
+        let ls = self.pop_scope_keep();
         self.loops.pop();
         if self.cur >= 0 {
             self.terminate(Term::Goto(head));
         }
+        // (The condition failing leaves the round's scope too.)
+        self.cur = fail as i64;
+        self.leave_locals(&ls);
+        self.terminate(Term::Goto(exit));
         self.ldepth -= 1;
         self.cur = exit as i64;
     }
@@ -2051,6 +2149,10 @@ impl Builder {
         let head = self.new_block();
         let body_blk = self.new_block();
         self.goto_block(head);
+        // (A round's scope: the next() call's temporaries, the pattern's
+        // bindings, the body.)
+        let outer = self.drops.len();
+        self.push_scope(true);
         let rt = self.ctx().reference(true, it_ty);
         let r = self.temp(rt);
         self.assign(
@@ -2058,6 +2160,7 @@ impl Builder {
             Rvalue::Ref {
                 is_mut: true,
                 place: iter,
+                kind: BK_PLAIN,
             },
         );
         let opt = self.temp(opt_ty);
@@ -2077,12 +2180,13 @@ impl Builder {
         vals.push(some_idx as i64);
         let mut targets = Vec::new();
         targets.push(body_blk);
+        let done = self.new_block();
         self.terminate(Term::Switch {
             x: copy(d),
             ty: isize_,
             vals,
             targets,
-            els: exit,
+            els: done,
         });
         self.cur = body_blk as i64;
         let item = opt.downcast(some_idx).field(0);
@@ -2090,6 +2194,7 @@ impl Builder {
         self.loops.push(&mut LoopScope {
             node: x.id,
             depth: self.defer_scopes.len(),
+            drop_depth: outer,
             brk: exit,
             cont: head,
             dest: local_place(0),
@@ -2098,10 +2203,15 @@ impl Builder {
         let unit = self.ctx().unit;
         let tmp = self.temp(unit);
         self.expr_into(body, tmp);
+        let ls = self.pop_scope_keep();
         self.loops.pop();
         if self.cur >= 0 {
             self.terminate(Term::Goto(head));
         }
+        // (next() giving None leaves the round's scope too.)
+        self.cur = done as i64;
+        self.leave_locals(&ls);
+        self.terminate(Term::Goto(exit));
         self.ldepth -= 1;
         self.cur = exit as i64;
     }
@@ -2135,6 +2245,7 @@ impl Builder {
         }
         let n = self.defers_in_loop(i);
         self.pop_defers(n);
+        self.exit_scopes_to(ls.drop_depth);
         self.terminate(Term::Goto(ls.brk));
     }
 
@@ -2212,7 +2323,7 @@ impl Builder {
             ops.push(conv);
             self.assign(local_place(0), aggregate(AGG_ADT, ret_ty, ret_err, ops));
         }
-        self.terminate(Term::Return);
+        self.return_();
         self.cur = ok_blk as i64;
         self.assign(dest, Rvalue::Use(copy(v.downcast(ok_idx).field(0))));
     }
@@ -2346,7 +2457,7 @@ fn call_args_text(file: Option<&File>, lparen: Pos) -> Option<String> {
 }
 
 fn blocking_call(f: &Operand) -> bool {
-    if f.is_copy() {
+    if f.is_place() {
         return false;
     }
     let c = f.constant();

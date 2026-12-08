@@ -4,3 +4,5 @@ resolution) and types/ (type checking) the files of ok/ and sigs/ have no
 errors and those of err/ exactly the errors annotated with
 "//~ ERROR text", as tests/resolve's and tests/types'; a "// sig: text"
 says what an item's signature (with its regions) is.
+In mir/, x.navi's MIR (navi mir-dump: moves, drops, the ends of storage;
+docs/borrowck.md) is x.out.

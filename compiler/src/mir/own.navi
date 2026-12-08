@@ -1,0 +1,195 @@
+//! Ownership semantics' MIR (docs/borrowck.md): a program whose std says
+//! #![ownership] has its bodies built with moves, drops and the ends of
+//! their locals' storage, and checked; it is not compiled further before
+//! phase D.
+
+use crate::{
+    diag::Error,
+    mir::{build::*, *},
+    resolve::Def,
+    types::{self, Type, collect::Info, lower::*},
+};
+
+/// The bodies of a program of ownership semantics, built and checked (those
+/// of std's only with -d checkstd, as their types are), and the errors.
+pub fn check_program(info: &mut Info) -> (Vec<&mut Func>, Vec<Error>) {
+    let p = new_program(info, None, false);
+    let defs = info.res.defs.clone();
+    let mut funcs: Vec<&mut Func> = Vec::new();
+    for d in defs.iter() {
+        if !has_body(*d) || info.lazy_std && d.krate.lazy() {
+            continue;
+        }
+        if let Some(f) = p.func(*d) {
+            funcs.push(f);
+        }
+    }
+    for c in p.closures.iter() {
+        funcs.push(*c);
+    }
+    let errs: Vec<Error> = Vec::new();
+    for f in funcs.iter() {
+        mark_moves(info, *f);
+    }
+    (funcs, errs)
+}
+
+/// Whether the program has ownership semantics.
+pub fn is_owned(info: &Info) -> bool {
+    for c in info.res.crates.iter() {
+        if c.is_std {
+            return c.ownership;
+        }
+    }
+    false
+}
+
+// The function whose generic parameters f's types mention.
+fn owner_of(f: &Func) -> Option<&mut Def> {
+    match f.owner {
+        Some(o) => Some(o),
+        None => f.def,
+    }
+}
+
+/// Turns each read of a place whose type is not Copy into a move (the
+/// builder reads places as the old semantics does: copies).
+pub fn mark_moves(info: &mut Info, f: &mut Func) {
+    let owner = owner_of(f);
+    for b in f.blocks.iter_mut() {
+        let mut stmts: Vec<Stmt> = Vec::new();
+        for s in b.stmts.iter() {
+            stmts.push(match s {
+                Stmt::Assign { place, rv } => Stmt::Assign {
+                    place: place.clone(),
+                    rv: moves_rvalue(info, f, owner, rv),
+                },
+                _ => s.clone(),
+            });
+        }
+        b.stmts = stmts;
+        b.term = match &b.term {
+            Term::Call {
+                fn_op,
+                args,
+                dest,
+                target,
+                pos,
+            } => Term::Call {
+                fn_op: move_op(info, f, owner, fn_op),
+                args: move_ops(info, f, owner, args),
+                dest: dest.clone(),
+                target: *target,
+                pos: *pos,
+            },
+            t => t.clone(),
+        };
+    }
+}
+
+fn moves_rvalue(info: &mut Info, f: &Func, owner: Option<&mut Def>, rv: &Rvalue) -> Rvalue {
+    match rv {
+        Rvalue::Use(x) => Rvalue::Use(move_op(info, f, owner, x)),
+        Rvalue::Aggregate {
+            kind,
+            ty,
+            variant,
+            ops,
+            closure,
+        } => Rvalue::Aggregate {
+            kind: *kind,
+            ty: *ty,
+            variant: *variant,
+            ops: move_ops(info, f, owner, ops),
+            closure: *closure,
+        },
+        Rvalue::Cast { kind, x, from, to } => Rvalue::Cast {
+            kind: *kind,
+            x: move_op(info, f, owner, x),
+            from: *from,
+            to: *to,
+        },
+        Rvalue::Unsize { x, len, to } => Rvalue::Unsize {
+            x: move_op(info, f, owner, x),
+            len: *len,
+            to: *to,
+        },
+        Rvalue::MakeDyn { x, concrete, to } => Rvalue::MakeDyn {
+            x: move_op(info, f, owner, x),
+            concrete: *concrete,
+            to: *to,
+        },
+        _ => rv.clone(),
+    }
+}
+
+fn move_ops(
+    info: &mut Info,
+    f: &Func,
+    owner: Option<&mut Def>,
+    ops: &Vec<Operand>,
+) -> Vec<Operand> {
+    let mut out = Vec::with_capacity(ops.len());
+    for o in ops.iter() {
+        out.push(move_op(info, f, owner, o));
+    }
+    out
+}
+
+// o, a move if it reads a place whose type is not Copy.
+fn move_op(info: &mut Info, f: &Func, owner: Option<&mut Def>, o: &Operand) -> Operand {
+    if let Operand::Copy(p) = o {
+        if let Some(t) = place_type(info, f, p) {
+            if !info.is_copy(owner, t) {
+                return Operand::Move(p.clone());
+            }
+        }
+    }
+    o.clone()
+}
+
+/// The type of place p of f (none if it cannot be told).
+pub fn place_type(info: &mut Info, f: &Func, p: &Place) -> Option<&Type> {
+    let mut t = f.locals[p.local].ty;
+    let mut variant: i64 = -1;
+    for pr in p.proj.iter() {
+        let k = t.kind;
+        if pr.kind == P_DEREF {
+            if k != types::K_REF && k != types::K_PTR {
+                return None;
+            }
+            t = t.el();
+            variant = -1;
+        } else if pr.kind == P_FIELD {
+            if k == types::K_TUPLE {
+                if pr.field >= t.elems.len() {
+                    return None;
+                }
+                t = t.elems[pr.field];
+            } else if k == types::K_ADT {
+                let ai = *info.adts.get(&t.d().id)?;
+                let fields = if variant >= 0 {
+                    &ai.variants[variant as usize].fields
+                } else {
+                    &ai.fields
+                };
+                if pr.field >= fields.len() {
+                    return None;
+                }
+                let m = param_map(Some(ai.generics), &t.args);
+                t = subst(info.ctx, fields[pr.field].ty, &m, None);
+            } else {
+                return None;
+            }
+            variant = -1;
+        } else if pr.kind == P_DOWNCAST {
+            variant = pr.variant as i64;
+        } else if pr.kind == P_INDEX {
+            if k != types::K_ARRAY && k != types::K_SLICE {
+                return None;
+            }
+            t = t.el();
+        }
+    }
+    Some(t)
+}

@@ -262,6 +262,99 @@ impl Info {
         r
     }
 
+    /// Whether t is Copy inside owner (ownership semantics: a value of
+    /// another type is moved, docs/borrowck.md).
+    pub fn is_copy(&mut self, owner: Option<&mut Def>, t: &Type) -> bool {
+        let key = cache_key(owner, t);
+        let par = self.ctx.shared();
+        if let Some(r) = self.copy_cache.get(&key, par) {
+            return r;
+        }
+        let copy = match self.lang_def("Copy") {
+            Some(c) => c,
+            None => return true,
+        };
+        let c = self.solver();
+        let fc = self.scratch(c, owner);
+        c.quiet += 1;
+        let tr = trait_ref(copy, Some(t), Vec::new());
+        let r = fc.holds(tr) == SEL_YES;
+        c.quiet -= 1;
+        self.copy_cache.insert(key, r, par);
+        r
+    }
+
+    /// Whether dropping a value of type t may run code (ownership
+    /// semantics, docs/borrowck.md): a struct or enum with impl Drop, or
+    /// with a part that needs it; a type not known here (a parameter, a
+    /// projection, dyn) may.
+    pub fn needs_drop(&mut self, owner: Option<&mut Def>, t: &Type) -> bool {
+        if self.is_copy(owner, t) {
+            return false;
+        }
+        let mut seen: HashMap<u32, bool> = HashMap::new();
+        self.needs_drop_in(t, &mut seen)
+    }
+
+    fn needs_drop_in(&mut self, t: &Type, seen: &mut HashMap<u32, bool>) -> bool {
+        match t.kind {
+            K_BOOL | K_CHAR | K_INT | K_FLOAT | K_NEVER | K_REF | K_PTR | K_FN | K_STR
+            | K_ERROR | K_CONST => false,
+            K_TUPLE => {
+                for e in t.elems.iter() {
+                    if self.needs_drop_in(*e, seen) {
+                        return true;
+                    }
+                }
+                false
+            }
+            K_ARRAY => t.len != 0 && self.needs_drop_in(t.el(), seen),
+            K_SLICE => self.needs_drop_in(t.el(), seen),
+            // (A function item has nothing; a closure's captures are not
+            // known here.)
+            K_CLOSURE => !t.is_self,
+            K_ADT => {
+                if seen.contains_key(&t.id) {
+                    return false;
+                }
+                seen.insert(t.id, true);
+                let d = t.d();
+                if self.lang_name(d) == "PhantomData" {
+                    return false;
+                }
+                if let Some(drop) = self.lang_def("Drop") {
+                    for ii in self.impls_of_trait(drop.id).iter() {
+                        if ii.self_ty.kind == K_ADT && ii.self_ty.d().id == d.id {
+                            return true;
+                        }
+                    }
+                }
+                let ai = match self.adts.get(&d.id) {
+                    Some(a) => *a,
+                    None => return true,
+                };
+                let m = crate::types::lower::param_map(Some(ai.generics), &t.args);
+                let mut fields: Vec<&Type> = Vec::new();
+                for f in ai.fields.iter() {
+                    fields.push(f.ty);
+                }
+                for v in ai.variants.iter() {
+                    for f in v.fields.iter() {
+                        fields.push(f.ty);
+                    }
+                }
+                for f in fields.iter() {
+                    let ft = crate::types::lower::subst(self.ctx, *f, &m, None);
+                    if self.needs_drop_in(ft, seen) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+
     /// Resolves projections in t as far as possible.
     pub fn normalize(&mut self, owner: Option<&mut Def>, t: &Type) -> &Type {
         if !has_proj_or_opaque(t) {

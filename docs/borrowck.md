@@ -1,0 +1,85 @@
+# 阶段 C：移动检查、借用检查、drop 展开
+
+docs/ownership.md 的阶段 C。目标：所有权语义的程序（`NAVI_STD=lib/std2`）在 MIR 上做和 rustc 一样的检查——值被 move 之后不能再用、借用不能冲突、引用不能活得比它指向的值长——并把 drop 放到 MIR 里。代码生成（不靠 GC、drop 真正执行、panic 展开）是阶段 D 的事：阶段 C 结束时所有权语义的程序能被完整检查，`navi build` 在检查通过后报"代码生成在阶段 D"。
+
+做法照 rustc（MIR borrowck、NLL）。旧语义的程序完全不受影响：下面的改动都只在 `Crate.ownership` 时生效。
+
+## 1. MIR 的改动
+
+现在的 MIR 是给 GC 语言的：操作数只有 `Copy`，没有 drop、没有存储期结束、没有展开边。所有权语义的 MIR 要补上 rustc MIR 里的这些：
+
+- **`Operand::Move(place)`**：按值使用一个非 `Copy` 的 place（`Copy` 类型仍是 `Operand::Copy`）。是否 `Copy` 由类型检查的结果决定（求解 `T: Copy`）。
+- **`Term::Drop { place, target, unwind }`**：在作用域结束、被覆盖赋值之前 drop 一个可能持有值的 place。`Term::Call` 和 `Term::Drop` 加 `unwind: Option<usize>`（展开时去的清理块）；清理块只做 drop，阶段 D 生成代码。
+- **`Stmt::StorageDead(local)`**：局部变量和临时值的存储期结束（作用域末尾、语句末尾的临时值），借用检查据此报"活得不够长"。
+- **借用的种类**：`Rvalue::Ref` 的 `is_mut` 换成 `BorrowKind`：共享、可变、两段式可变（`v.push(v.len())` 这种自动取引用的方法调用，rustc 的 two-phase borrow）、浅借用（match 守卫里对被匹配值的保护，rustc 的 fake borrow）。
+- **临时值的生命期**按 Rust 2024：语句末尾 drop；`let x = &temp()` 延长到 `x` 的作用域；`if let`/`match` 的被匹配值里的临时值在分支结束时 drop（2024 的 `if let` 规则）。
+- **`defer`** 在新语义里不存在（spec：资源在 `Drop` 里释放），所以 `PushDefer`/`PopDefer` 不会出现。
+
+MIR 的构建（mir/build、expr、pat）按这些规则在所有权语义下生成；之后的各个优化和 GC 相关的 pass（escape、boxing、sroa……）不对所有权语义的函数运行（阶段 D 重新决定哪些保留）。
+
+## 2. 类型里的区域：从擦除的类型重新编号
+
+MIR 的类型是去掉区域的（阶段 B3）。借用检查像 rustc 一样**重新编号**：每个局部变量的类型里每个能放区域的位置（引用、结构体的区域实参、`dyn` 的对象生命周期）各给一个新的区域变量。别的区域来自：
+
+- **签名**：函数自己的签名（`FnSig.rsig`）里的区域是**全称区域**（参数、`'static`、省略生成的 `'1`……）；调用别的函数时把它的 `rsig` 里的区域参数换成新的区域变量，参数和实参、返回值和目标之间按子类型关系生成约束。
+- **字段、impl 头、关联类型**：用 B3 的带区域版本（`Field.rty`、`ImplInfo.rself_ty` 等）做投影和方法调用。
+- **用户写的标注**：`let x: &'static str = ...`、`as` 和 turbofish 里写的区域。类型检查目前不保留函数体里的区域，要加：函数体里的标注带区域地 lower 一次（没写的是新的区域变量），记在 `BodyInfo` 里。
+- **型变（variance）**：子类型关系要知道每个泛型参数是协变、逆变还是不变（`&'a mut T` 对 `T` 不变，`Cell<T>` 不变）。按 rustc 的做法从字段推出每个结构体和枚举的参数的型变（不动点），B 阶段没有做，这里补上。
+- **隐含约束**：函数参数的类型良构带来的约束（参数是 `&'a T` 就有 `T: 'a`），和 `Generics.outlives`（`'a: 'b`、`T: 'a`）一起是全称区域之间已知成立的关系。
+
+## 3. 移动检查
+
+照 rustc 的 MoveData：每个局部变量和它被 move 过的字段路径组成一棵树（`a`、`a.b`、`a.b.c`），在 MIR 上做"可能未初始化"的数据流。报：
+
+- 使用已 move 的值（"use of moved value: `x`"，附 move 发生的位置和"move 因为类型没有实现 Copy"），包括部分 move 后使用整体；
+- 使用可能未初始化的变量；给没有 `mut` 的变量赋第二次值；
+- 从借用里 move 出去（`*r`、`v[i]`、`&self` 的字段）；从 `Fn`/`FnMut` 闭包捕获的变量里 move 出去；
+- 对实现了 `Drop` 的类型做部分 move（rustc E0509）。
+
+## 4. 借用检查（NLL）
+
+照 rustc 的 NLL：
+
+1. **区域推断**：对 MIR 做一遍"带区域的类型检查"，得到区域之间的 outlives 约束（赋值的子类型关系、调用、重借用 `&mut *r` 要求新借用的区域被 `r` 的区域包含、投影和方法调用）。再加上**活跃性约束**：一个区域变量在它所在的变量活着的每个点都包含这个点。区域的值是 MIR 上点的集合加上全称区域，按约束图的强连通分量传播求出。
+2. **全称区域的检查**：推出来要求 `'a: 'b`、但签名没写也推不出来的，报"lifetime may not live long enough"（附哪个参数、哪个返回值）。
+3. **借用冲突**：每个借用（`Ref`）在它的区域包含的点上有效。对每个访问（读、写、move、存储期结束、drop）检查和这时有效的借用是否冲突：共享借用期间不能写和 move，可变借用期间不能读写；两段式借用到真正使用时才激活。报 rustc 的那一组："cannot borrow `x` as mutable because it is also borrowed as immutable"、"cannot assign to `x` because it is borrowed"、"cannot move out of `x` because it is borrowed"、"`x` does not live long enough"、"cannot return reference to local variable"，都附借用发生和后来使用的位置。
+4. **drop 检查（dropck）**：drop 一个实现了 `Drop` 的值时，它里面的区域必须还活着（没有 `#[may_dangle]`：比 rustc 保守，`Vec<&T>` 这种 std 的容器在阶段 E 用 std 内部的标注放宽）。
+
+## 5. 闭包
+
+- **捕获**（spec：Rust 2021）：按闭包体里怎么用每个路径决定捕获方式——只读的共享借用、修改的可变借用、move 走的按值；捕获的是用到的路径（`a.b`），不是整个变量；`move` 一律按值。B4 已经据此判断 `Fn`/`FnMut`/`FnOnce`，这里把捕获列表正式算出来，闭包的环境就是这些捕获。
+- **检查**：闭包体单独检查，被捕获的引用的区域对它是外部给的；闭包体需要的这些区域之间的关系（rustc 的 closure region requirements）传回创建它的函数，在那里检查。
+
+## 6. drop 展开
+
+- 每个可能持有值、类型需要 drop（自己实现了 `Drop`，或字段需要）的 place，在作用域结束、被覆盖、展开时 drop。
+- 只在一些路径上被 move 过的变量，用 **drop 标志**（一个局部的 bool）记它是否还持有值；完全 move 走的不 drop，部分 move 的只 drop 剩下的字段。
+- `Term::Drop` 在阶段 D 变成对类型的 drop 函数（先调用 `Drop::drop`，再逐个 drop 字段）的调用。
+
+## 7. 诊断
+
+rustc 的借用错误有好几个位置（借用在这里、在这里又用了）。`diag::Error` 加 `notes: Vec<(位置, 文字)>`，打印成错误下面缩进的 `note:` 行，语言服务器作为 `relatedInformation` 发出。测试的 `//~ ERROR` 只比对主消息；notes 用 `//~ NOTE` 标注（同 rustc 的 ui 测试）。
+
+## 8. 步骤
+
+| 步骤 | 内容 | 测试 |
+|---|---|---|
+| C1 | 诊断的 notes；MIR：`Move`、`Drop` 和 unwind 边、`StorageDead`、借用种类、临时值的生命期（2024）；所有权语义的 MIR 构建；`navi build`/`mir-dump` 对所有权语义的程序只检查 | tests/own/mir：MIR 的 dump 对比（move、drop、存储期的位置） |
+| C2 | 移动检查 | tests/own/borrowck/{ok,err}：move 相关的对错例子 |
+| C3 | 型变推导；用户标注带区域；重新编号；带区域的 MIR 类型检查；NLL 区域推断；全称区域检查 | 生命周期相关的对错例子（返回局部引用、`'a`/`'b` 不够长……） |
+| C4 | 借用冲突检查（含两段式借用、浅借用）；dropck | 借用冲突的对错例子 |
+| C5 | 闭包捕获（2021 按路径）、闭包的区域要求 | 闭包相关的对错例子 |
+| C6 | drop 展开（drop 标志、部分 move） | MIR dump 对比 |
+
+进度：
+
+- C1 已完成（2026-12-08）。`diag::Error.notes`（打印成下面缩进的 `note:` 行；语言服务器的 relatedInformation 等 C2 有了带 notes 的错误时接上）。MIR：`Operand::Move`、`Term::Drop`（`unwind` 先都是 None，C6 加清理块）、`Stmt::StorageDead`、`Rvalue::Ref` 的 `kind`（`BK_PLAIN`/`BK_TWO_PHASE`/`BK_FAKE`）。构建器的 drop 作用域（`Builder.drops`：函数、块、每条语句、if 的条件和 then、match 的每个分支、每轮循环），break/continue/return 和条件、模式失败的路径都离开经过的作用域；赋值先 drop 旧值；`let x = &temp()` 的临时值活到块结束；`&mut` 接收者是两段式借用。是否 move 看 `Info::is_copy`，是否放 drop 看 `Info::needs_drop`（drop 展开在 C6 按 move 再定）。`mir/own.navi`：前端里对所有权语义的程序构建并检查 MIR（`check_specs` 里，`navi mir-dump` 显示），要生成代码的入口报"代码生成在阶段 D"。tests/own/mir/scopes.navi 对比 MIR。
+- 留给 C2：带守卫的 match 分支现在在守卫之前就把值 move 进绑定，要照 rustc 在守卫里按引用绑定、守卫通过后再 move。match 守卫的浅借用（`BK_FAKE`）在 C4 加。
+
+对错例子参照 rustc 的 tests/ui/borrowck、tests/ui/nll 里常见的（每类挑有代表性的，改写成 navi 的写法），每一步结束时 verify 和 stress 都要过（旧语义不受影响）。
+
+## 9. 不做的
+
+- Polonius（rustc 也还没默认开）；NLL 拒绝而 Polonius 接受的那几种写法照样报错（同 rustc 现状）。
+- `#[may_dangle]` 给用户用：只给 std 内部（阶段 E）。
+- async 的借用检查（跨 `.await` 的借用）跟阶段 F 的协程变换一起做。

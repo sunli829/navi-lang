@@ -19,6 +19,7 @@ pub mod inline;
 pub mod int128;
 pub mod intrinsic;
 pub mod mono;
+pub mod own;
 pub mod pat;
 pub mod refprop;
 pub mod shims;
@@ -396,21 +397,32 @@ pub fn fn_op(r: &FnRef, ty: Option<&Type>) -> Operand {
 pub enum Operand {
     /// A copy of the value at a place.
     Copy(Place),
+    /// The value at a place, moved out of it (ownership semantics: a value
+    /// whose type is not Copy; docs/borrowck.md).
+    Move(Place),
     Const(&Const),
 }
 
 impl Operand {
-    pub fn is_copy(&self) -> bool {
+    /// Whether it reads a place (a copy or a move).
+    pub fn is_place(&self) -> bool {
         match self {
-            Operand::Copy(_) => true,
+            Operand::Copy(_) | Operand::Move(_) => true,
             Operand::Const(_) => false,
         }
     }
 
-    /// The place a copy reads.
+    pub fn is_move(&self) -> bool {
+        match self {
+            Operand::Move(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The place a copy or move reads.
     pub fn place(&self) -> &Place {
         match self {
-            Operand::Copy(p) => p,
+            Operand::Copy(p) | Operand::Move(p) => p,
             Operand::Const(_) => panic("mir: the place of a constant operand"),
         }
     }
@@ -419,7 +431,16 @@ impl Operand {
     pub fn constant(&self) -> &Const {
         match self {
             Operand::Const(c) => *c,
-            Operand::Copy(_) => panic("mir: the constant of a copy"),
+            _ => panic("mir: the constant of a copy"),
+        }
+    }
+
+    /// The same kind of operand reading p instead (a constant as it is).
+    pub fn with_place(&self, p: Place) -> Operand {
+        match self {
+            Operand::Move(_) => Operand::Move(p),
+            Operand::Copy(_) => Operand::Copy(p),
+            Operand::Const(c) => Operand::Const(*c),
         }
     }
 }
@@ -488,13 +509,28 @@ pub const AGG_ADT: AggKind = 1;
 pub const AGG_ARRAY: AggKind = 2;
 pub const AGG_CLOSURE: AggKind = 3;
 
+pub type BorrowKind = u8;
+/// & or &mut as written.
+pub const BK_PLAIN: BorrowKind = 0;
+/// A &mut taken for a method's receiver (v.push(v.len())): it starts
+/// when the call does (rustc's two-phase borrow).
+pub const BK_TWO_PHASE: BorrowKind = 1;
+/// A shared borrow that only keeps a match's scrutinee from changing in
+/// its guards (rustc's fake borrow); no code.
+pub const BK_FAKE: BorrowKind = 2;
+
 /// Computes a value.
 #[derive(Clone)]
 pub enum Rvalue {
     /// A plain operand.
     Use(Operand),
-    /// The address of a place (&, &mut and raw pointers).
-    Ref { is_mut: bool, place: Place },
+    /// The address of a place (&, &mut and raw pointers); kind: BK_*
+    /// (ownership semantics).
+    Ref {
+        is_mut: bool,
+        place: Place,
+        kind: BorrowKind,
+    },
     /// A primitive binary operation on operands of type ty; pos is the
     /// operator, for panics; checked: + - * (and unary -) panic on
     /// overflow (what the program wrote), else they cannot overflow (what
@@ -580,6 +616,9 @@ pub enum Stmt {
     PopDefer,
     /// Where a local starts a new life; removed by boxing.
     StorageLive(usize),
+    /// Where a local's life ends (ownership semantics: what is borrowed
+    /// from it must be dead by then).
+    StorageDead(usize),
 }
 
 /// Ends a basic block.
@@ -606,6 +645,14 @@ pub enum Term {
         dest: Place,
         target: i64,
         pos: Pos,
+    },
+    /// Drops the value at place if it holds one (ownership semantics:
+    /// docs/borrowck.md), then continues at target, or at unwind if the
+    /// drop panics.
+    Drop {
+        place: Place,
+        target: usize,
+        unwind: Option<usize>,
     },
     /// Panics with msg unless cond is true, else continues at target. A
     /// bounds check has the length and the index (the message names them).
@@ -694,7 +741,10 @@ pub fn place_string(p: &Place) -> String {
 }
 
 pub fn operand_string(o: &Operand) -> String {
-    if o.is_copy() {
+    if o.is_move() {
+        return `move ${place_string(o.place())}`.to_string();
+    }
+    if o.is_place() {
         return place_string(o.place());
     }
     let c = o.constant();
@@ -749,11 +799,20 @@ fn ops_string(ops: &Vec<Operand>) -> String {
 pub fn rv_string(rv: &Rvalue) -> String {
     match rv {
         Rvalue::Use(x) => operand_string(x),
-        Rvalue::Ref { is_mut, place } => {
+        Rvalue::Ref {
+            is_mut,
+            place,
+            kind,
+        } => {
+            let k = match *kind {
+                BK_TWO_PHASE => "two-phase ",
+                BK_FAKE => "fake ",
+                _ => "",
+            };
             if *is_mut {
-                `&mut ${place_string(place)}`.to_string()
+                `&${k}mut ${place_string(place)}`.to_string()
             } else {
-                `&${place_string(place)}`.to_string()
+                `&${k}${place_string(place)}`.to_string()
             }
         }
         Rvalue::Bin { op, x, y, .. } => {
@@ -800,7 +859,8 @@ pub fn stmt_string(s: &Stmt) -> String {
             `defer ${operand_string(fn_op)}(${ops_string(args)})`.to_string()
         }
         Stmt::PopDefer => "run defer".to_string(),
-        _ => "?".to_string(),
+        Stmt::StorageLive(l) => `live _${l}`.to_string(),
+        Stmt::StorageDead(l) => `dead _${l}`.to_string(),
     }
 }
 
@@ -842,6 +902,14 @@ pub fn term_string(t: &Term) -> String {
         } => {
             `assert ${operand_string(cond)} ${util::quote(msg.as_str())} -> bb${target}`.to_string()
         }
+        Term::Drop {
+            place,
+            target,
+            unwind,
+        } => match unwind {
+            Some(u) => `drop(${place_string(place)}) -> [bb${target}, unwind bb${u}]`.to_string(),
+            None => `drop(${place_string(place)}) -> bb${target}`.to_string(),
+        },
         Term::None => "<no terminator>".to_string(),
     }
 }
