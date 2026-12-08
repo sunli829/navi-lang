@@ -649,6 +649,12 @@ case "$r" in *"generated N = 9"*"9 0 gen 0.3.0 true") ;; *) p_fail "a build scri
 [ "$(GEN_EXTRA=5 pr gen run | tail -1)" = "9 5 gen 0.3.0 true" ] || p_fail "a build script's variable changed"
 case "$(GEN_FAIL=1 pr gen run)" in *"build.navi failed"*"asked to fail"*) ;; *) p_fail "a build script failing: $(GEN_FAIL=1 pr gen run)" ;; esac
 pr gen test > /dev/null || p_fail "navi test with a build script: $(pr gen test)"
+# The same package elsewhere uses the library compiled for the first (the
+# key, the export data and the symbols name the output $OUT_DIR/..., not
+# where it is).
+mkdir -p "$pj/elsewhere" && cp -R tests/packages/gen tests/packages/genhelp "$pj/elsewhere/"
+r=$(pr elsewhere/gen run)
+[ "$(echo "$r" | tail -1)" = "7 0 gen 0.3.0 true" ] || p_fail "a build script's package elsewhere: $r"
 # #[path] to a module outside src/ (tests/packages/pathmod), which
 # declares one beside it: a change to either is seen (the library's cache
 # key hashes them).
