@@ -186,6 +186,26 @@ impl Checker {
             }
             b += 1;
         }
+        // A borrow of a local that must outlive the function (its region
+        // holds a universal region's end: 'static's, a caller's) where no
+        // path ends the local before returning (a call that diverges,
+        // panic(s.as_str())): the local ends on the way out by unwinding
+        // too (rustc: its drop in the cleanup block).
+        let mut i = 0;
+        while i < self.nb {
+            let bw = &self.r.borrows[i];
+            if reach[bw.block]
+                && !self.reported_borrow.contains_key(&i)
+                && !self.reported.contains_key(&bw.place.local)
+                && !through_deref(&bw.place)
+                && self.escapes(bw.region)
+            {
+                self.reported_borrow.insert(i, true);
+                self.reported.insert(bw.place.local, true);
+                self.report_escape(i);
+            }
+            i += 1;
+        }
     }
 
     // A borrow whose region does not hold point p ends there (and stays
@@ -413,7 +433,6 @@ impl Checker {
         self.reported_borrow.insert(bi, true);
         self.reported.insert(place.local, true);
         let b = &self.r.borrows[bi];
-        let bname = self.describe(&b.place);
         let name = self.describe(place);
         let bkind = if b.is_mut { "mutable" } else { "immutable" };
         let mut notes: Vec<(Pos, String)> = Vec::new();
@@ -439,13 +458,7 @@ impl Checker {
                 // A local ending while borrowed: by the function returning,
                 // with its borrow in the result, or in a scope.
                 if self.escapes(b.region) {
-                    let msg = if b.place.proj.len() == 0 {
-                        `cannot return reference to local variable ${bname}`.to_string()
-                    } else {
-                        `cannot return value referencing local variable ${self.describe(&local_place(b.place.local))}`
-                            .to_string()
-                    };
-                    self.errs.errorf(self.f.file, b.pos, msg);
+                    self.report_escape(bi);
                     return;
                 } else {
                     notes.clear();
@@ -474,6 +487,103 @@ impl Checker {
         self.errs.errorf_notes(self.f.file, pos, msg, notes);
     }
 
+    // Borrow bi of a local must outlive the function: returned (rustc's
+    // E0515), or required by what it was passed to ('static, a caller's
+    // region: E0597).
+    fn report_escape(&mut self, bi: usize) {
+        let b = &self.r.borrows[bi];
+        let n = self.describe(&local_place(b.place.local));
+        if self.flows_to_return(bi) {
+            let msg = if b.place.proj.len() == 0 {
+                `cannot return reference to local variable ${n}`.to_string()
+            } else {
+                `cannot return value referencing local variable ${n}`.to_string()
+            };
+            self.errs.errorf(self.f.file, b.pos, msg);
+            return;
+        }
+        let mut notes: Vec<(Pos, String)> = Vec::new();
+        notes.push((
+            b.pos,
+            "borrowed value does not live long enough".to_string(),
+        ));
+        if self.r.holds(b.region, self.r.npoints) {
+            notes.push((
+                b.pos,
+                `argument requires that ${n} is borrowed for 'static`.to_string(),
+            ));
+        }
+        self.errs.errorf_notes(
+            self.f.file,
+            b.pos,
+            `${n} does not live long enough`.to_string(),
+            notes,
+        );
+    }
+
+    // Whether borrow bi's reference flows into the result: the result is
+    // assigned from a local holding it (the result's own regions are
+    // universal ones, not variables).
+    fn flows_to_return(&self, bi: usize) -> bool {
+        let r = self.r;
+        let flow = self.flow_of(bi);
+        let mut locals: Vec<bool> = Vec::new();
+        for t in r.ltypes.iter() {
+            let mut rs: Vec<usize> = Vec::new();
+            vars_in(*t, &mut rs);
+            let mut hit = false;
+            for x in rs.iter() {
+                if *x < flow.len() && flow[*x] {
+                    hit = true;
+                }
+            }
+            locals.push(hit);
+        }
+        let b = &r.borrows[bi];
+        for blk in self.f.blocks.iter() {
+            for st in blk.stmts.iter() {
+                if let Stmt::Assign { place, rv } = st {
+                    if place.local != 0 {
+                        continue;
+                    }
+                    if reads_any(rv, &locals) {
+                        return true;
+                    }
+                    if let Rvalue::Ref { place: bp, .. } = rv {
+                        if bp.local == b.place.local {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // The variables borrow bi's region outlives (its reference was put in
+    // them), but universal ones.
+    fn flow_of(&self, bi: usize) -> Vec<bool> {
+        let r = self.r;
+        let mut flow: Vec<bool> = Vec::new();
+        let mut v = 0;
+        while v < r.nvars {
+            flow.push(false);
+            v += 1;
+        }
+        flow[r.borrows[bi].region] = true;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (a, b, _) in r.constraints.iter() {
+                if flow[*a] && !flow[*b] && *b >= r.nuniv {
+                    flow[*b] = true;
+                    changed = true;
+                }
+            }
+        }
+        flow
+    }
+
     // Whether region r holds a universal region's end (the borrow flows
     // out of the function).
     fn escapes(&self, r: usize) -> bool {
@@ -492,25 +602,7 @@ impl Checker {
     // into.
     fn later_use(&self, bi: usize, p: usize) -> Option<Pos> {
         let r = self.r;
-        // The variables the borrow's region outlives (its reference was
-        // put in them).
-        let mut flow: Vec<bool> = Vec::new();
-        let mut v = 0;
-        while v < r.nvars {
-            flow.push(false);
-            v += 1;
-        }
-        flow[r.borrows[bi].region] = true;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (a, b, _) in r.constraints.iter() {
-                if flow[*a] && !flow[*b] && *b >= r.nuniv {
-                    flow[*b] = true;
-                    changed = true;
-                }
-            }
-        }
+        let flow = self.flow_of(bi);
         let mut locals: Vec<bool> = Vec::new();
         for t in r.ltypes.iter() {
             let mut rs: Vec<usize> = Vec::new();
