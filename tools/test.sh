@@ -300,6 +300,13 @@ for f in tests/own/run/*.navi; do
 		echo "FAIL $f (exit status $st)"; head -20 "$tmp/own.out"; fail=1
 	elif cmp -s "$tmp/own.out" "${f%.navi}.out"; then echo "ok   $f"; else echo "FAIL $f"; diff "${f%.navi}.out" "$tmp/own.out" | head -20; fail=1; fi
 done
+# tests/own/abort: [profile] panic = "abort": the message, then the process
+# ends abnormally (SIGABRT; not 101).
+st=0
+(cd tests/own/abort && "$navi" run > "$tmp/abort.out" 2>&1) || st=$?
+if [ "$st" = 0 ] || [ "$st" = 101 ]; then
+	echo "FAIL tests/own/abort (exit status $st)"; fail=1
+elif grep -v '^navi: ' "$tmp/abort.out" | cmp -s - tests/own/abort/want.out; then echo "ok   tests/own/abort"; else echo "FAIL tests/own/abort"; diff tests/own/abort/want.out "$tmp/abort.out" | head; fail=1; fi
 if [ -n "$old_std" ]; then NAVI_STD=$old_std; else unset NAVI_STD; fi
 # Dependencies (see compiler/src/deps.navi): app needs foo (a path, as f)
 # and bar v1.0.0 (git); foo needs util (a path) and bar v1.1.0, so both
