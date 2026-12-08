@@ -34,3 +34,7 @@ D 留下的、std 离不开的：
 ## 4. 不在 E 里
 
 异步（F）、http/tls/json/regex/log/cli 等（G）、编译器自身的移植（H）。
+
+## 进度
+
+- E1 已完成（2026-12-08），线程局部变量挪到 E5 和线程一起做。模板字符串是 `fmt::Arguments<'a>`（`mir/closure.navi` 的 `own_template`：洞的值求值到语句级临时值，`Piece::Arg` 存它的指针和 `fmt::rt::arg_<trait>::<T>`）；std2 的 fmt 改成 Rust 的形状（`Write`、`Formatter<'a>` 带宽度精度对齐、`pad`/`pad_integral`、各格式化 trait、`debug_*`）。`dyn Fn`/`dyn FnMut` 经 vtable 调用（std2 的 `Fn::call`/`FnMut::call_mut`，实参打包成元组，闭包的 shim 拆开），`Box<dyn Fn>` 经自动解引用调用；trait 方法只在 Self 的关联类型里提到 Self 时可以经 dyn 调用；vtable 解析方法时带上 trait 的实参。`*b` 按值从 `Box` 里 move 出值（`boxed::into_inner`）。可能 panic 的语句（溢出检查、除法）单独结尾一块，也有着陆点；drop 胶水有着陆点（结构体和元组：`Drop::drop` 或字段的胶水 panic 时剩下的字段照样 drop）。`main` 可以返回 `Result`（`process::Termination`、`ExitCode`；入口调 `rt::lang_start::<T>(main)`）。NLL 允许 `&mut (dyn T + 'a)` 缩短对象生存期。修了：所有权语义的 vtable 前留一个字（merge 把 dyn 槽后面那个字也算作槽，后一个 vtable 的 drop 胶水被当成方法丢掉）。还没做：函数项的值是零大小的。
