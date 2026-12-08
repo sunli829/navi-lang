@@ -55,6 +55,7 @@ FILES = [
     ("atomic.navi", "lib/std/src/sync/atomic.navi", False),
     ("num.navi", "lib/std2/src/num.navi", True),
     ("ext.navi", "lib/std2/src/num/ext.navi", True),
+    ("atomic_own.navi", "lib/std2/src/sync/atomic.navi", True),
 ]
 
 SIGNED = ["i8", "i16", "i32", "i64", "isize"]
@@ -230,7 +231,7 @@ def render(name, own=False):
         out.pop()
     text = "\n".join(out)
     # (atomic.navi's docs are in its template.)
-    return (text if name == "atomic.navi" else numdocs.document(text)) + "\n"
+    return (text if name.startswith("atomic") else numdocs.document(text)) + "\n"
 
 
 def main():
