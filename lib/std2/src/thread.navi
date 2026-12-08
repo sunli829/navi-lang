@@ -1,0 +1,446 @@
+//! OS threads, as Rust's std::thread: spawn (or a Builder's), a
+//! JoinHandle's join (Err with the payload of a panic that ended the
+//! thread), scoped threads, the current Thread, park and unpark, sleep.
+
+use crate::{
+    any::Any,
+    boxed::Box,
+    cell::UnsafeCell,
+    fmt, intrinsics, io,
+    marker::{PhantomData, Send, Sync},
+    mem,
+    num::NonZeroUsize,
+    ops::FnOnce,
+    option::Option::{self, None, Some},
+    panicking,
+    string::String,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        futex::Parker,
+    },
+    time::Duration,
+};
+
+mod local;
+
+pub use self::local::{AccessError, LocalKey};
+
+/// A thread's result: its value, or the payload of the panic that ended
+/// it.
+pub type Result<T> = crate::result::Result<T, Box<dyn Any + Send + 'static>>;
+
+/// A thread's unique id (never reused).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ThreadId(u64);
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+impl ThreadId {
+    fn new() -> ThreadId {
+        ThreadId(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn as_u64(&self) -> u64 {
+        self.0
+    }
+}
+
+struct Inner {
+    name: Option<String>,
+    id: ThreadId,
+    parker: Parker,
+}
+
+/// A handle to a thread (current, or a JoinHandle's thread).
+#[derive(Clone)]
+pub struct Thread {
+    inner: Arc<Inner>,
+}
+
+impl Thread {
+    fn new(name: Option<String>) -> Thread {
+        Thread {
+            inner: Arc::new(Inner {
+                name,
+                id: ThreadId::new(),
+                parker: Parker::new(),
+            }),
+        }
+    }
+
+    /// Its id.
+    pub fn id(&self) -> ThreadId {
+        self.inner.id
+    }
+
+    /// Its name, if it has one (the main thread's is "main").
+    pub fn name(&self) -> Option<&str> {
+        match &self.inner.name {
+            Some(n) => Some(n.as_str()),
+            None => None,
+        }
+    }
+
+    /// Makes its park return (or its next one at once).
+    pub fn unpark(&self) {
+        self.inner.parker.unpark();
+    }
+}
+
+impl fmt::Debug for Thread {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Thread")
+            .field("id", &self.id())
+            .field("name", &self.name())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The calling thread.
+pub fn current() -> Thread {
+    let l = panicking::local();
+    if let Some(t) = &l.thread {
+        return t.clone();
+    }
+    // (The main thread's, made on first use: its entry's frame is where
+    // unwinding stops.)
+    let main = l.top == unsafe { *(intrinsics::data_stack_top() as *const usize) };
+    let t = Thread::new(if main {
+        Some(String::from("main"))
+    } else {
+        None
+    });
+    l.thread = Some(t.clone());
+    t
+}
+
+/// Blocks until the thread's unpark (at once if one came already; it may
+/// return for no reason: callers check what they wait for).
+pub fn park() {
+    current().inner.parker.park(None);
+}
+
+/// park, for at most dur.
+pub fn park_timeout(dur: Duration) {
+    current().inner.parker.park(Some(dur));
+}
+
+/// Sleeps for at least dur.
+pub fn sleep(dur: Duration) {
+    crate::sys::sleep(dur);
+}
+
+/// Lets other threads run.
+pub fn yield_now() {
+    crate::sys::thread_yield();
+}
+
+/// Whether the thread is unwinding from a panic.
+pub fn panicking() -> bool {
+    panicking::panicking()
+}
+
+/// How many threads can run at once (the CPUs the program may use).
+pub fn available_parallelism() -> io::Result<NonZeroUsize> {
+    match NonZeroUsize::new(crate::sys::available_parallelism()) {
+        Some(n) => crate::result::Result::Ok(n),
+        None => crate::result::Result::Err(io::Error::from(io::ErrorKind::Unsupported)),
+    }
+}
+
+// A thread's result, which its JoinHandle takes; for a scoped thread, its
+// scope's count.
+struct Packet<T> {
+    result: UnsafeCell<Option<Result<T>>>,
+    scope: Option<Arc<ScopeData>>,
+}
+
+unsafe impl<T: Send> Sync for Packet<T> {}
+
+impl<T> crate::ops::Drop for Packet<T> {
+    fn drop(&mut self) {
+        // (A scoped thread's: done; one that panicked unjoined fails the
+        // scope.)
+        let unhandled = match unsafe { &*self.result.get() } {
+            Some(crate::result::Result::Err(_)) => true,
+            _ => false,
+        };
+        // (The result dropped here, before the scope hears.)
+        unsafe { *self.result.get() = None };
+        if let Some(s) = &self.scope {
+            s.decrement(unhandled);
+        }
+    }
+}
+
+/// An owned permission to join a thread (and take its result); dropped,
+/// the thread is detached.
+pub struct JoinHandle<T> {
+    native: usize,
+    thread: Thread,
+    packet: Arc<Packet<T>>,
+}
+
+unsafe impl<T> Send for JoinHandle<T> {}
+
+unsafe impl<T> Sync for JoinHandle<T> {}
+
+impl<T> JoinHandle<T> {
+    /// Waits for the thread to end: its result.
+    pub fn join(self) -> Result<T> {
+        let h = mem::ManuallyDrop::new(self);
+        crate::sys::thread_join(h.native);
+        let packet = unsafe { crate::ptr::read(&h.packet) };
+        let _thread = unsafe { crate::ptr::read(&h.thread) };
+        let r = unsafe { (*packet.result.get()).take() };
+        match r {
+            Some(x) => x,
+            None => crate::panic::panic("the thread left no result"),
+        }
+    }
+
+    /// Its thread.
+    pub fn thread(&self) -> &Thread {
+        &self.thread
+    }
+
+    /// Whether the thread has ended.
+    pub fn is_finished(&self) -> bool {
+        Arc::strong_count(&self.packet) == 1
+    }
+}
+
+impl<T> crate::ops::Drop for JoinHandle<T> {
+    fn drop(&mut self) {
+        crate::sys::thread_detach(self.native);
+    }
+}
+
+impl<T> fmt::Debug for JoinHandle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JoinHandle { .. }")
+    }
+}
+
+/// A thread's settings: its name and stack size.
+#[derive(Debug)]
+pub struct Builder {
+    name: Option<String>,
+    stack_size: Option<usize>,
+}
+
+impl Builder {
+    pub fn new() -> Builder {
+        Builder {
+            name: None,
+            stack_size: None,
+        }
+    }
+
+    /// The thread's name (in its panics' messages).
+    pub fn name(self, name: String) -> Builder {
+        Builder {
+            name: Some(name),
+            stack_size: self.stack_size,
+        }
+    }
+
+    /// The thread's stack size in bytes (2 MiB by default, as Rust's).
+    pub fn stack_size(self, size: usize) -> Builder {
+        Builder {
+            name: self.name,
+            stack_size: Some(size),
+        }
+    }
+
+    /// Starts a thread running f.
+    pub fn spawn<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(
+        self,
+        f: F,
+    ) -> io::Result<JoinHandle<T>> {
+        unsafe { self.spawn_unchecked(f) }
+    }
+
+    /// spawn without 'static: what f borrows must outlive the thread.
+    pub unsafe fn spawn_unchecked<F: FnOnce() -> T + Send, T: Send>(
+        self,
+        f: F,
+    ) -> io::Result<JoinHandle<T>> {
+        self.spawn_in(f, None)
+    }
+
+    fn spawn_in<F: FnOnce() -> T + Send, T: Send>(
+        self,
+        f: F,
+        scope: Option<Arc<ScopeData>>,
+    ) -> io::Result<JoinHandle<T>> {
+        let Builder { name, stack_size } = self;
+        let thread = Thread::new(name);
+        let packet = Arc::new(Packet {
+            result: UnsafeCell::new(None),
+            scope,
+        });
+        if let Some(s) = &packet.scope {
+            s.increment();
+        }
+        let start = Box::new(Start {
+            run: run::<F, T>,
+            f: mem::ManuallyDrop::new(f),
+            thread: thread.clone(),
+            packet: packet.clone(),
+        });
+        let arg = Box::into_raw(start) as *mut u8;
+        let stack = match stack_size {
+            Some(s) => s,
+            None => 2 * 1024 * 1024,
+        };
+        match crate::sys::thread_create(stack, thread_start, arg) {
+            crate::result::Result::Ok(native) => crate::result::Result::Ok(JoinHandle {
+                native,
+                thread,
+                packet,
+            }),
+            crate::result::Result::Err(_) => {
+                // (Not started: what it was given is dropped here.)
+                let s = unsafe { Box::from_raw(arg as *mut Start<F, T>) };
+                let Start { f, .. } = *s;
+                drop(mem::ManuallyDrop::into_inner(f));
+                crate::result::Result::Err(io::Error::last_os_error())
+            }
+        }
+    }
+}
+
+// What a new thread gets: its body's entry (run::<F, T>, which knows the
+// rest's types), the closure, its Thread and Packet.
+struct Start<F, T> {
+    run: fn(*mut u8),
+    f: mem::ManuallyDrop<F>,
+    thread: Thread,
+    packet: Arc<Packet<T>>,
+}
+
+// The OS thread's start routine: its Local (unwinding stops at this
+// frame), then the body.
+extern "C" fn thread_start(arg: *mut u8) -> *mut u8 {
+    let l = panicking::local();
+    l.top = intrinsics::frame_address();
+    let run = unsafe { (*(arg as *mut Start<(), ()>)).run };
+    unsafe { run(arg) };
+    panicking::free_local();
+    0usize as *mut u8
+}
+
+// The body: f called under catch_unwind, its result in the packet.
+unsafe fn run<F: FnOnce() -> T, T>(arg: *mut u8) {
+    let s = Box::from_raw(arg as *mut Start<F, T>);
+    let Start {
+        f, thread, packet, ..
+    } = *s;
+    panicking::local().thread = Some(thread);
+    let f = mem::ManuallyDrop::into_inner(f);
+    let r = crate::panic::catch_unwind(crate::panic::AssertUnwindSafe(f));
+    *packet.result.get() = Some(r);
+    drop(packet);
+}
+
+/// Starts a thread running f: its JoinHandle (panics if the OS cannot).
+pub fn spawn<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(f: F) -> JoinHandle<T> {
+    match Builder::new().spawn(f) {
+        crate::result::Result::Ok(h) => h,
+        crate::result::Result::Err(e) => crate::panic::panic(`failed to spawn thread: ${e:?}`),
+    }
+}
+
+// A scope's state: its running threads, whether one panicked unjoined,
+// the thread to wake when the last ends.
+struct ScopeData {
+    running: AtomicUsize,
+    panicked: AtomicBool,
+    main: Thread,
+}
+
+impl ScopeData {
+    fn increment(&self) {
+        self.running.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn decrement(&self, panicked: bool) {
+        if panicked {
+            self.panicked.store(true, Ordering::Relaxed);
+        }
+        if self.running.fetch_sub(1, Ordering::Release) == 1 {
+            self.main.unpark();
+        }
+    }
+}
+
+/// A scope its threads borrow from (scope's closure's argument).
+pub struct Scope<'scope, 'env: 'scope> {
+    data: Arc<ScopeData>,
+    _scope: PhantomData<&'scope mut &'scope ()>,
+    _env: PhantomData<&'env mut &'env ()>,
+}
+
+/// A scoped thread's JoinHandle.
+pub struct ScopedJoinHandle<'scope, T> {
+    inner: JoinHandle<T>,
+    _scope: PhantomData<&'scope ()>,
+}
+
+impl<'scope, 'env> Scope<'scope, 'env> {
+    /// Starts a thread running f, which may borrow what outlives the scope.
+    pub fn spawn<F: FnOnce() -> T + Send + 'scope, T: Send + 'scope>(
+        &'scope self,
+        f: F,
+    ) -> ScopedJoinHandle<'scope, T> {
+        match Builder::new().spawn_in(f, Some(self.data.clone())) {
+            crate::result::Result::Ok(h) => ScopedJoinHandle {
+                inner: h,
+                _scope: PhantomData,
+            },
+            crate::result::Result::Err(e) => crate::panic::panic(`failed to spawn thread: ${e:?}`),
+        }
+    }
+}
+
+impl<'scope, T> ScopedJoinHandle<'scope, T> {
+    /// Waits for the thread to end: its result.
+    pub fn join(self) -> Result<T> {
+        self.inner.join()
+    }
+
+    pub fn thread(&self) -> &Thread {
+        self.inner.thread()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.inner.is_finished()
+    }
+}
+
+/// Runs f with a Scope, whose threads it may start; returns when they all
+/// have ended (panics if one panicked and was not joined).
+pub fn scope<'env, F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T, T>(f: F) -> T {
+    let s = Scope {
+        data: Arc::new(ScopeData {
+            running: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+            main: current(),
+        }),
+        _scope: PhantomData,
+        _env: PhantomData,
+    };
+    let r = crate::panic::catch_unwind(crate::panic::AssertUnwindSafe(|| f(&s)));
+    while s.data.running.load(Ordering::Acquire) != 0 {
+        park();
+    }
+    match r {
+        crate::result::Result::Err(e) => crate::panic::resume_unwind(e),
+        crate::result::Result::Ok(_) if s.data.panicked.load(Ordering::Relaxed) => {
+            crate::panic::panic("a scoped thread panicked")
+        }
+        crate::result::Result::Ok(x) => x,
+    }
+}

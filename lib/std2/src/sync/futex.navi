@@ -1,0 +1,289 @@
+//! The locks under std's (Rust's sys::sync futex forms): a mutex, a
+//! condition variable, a reader-writer lock and a thread parker, each one
+//! or two u32s the threads wait on with sys::futex_wait.
+
+use crate::{
+    option::Option::{self, None, Some},
+    sync::atomic::{AtomicU32, Ordering},
+    sys::{futex_wait, futex_wake, futex_wake_all},
+    time::Duration,
+};
+
+/// 0 unlocked, 1 locked, 2 locked with waiters.
+pub(crate) struct RawMutex {
+    state: AtomicU32,
+}
+
+impl RawMutex {
+    pub(crate) const fn new() -> RawMutex {
+        RawMutex {
+            state: AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn try_lock(&self) -> bool {
+        self.state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub(crate) fn lock(&self) {
+        if !self.try_lock() {
+            self.lock_contended();
+        }
+    }
+
+    fn lock_contended(&self) {
+        let mut s = self.spin();
+        if s == 0 {
+            match self
+                .state
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            {
+                crate::result::Result::Ok(_) => return,
+                crate::result::Result::Err(x) => s = x,
+            }
+        }
+        loop {
+            // (Marked contended: the unlock wakes someone.)
+            if s != 2 && self.state.swap(2, Ordering::Acquire) == 0 {
+                return;
+            }
+            futex_wait(&self.state, 2, None);
+            s = self.spin();
+        }
+    }
+
+    // A short spin while it is locked without waiters.
+    fn spin(&self) -> u32 {
+        let mut n = 100;
+        loop {
+            let s = self.state.load(Ordering::Relaxed);
+            if s != 1 || n == 0 {
+                return s;
+            }
+            n -= 1;
+        }
+    }
+
+    pub(crate) fn unlock(&self) {
+        if self.state.swap(0, Ordering::Release) == 2 {
+            futex_wake(&self.state);
+        }
+    }
+}
+
+/// A counter waiters wait on: each notification changes it.
+pub(crate) struct RawCondvar {
+    futex: AtomicU32,
+}
+
+impl RawCondvar {
+    pub(crate) const fn new() -> RawCondvar {
+        RawCondvar {
+            futex: AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn notify_one(&self) {
+        self.futex.fetch_add(1, Ordering::Relaxed);
+        futex_wake(&self.futex);
+    }
+
+    pub(crate) fn notify_all(&self) {
+        self.futex.fetch_add(1, Ordering::Relaxed);
+        futex_wake_all(&self.futex);
+    }
+
+    /// Unlocks m, waits for a notification (or timeout), locks m again:
+    /// false if the timeout passed.
+    pub(crate) fn wait(&self, m: &RawMutex, timeout: Option<Duration>) -> bool {
+        let v = self.futex.load(Ordering::Relaxed);
+        m.unlock();
+        let r = futex_wait(&self.futex, v, timeout);
+        m.lock();
+        r
+    }
+}
+
+// RawRwLock's state: the readers (MASK; MASK itself: write locked), and
+// whether readers or writers wait.
+const MASK: u32 = (1 << 30) - 1;
+const WRITE_LOCKED: u32 = MASK;
+const MAX_READERS: u32 = MASK - 1;
+const READERS_WAITING: u32 = 1 << 30;
+const WRITERS_WAITING: u32 = 1 << 31;
+
+/// Readers or one writer; a waiting writer goes before new readers.
+pub(crate) struct RawRwLock {
+    state: AtomicU32,
+    // Changed when a writer may go on (what waiting writers wait on).
+    writer_notify: AtomicU32,
+}
+
+impl RawRwLock {
+    pub(crate) const fn new() -> RawRwLock {
+        RawRwLock {
+            state: AtomicU32::new(0),
+            writer_notify: AtomicU32::new(0),
+        }
+    }
+
+    fn readable(s: u32) -> bool {
+        s & MASK < MAX_READERS && s & WRITERS_WAITING == 0
+    }
+
+    pub(crate) fn try_read(&self) -> bool {
+        let mut s = self.state.load(Ordering::Relaxed);
+        while RawRwLock::readable(s) {
+            match self
+                .state
+                .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+            {
+                crate::result::Result::Ok(_) => return true,
+                crate::result::Result::Err(x) => s = x,
+            }
+        }
+        false
+    }
+
+    pub(crate) fn read(&self) {
+        loop {
+            let s = self.state.load(Ordering::Relaxed);
+            if RawRwLock::readable(s) {
+                if self
+                    .state
+                    .compare_exchange(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return;
+                }
+                continue;
+            }
+            if s & READERS_WAITING == 0 {
+                if self
+                    .state
+                    .compare_exchange(s, s | READERS_WAITING, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+            futex_wait(&self.state, s | READERS_WAITING, None);
+        }
+    }
+
+    pub(crate) fn read_unlock(&self) {
+        let s = self.state.fetch_sub(1, Ordering::Release) - 1;
+        if s & MASK == 0 && s & WRITERS_WAITING != 0 {
+            self.writer_notify.fetch_add(1, Ordering::Release);
+            futex_wake(&self.writer_notify);
+        }
+    }
+
+    pub(crate) fn try_write(&self) -> bool {
+        let mut s = self.state.load(Ordering::Relaxed);
+        while s & MASK == 0 {
+            match self.state.compare_exchange_weak(
+                s,
+                s | WRITE_LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                crate::result::Result::Ok(_) => return true,
+                crate::result::Result::Err(x) => s = x,
+            }
+        }
+        false
+    }
+
+    pub(crate) fn write(&self) {
+        loop {
+            let s = self.state.load(Ordering::Relaxed);
+            if s & MASK == 0 {
+                if self
+                    .state
+                    .compare_exchange(s, s | WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return;
+                }
+                continue;
+            }
+            if s & WRITERS_WAITING == 0 {
+                if self
+                    .state
+                    .compare_exchange(s, s | WRITERS_WAITING, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+            let seq = self.writer_notify.load(Ordering::Acquire);
+            let s2 = self.state.load(Ordering::Relaxed);
+            if s2 & MASK != 0 && s2 & WRITERS_WAITING != 0 {
+                futex_wait(&self.writer_notify, seq, None);
+            }
+        }
+    }
+
+    pub(crate) fn write_unlock(&self) {
+        // (The waiting bits cleared: the woken set them again if they
+        // still wait.)
+        let s = self.state.swap(0, Ordering::Release);
+        if s & WRITERS_WAITING != 0 {
+            self.writer_notify.fetch_add(1, Ordering::Release);
+            futex_wake(&self.writer_notify);
+        }
+        if s & READERS_WAITING != 0 {
+            futex_wake_all(&self.state);
+        }
+    }
+}
+
+// Parker's state.
+const EMPTY: u32 = 0;
+const NOTIFIED: u32 = 1;
+const PARKED: u32 = 0xffffffff;
+
+/// A thread's park and unpark: unpark before park makes it return at once.
+pub(crate) struct Parker {
+    state: AtomicU32,
+}
+
+impl Parker {
+    pub(crate) const fn new() -> Parker {
+        Parker {
+            state: AtomicU32::new(EMPTY),
+        }
+    }
+
+    pub(crate) fn park(&self, timeout: Option<Duration>) {
+        // NOTIFIED to EMPTY: the notification taken; EMPTY to PARKED.
+        if self.state.fetch_sub(1, Ordering::Acquire) == NOTIFIED {
+            return;
+        }
+        loop {
+            let in_time = futex_wait(&self.state, PARKED, timeout);
+            if self
+                .state
+                .compare_exchange(NOTIFIED, EMPTY, Ordering::Acquire, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+            if !in_time || timeout.is_some() {
+                // (Timed out, or a timed park woken for no reason: as
+                // Rust's, it returns.)
+                self.state.swap(EMPTY, Ordering::Acquire);
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn unpark(&self) {
+        if self.state.swap(NOTIFIED, Ordering::Release) == PARKED {
+            futex_wake(&self.state);
+        }
+    }
+}

@@ -1,0 +1,182 @@
+//! Thread-local values, as Rust's LocalKey: `#[thread_local] static NAME:
+//! T = init;` is a LocalKey<T> (the compiler makes init a function); each
+//! thread's value is made on its first use and dropped at its end. Each
+//! key has an OS thread-local slot of its own (sys::TlsKey: made on first
+//! use), holding the thread's value on the heap.
+
+use crate::{
+    boxed::Box,
+    cell::{Cell, RefCell},
+    fmt,
+    mem::ManuallyDrop,
+    ops::FnOnce,
+    result::Result::{self, Err, Ok},
+    sys::TlsKey,
+};
+
+/// A thread-local value's key (what `#[thread_local] static` makes).
+pub struct LocalKey<T: 'static> {
+    key: TlsKey,
+    init: fn() -> T,
+}
+
+unsafe impl<T: 'static> crate::marker::Sync for LocalKey<T> {}
+
+/// LocalKey::try_with's error: the value was dropped already (the thread
+/// is ending).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccessError;
+
+impl fmt::Display for AccessError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("already destroyed")
+    }
+}
+
+impl crate::error::Error for AccessError {}
+
+// A thread's value: how to drop it (first: local_dtor reads it), its key
+// (marked while it is dropped), the value.
+#[repr(C)]
+struct Slot<T: 'static> {
+    drop: fn(*mut u8),
+    key: &'static TlsKey,
+    value: ManuallyDrop<T>,
+}
+
+// The slot's value while it is being dropped, and after.
+const DESTROYED: usize = 1;
+
+// The OS's call at a thread's end with its slot (or DESTROYED).
+extern "C" fn local_dtor(p: *mut u8) {
+    if p as usize <= DESTROYED {
+        return;
+    }
+    unsafe {
+        let d = *(p as *const fn(*mut u8));
+        d(p);
+    }
+}
+
+unsafe fn drop_slot<T: 'static>(p: *mut u8) {
+    let s = p as *mut Slot<T>;
+    (*s).key.set(DESTROYED as *mut u8);
+    let mut b = Box::from_raw(s);
+    ManuallyDrop::drop(&mut b.value);
+}
+
+impl<T: 'static> LocalKey<T> {
+    #[doc(hidden)]
+    pub const fn new(init: fn() -> T) -> LocalKey<T> {
+        LocalKey {
+            key: TlsKey::new_dtor(local_dtor),
+            init,
+        }
+    }
+
+    /// Calls f with the thread's value (made first if it is not yet);
+    /// panics if it was dropped already.
+    #[track_caller]
+    pub fn with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> R {
+        match self.try_with(f) {
+            Ok(r) => r,
+            Err(_) => crate::panicking::panic_str(
+                "cannot access a Thread Local Storage value during or after destruction",
+                crate::panic::Location::caller(),
+            ),
+        }
+    }
+
+    /// with, or Err if the value was dropped already.
+    pub fn try_with<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> Result<R, AccessError> {
+        let mut p = self.key.get();
+        if p as usize == DESTROYED {
+            return Err(AccessError);
+        }
+        if p.is_null() {
+            let v = (self.init)();
+            // (init may have used this key: its value is kept.)
+            let q = self.key.get();
+            if q.is_null() {
+                let s = Box::new(Slot {
+                    drop: drop_slot::<T>,
+                    key: &self.key,
+                    value: ManuallyDrop::new(v),
+                });
+                p = Box::into_raw(s) as *mut u8;
+                self.key.set(p);
+            } else {
+                drop(v);
+                p = q;
+            }
+        }
+        let s = p as *const Slot<T>;
+        Ok(f(unsafe { &*(*s).value }))
+    }
+}
+
+impl<T: 'static> LocalKey<Cell<T>> {
+    /// Sets the thread's value.
+    pub fn set(&'static self, value: T) {
+        self.with(|c: &Cell<T>| c.set(value));
+    }
+
+    /// The thread's value (copied).
+    pub fn get(&'static self) -> T
+    where
+        T: crate::marker::Copy,
+    {
+        self.with(|c: &Cell<T>| c.get())
+    }
+
+    /// Takes the thread's value (its default left).
+    pub fn take(&'static self) -> T
+    where
+        T: crate::default::Default,
+    {
+        self.with(|c: &Cell<T>| c.take())
+    }
+
+    /// Sets the thread's value: the old one.
+    pub fn replace(&'static self, value: T) -> T {
+        self.with(|c: &Cell<T>| c.replace(value))
+    }
+}
+
+impl<T: 'static> LocalKey<RefCell<T>> {
+    /// Calls f with the thread's value borrowed.
+    pub fn with_borrow<R, F: FnOnce(&T) -> R>(&'static self, f: F) -> R {
+        self.with(|c: &RefCell<T>| f(&*c.borrow()))
+    }
+
+    /// Calls f with the thread's value borrowed mutably.
+    pub fn with_borrow_mut<R, F: FnOnce(&mut T) -> R>(&'static self, f: F) -> R {
+        self.with(|c: &RefCell<T>| f(&mut *c.borrow_mut()))
+    }
+
+    /// Sets the thread's value.
+    pub fn set(&'static self, value: T) {
+        self.with(|c: &RefCell<T>| {
+            *c.borrow_mut() = value;
+        });
+    }
+
+    /// Takes the thread's value (its default left).
+    pub fn take(&'static self) -> T
+    where
+        T: crate::default::Default,
+    {
+        self.with(|c: &RefCell<T>| c.take())
+    }
+
+    /// Sets the thread's value: the old one.
+    pub fn replace(&'static self, value: T) -> T {
+        self.with(|c: &RefCell<T>| c.replace(value))
+    }
+}
+
+impl<T: 'static> fmt::Debug for LocalKey<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("LocalKey { .. }")
+    }
+}

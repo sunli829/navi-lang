@@ -21,7 +21,9 @@ fn put(s: &str) {
 
 // The report of a panic with msg at loc.
 fn report<M: Display + ?Sized>(msg: &M, loc: Location) {
-    put("thread 'main' panicked at ");
+    put("thread '");
+    put_thread_name();
+    put("' panicked at ");
     put(loc.file());
     put(":");
     crate::io::eprint(loc.line());
@@ -56,7 +58,9 @@ pub fn panic_message<M: crate::panic::PanicMessage>(msg: M, loc: Location) -> ! 
 
 /// Panics with payload at loc (panic_any: `Box<dyn Any>` as the message).
 pub fn panic_payload(payload: Box<dyn Any + Send>, loc: Location) -> ! {
-    put("thread 'main' panicked at ");
+    put("thread '");
+    put_thread_name();
+    put("' panicked at ");
     put(loc.file());
     put(":");
     crate::io::eprint(loc.line());
@@ -75,12 +79,52 @@ struct Catch {
     payload: Option<Box<dyn Any + Send>>,
 }
 
-// The innermost catch_unwind (null: none), the payload unwinding now
-// (null: no panic), whether a panic is unwinding. (One thread: per thread
-// with OS threads, phase E.)
-static mut CATCH: *mut Catch = 0usize as *mut Catch;
-static mut PAYLOAD: Option<Box<dyn Any + Send>> = Option::None;
-static mut UNWINDING: bool = false;
+// A thread's panic state: the innermost catch_unwind (null: none), the
+// payload unwinding now, whether a panic is unwinding, the frame unwinding
+// stops at (its entry's), and its Thread (made on first use).
+pub(crate) struct Local {
+    catch: *mut Catch,
+    payload: Option<Box<dyn Any + Send>>,
+    unwinding: bool,
+    pub(crate) top: usize,
+    pub(crate) thread: Option<crate::thread::Thread>,
+}
+
+static LOCAL: crate::sys::TlsKey = crate::sys::TlsKey::new(0);
+
+// The thread's Local (made on first use; given back at its end by the
+// thread's own code: thread::run).
+pub(crate) fn local() -> &'static mut Local {
+    let p = LOCAL.get() as *mut Local;
+    if !p.is_null() {
+        return unsafe { &mut *p };
+    }
+    let l = Box::new(Local {
+        catch: 0usize as *mut Catch,
+        payload: Option::None,
+        unwinding: false,
+        // (The main thread's: the entry's frame; a spawned one sets its.)
+        top: unsafe { *(intrinsics::data_stack_top() as *const usize) },
+        thread: Option::None,
+    });
+    let q = Box::into_raw(l);
+    LOCAL.set(q as *mut u8);
+    unsafe { &mut *q }
+}
+
+// Gives back the thread's Local (at its end).
+pub(crate) fn free_local() {
+    let p = LOCAL.get() as *mut Local;
+    if !p.is_null() {
+        LOCAL.set(0usize as *mut u8);
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+/// Whether the thread is unwinding from a panic.
+pub fn panicking() -> bool {
+    local().unwinding
+}
 
 /// Unwinds the stack with payload (after the message): to the innermost
 /// catch_unwind, running the landing pads of the frames on the way.
@@ -88,14 +132,13 @@ pub fn begin_unwind(payload: Box<dyn Any + Send>) -> ! {
     if intrinsics::panic_abort() {
         crate::sys::abort();
     }
-    unsafe {
-        if UNWINDING {
-            put("thread panicked while processing panic. aborting.\n");
-            crate::sys::abort();
-        }
-        UNWINDING = true;
-        PAYLOAD = Option::Some(payload);
+    let l = local();
+    if l.unwinding {
+        put("thread panicked while processing panic. aborting.\n");
+        crate::sys::abort();
     }
+    l.unwinding = true;
+    l.payload = Option::Some(payload);
     unwind(intrinsics::frame_address())
 }
 
@@ -103,16 +146,17 @@ pub fn begin_unwind(payload: Box<dyn Any + Send>) -> ! {
 /// this when it is done (through rt::native::unwind_resume).
 pub fn unwind(fp: usize) -> ! {
     let mut fp = fp;
-    let top = unsafe { *(intrinsics::data_stack_top() as *const usize) };
+    let l = local();
+    let top = l.top;
     loop {
         let ret = unsafe { *((fp + 8) as *const usize) };
         let up = unsafe { *(fp as *const usize) };
         // Past the innermost catch_unwind's frame: it returns Err.
         unsafe {
-            if !CATCH.is_null() && up > (*CATCH).fp {
-                let c = CATCH;
-                (*c).payload = PAYLOAD.take();
-                UNWINDING = false;
+            if !l.catch.is_null() && up > (*l.catch).fp {
+                let c = l.catch;
+                (*c).payload = l.payload.take();
+                l.unwinding = false;
                 intrinsics::resume_context(&mut (*c).buf as *mut [usize; 13] as *mut usize, 1);
             }
         }
@@ -171,21 +215,22 @@ fn landing_pad(ret: usize) -> Option<(usize, usize)> {
 pub fn catch_unwind<R, F: crate::ops::FnOnce() -> R>(
     f: F,
 ) -> crate::result::Result<R, Box<dyn Any + Send>> {
+    let l = local();
     let mut c = Catch {
         buf: [0; 13],
         fp: intrinsics::frame_address(),
-        prev: unsafe { CATCH },
+        prev: l.catch,
         payload: Option::None,
     };
     unsafe {
-        CATCH = &mut c as *mut Catch;
+        l.catch = &mut c as *mut Catch;
         if intrinsics::save_context(&mut c.buf as *mut [usize; 13] as *mut usize) == 0 {
             let r = f();
-            CATCH = c.prev;
+            local().catch = c.prev;
             return crate::result::Result::Ok(r);
         }
         // Unwound to here: c is as save_context left it.
-        CATCH = c.prev;
+        local().catch = c.prev;
         match c.payload.take() {
             Option::Some(p) => crate::result::Result::Err(p),
             Option::None => crate::sys::abort(),
@@ -234,5 +279,20 @@ impl<'a, E: crate::fmt::Debug> Display for Unwrap<'a, E> {
         let _ = f.write_str(self.what);
         let _ = f.write_str(": ");
         self.err.fmt(f)
+    }
+}
+
+// The current thread's name (<unnamed> if it has none).
+fn put_thread_name() {
+    let l = local();
+    if l.thread.is_none() {
+        l.thread = Option::Some(crate::thread::current());
+    }
+    match &l.thread {
+        Option::Some(t) => match t.name() {
+            Option::Some(n) => put(n),
+            Option::None => put("<unnamed>"),
+        },
+        Option::None => put("<unnamed>"),
     }
 }
