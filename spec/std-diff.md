@@ -8,7 +8,7 @@ navi 的标准库照搬 Rust std：模块路径、类型名、trait 名、方法
 
 | 规则 | Rust | navi | 原因 |
 |---|---|---|---|
-| 宏 | `println!`、`panic!`、`assert_eq!`、`format!`、`format_args!`、`write!`、`vec!`、`include_str!`、`pin!` | 普通函数和模板字符串（language.md 1.14）：模板字符串是 `fmt::Arguments`（`format_args!`），`` `...`.to_string() `` 是 `format!`，`w.write_fmt(`...`)` 是 `write!`，`Vec::from([..])` 是 `vec!` | 没有函数式宏 |
+| 宏 | `println!`、`panic!`、`assert_eq!`、`format!`、`format_args!`、`write!`、`vec!`、`include_str!`、`pin!`、`thread_local!` | 普通函数和模板字符串（language.md 1.14）：模板字符串是 `fmt::Arguments`（`format_args!`），`` `...`.to_string() `` 和 `fmt::format(`...`)` 是 `format!`，`w.write_fmt(`...`)` 是 `write!`，`Vec::from([..])` 是 `vec![..]`，`vec::from_elem(x, n)` 是 `vec![x; n]`；`thread_local!` 是属性：`#[thread_local] static X: T = init;`，类型是 `LocalKey<T>` | 没有函数式宏 |
 | crate | `core`、`alloc`、`std` | 只有 `std`，`core`、`alloc` 的东西在 `std` 的同名路径下 | 简化 |
 
 ## 2. 新增的 API
@@ -23,8 +23,7 @@ navi 的标准库照搬 Rust std：模块路径、类型名、trait 名、方法
 | `Location::args()` | 调用处参数的原文：调用的是带 `#[caller_args]` 的函数时才有，否则是 `""` |
 | `thread::cpu_count() -> usize` | CPU 数（同 Go 的 `runtime.NumCPU`） |
 | `std::bench::Bencher` | `navi bench` 用（Rust 里是不稳定的 `test::Bencher`）：`iter(f)` |
-| `std::hash::hash_one<T: Hash>(v: &T) -> u64` | 用 `DefaultHasher` 哈希一个值（Rust 的 `BuildHasher::hash_one`，navi 没有 `BuildHasher`，见第 3 节） |
-| `std::any::type_name` | 和 Rust 一样，但名字不带模块路径（`Vec<i32>`，Rust 是 `alloc::vec::Vec<i32>`）；`TypeId`、`Any` 不提供 |
+| `std::any::type_name` | 和 Rust 一样，但名字不带模块路径（`Vec<i32>`，Rust 是 `alloc::vec::Vec<i32>`）；std2 还没有 |
 | `std::js`（只在 js-wasm32 上） | 同 Go 的 syscall/js：`global()`、`Value`、`Func::new` 让 navi 的闭包能被 JS 调用 |
 | 第 6 节的模块 | http、tls、json、serde、regex、log、cli、csv、compress、crypto、base64/hex、chrono、rand、url、build |
 
@@ -32,37 +31,27 @@ navi 的标准库照搬 Rust std：模块路径、类型名、trait 名、方法
 
 | 项目 | Rust | navi | 原因 |
 |---|---|---|---|
-| `hash::DefaultHasher` | SipHash-1-3（抗哈希洪水） | FxHash（快，但不抗攻击） | 编译器式负载优先速度 |
-| 哈希器的选择 | `HashMap<K, V, S = RandomState>`、`BuildHasher`、`with_hasher` | 没有哈希器类型参数，`HashMap`、`HashSet` 总是用 `DefaultHasher`；没有 `BuildHasher`、`RandomState` | 简化 |
-| `HashMap` 迭代顺序 | 随机种子 | 确定（取决于插入历史） | 便于编译器输出稳定 |
-| `OsStr`/`OsString` | 文件名、环境变量、命令参数用 `OsStr` | 一律 UTF-8 字符串（Windows 上经 UTF-16 的 `*W` 函数，未配对的代理项读成 U+FFFD）；`Path`/`PathBuf` 基于 `str`；读到的非 UTF-8 名字按 lossy 转换 | 简化 |
 | `f32` 解析 | 精确舍入 | 先精确解析成 `f64` 再转换（极少数情况下有两次舍入） | 简化 |
 | `f32` 的数学函数 | 调用 `f32` 版本的 libm 函数 | 转成 `f64` 计算再舍入回 `f32` | 简化 |
 | `char` 的分类和大小写映射 | 随 Rust 版本更新的 Unicode 版本 | 规则相同，表固定为 Unicode 15.0 | 表来自 Go 的 unicode 包 |
-| `ParseIntError`、`ParseFloatError` | `kind() -> &IntErrorKind`，不同的失败消息不同 | 单元结构体，没有 `kind`；消息统一 | 简化 |
-| `Range`、`RangeInclusive` | `RangeInclusive` 字段私有，有 `exhausted` 标志 | 字段公开，没有 `exhausted` 标志（取到类型的最大值时把另一端退一步表示结束）；没有 `contains`、`is_empty` | 结构体由编译器构造 |
-| `env::vars`（Linux） | 读 libc 的 `environ` | 初始环境加之后 `set_var` 设过的名字，逐个 `getenv` | 链接器只导入函数，拿不到 `environ` 变量 |
 | `env::home_dir` | 没有 `HOME` 时查 `getpwuid_r` | 只看 `HOME`（Windows：`USERPROFILE`） | 简化 |
 | `thread::Builder::spawn` | 创建 OS 线程失败时返回 `Err` | 同 Rust | — |
+| 阻塞 I/O | `std::fs`、`std::process::Command`、`io::stdin`、`std::net` 都是阻塞的 | 只有异步的（阶段 F，用户 2026-12-08）；`Path` 没有访问文件系统的方法（`exists`、`is_dir`、`metadata`、`read_dir`、`canonicalize` 等）；`process` 只有 `exit`、`abort`、`id`、`ExitCode`；标准输出和错误照旧是同步的 | 语言的 I/O 只做异步 |
+| `sync::atomic` 的内存序 | 按参数的 `Ordering` | 所有操作都按 `SeqCst` 做（比要求的强，结果相同） | 先求正确 |
+| 线程局部变量的个数 | 不限 | 每个 `LocalKey` 一个 OS 键：macOS 至多约 512 个，Windows（FLS）128 个 | crate 分开编译，统一布局要链接时做 |
 | `panic = "abort"` | `Cargo.toml` 的 `[profile.*]` | `navi.toml` 的 `[profile]`（只有一种构建模式） | 只有一种构建模式 |
 
-## 4. 网络（std::net）新增的
+## 4. 网络（std::net）
 
-| 项目 | Rust | navi | 原因 |
-|---|---|---|---|
-| deadline | 没有（只有每次读写各自的 `set_read_timeout`） | 照 Go 的 `SetDeadline`：`TcpStream::set_deadline`、`set_read_deadline`、`set_write_deadline` 收 `Option<Instant>`，到点后读（写）失败（`TimedOut`）；和超时并存，取早的那个 | 一段交互（如一个 HTTP 请求）的总时限要用时间点 |
-| `net::Dialer` | 没有（`connect_timeout` 只收一个地址） | 照 Go 的 `net.Dialer`：`timeout`、`deadline`、`keepalive`，`connect` 依次试名字解析出的地址并分配剩下的时间 | Rust 要靠 socket2 |
-| `TcpStream::set_keepalive` | 没有（socket2 有） | `Option<Duration>`：打开或关掉 TCP keep-alive | — |
+网络只有异步的（阶段 F），API 照 tokio 的常用部分，到时在这里登记差异。旧 std 照 Go 加的 deadline、`Dialer`、`set_keepalive` 不再提供。
 
 ## 5. 暂时的差异（等 std2 补齐后消除）
 
 | Rust | navi 现在 | 原因 |
 |---|---|---|
 | `Iterator::try_fold`、`try_for_each`（`Try` trait） | 不提供 | 没有 `Try` trait（以后加） |
-| `[T]::get` 接受区间（`SliceIndex`） | 只接受下标 | 以后加 `SliceIndex` |
-| `Iterator::eq`、`cmp` 等比较方法 | 不提供 | 与 `PartialEq`/`Ord` 的同名方法在整数字面量上的选择问题，要先改方法解析 |
-| `HashSet` 的 `retain`、`drain`、`take`、`replace`，集合的运算符 `&a \| &b` 等 | 不提供 | 先做常用的 |
-| 平台扩展 `std::os::fd`（`AsRawFd` 等） | 只有 `std::os::unix::fs`、`std::os::windows::fs`、`process::ExitStatusExt` | 先做常用的 |
+| 平台扩展 `std::os`（`os::fd`、`os::unix::ffi::OsStrExt` 等） | 没有 | 和异步 I/O 一起做 |
+| `navi bench`（`std::bench::Bencher`） | 所有权语义下还不支持 | 以后加 |
 | 泛型关联类型（GAT）、`LendingIterator` 一类 API | 不提供 | 语言还不支持 GAT |
 
 ## 6. 照着常用 crate 做的模块
