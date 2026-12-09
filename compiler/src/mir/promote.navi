@@ -1,0 +1,225 @@
+//! Constant promotion (ownership semantics, as rustc's): `&e` where e is a
+//! constant expression (literals, constants, unit structs and variants,
+//! arithmetic on them but division, casts of numbers, tuples, arrays,
+//! struct literals and constructors of them, & of them) of a type that
+//! needs no drop and has no interior mutability, borrows a static holding
+//! e's value, not a temporary: the reference is 'static (`let r: &'static
+//! [u8] = &[];`, `fn f() -> &'static i32 { &5 }`). The value is a body of
+//! its own (Func::promoted), the static's initializer, which
+//! crate::staticdata makes data; the borrow is a C_STATIC constant naming
+//! it, as an associated constant's is.
+
+use crate::{
+    mir::{build::*, *},
+    resolve::{self, Def},
+    syntax::{
+        ast::{Expr, ExprKind},
+        token,
+    },
+    types::{self, Type, collect::Info},
+};
+
+impl Builder {
+    /// Whether &x (shared) borrows a promoted constant.
+    pub fn promotable_ref(&mut self, x: &Expr) -> bool {
+        if !self.own {
+            return false;
+        }
+        let t = self.type_of(x);
+        if !crate::mir::inline::concrete(t) || self.info.needs_drop(None, t) {
+            return false;
+        }
+        let mut seen: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+        if has_cell(self.info, t, &mut seen) {
+            return false;
+        }
+        self.promotable(x)
+    }
+
+    // Whether x is a constant expression (see the module's comment).
+    fn promotable(&mut self, x: &Expr) -> bool {
+        match &x.kind {
+            ExprKind::Lit { .. } => true,
+            ExprKind::Paren { x: inner, .. } => self.promotable(*inner),
+            ExprKind::Unary { op, x: inner, .. } => {
+                (*op == token::MINUS || *op == token::NOT)
+                    && scalar(self.type_of(x))
+                    && self.promotable(*inner)
+            }
+            ExprKind::Binary { op, x: a, y: b, .. } => {
+                *op != token::SLASH
+                    && *op != token::PERCENT
+                    && scalar(self.type_of(*a))
+                    && scalar(self.type_of(*b))
+                    && self.promotable(*a)
+                    && self.promotable(*b)
+            }
+            ExprKind::Cast { x: inner, .. } => {
+                scalar(self.type_of(x)) && scalar(self.type_of(*inner)) && self.promotable(*inner)
+            }
+            ExprKind::Tuple { elems, .. } | ExprKind::Array { elems, .. } => {
+                for e in elems.iter() {
+                    if !self.promotable(*e) {
+                        return false;
+                    }
+                }
+                true
+            }
+            ExprKind::ArrayRepeat { value, .. } => self.promotable(*value),
+            ExprKind::StructLit { fields, base, .. } => {
+                if base.is_some() {
+                    return false;
+                }
+                for f in fields.iter() {
+                    if !self.promotable(f.value) {
+                        return false;
+                    }
+                }
+                true
+            }
+            ExprKind::Call { fun, args, .. } => {
+                let ctor = match self.body.callees.get(&fun.id) {
+                    Some(cl) => {
+                        cl.def.kind == resolve::DEF_STRUCT || cl.def.kind == resolve::DEF_VARIANT
+                    }
+                    None => false,
+                };
+                if !ctor {
+                    return false;
+                }
+                for a in args.iter() {
+                    if !self.promotable(*a) {
+                        return false;
+                    }
+                }
+                true
+            }
+            ExprKind::Ref {
+                is_mut, x: inner, ..
+            } => !*is_mut && self.promotable(*inner),
+            ExprKind::Path(p) => {
+                // A constant, or a unit struct or variant.
+                if let Some(cl) = self.body.callees.get(&x.id) {
+                    let k = cl.def.kind;
+                    return k == resolve::DEF_CONST
+                        || k == resolve::DEF_ASSOC_CONST
+                        || k == resolve::DEF_STRUCT
+                        || k == resolve::DEF_VARIANT;
+                }
+                match self.info.res.paths.get(&p.id) {
+                    Some(r) => match r.def {
+                        Some(d) => d.kind == resolve::DEF_CONST,
+                        None => false,
+                    },
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// &x (promotable_ref) into dest: x's value a body of its own, the
+    /// static it initializes borrowed.
+    pub fn promote(&mut self, x: &Expr, dest: Place) {
+        let t = self.type_of(x);
+        let name = `${self.fn_.name}::{promoted#${self.p.closure_base + self.p.closures.len()}}`
+            .to_string();
+        let f = new_func(name, None, None, self.fn_.file);
+        f.promoted = true;
+        self.p.closures.push(f);
+        let child = &mut Builder {
+            p: self.p,
+            info: self.info,
+            body: self.body,
+            fn_: f,
+            cur: -1,
+            locals: std::collections::HashMap::new(),
+            captures: std::collections::HashMap::new(),
+            env_local: 0,
+            loops: Vec::new(),
+            ldepth: 0,
+            defer_scopes: Vec::new(),
+            closure_node: None,
+            closure_caps: self.closure_caps,
+            defer_closures: self.defer_closures,
+            or_bound: None,
+            own: true,
+            drops: Vec::new(),
+            extend: false,
+            extend_refs: Vec::new(),
+            extend_scope: 0,
+            pos: x.pos(),
+            guard_alias: None,
+            cap_paths: Vec::new(),
+            cap_env: None,
+            async_cx: None,
+        };
+        child.new_local(t, "");
+        f.nargs = 0;
+        child.cur = child.new_block() as i64;
+        child.push_scope(true);
+        child.expr_into(x, local_place(0));
+        child.return_();
+        child.drops.pop();
+        finish_func(self.p, f);
+        let rt = self.ctx().reference(false, t);
+        let c = cnst(C_STATIC, Some(rt));
+        c.fn_ref = Some(&FnRef {
+            def: Some(self.body.owner),
+            args: Vec::new(),
+            self_ty: None,
+            closure: None,
+            ctor: false,
+            inst: Some(f),
+        });
+        self.assign(dest, Rvalue::Use(const_op(c)));
+    }
+}
+
+// Whether t is a number, bool or char (whose operators are builtin).
+fn scalar(t: &Type) -> bool {
+    t.kind == types::K_INT
+        || t.kind == types::K_FLOAT
+        || t.kind == types::K_BOOL
+        || t.kind == types::K_CHAR
+}
+
+// Whether a value of type t has an UnsafeCell in it (not behind a
+// reference): it may change through a shared reference.
+fn has_cell(info: &mut Info, t: &Type, seen: &mut std::collections::HashMap<u32, bool>) -> bool {
+    if seen.contains_key(&t.id) {
+        return false;
+    }
+    seen.insert(t.id, true);
+    match t.kind {
+        types::K_TUPLE => t.elems.iter().any(|e| has_cell(info, *e, seen)),
+        types::K_ARRAY => has_cell(info, t.el(), seen),
+        types::K_ADT => {
+            let d: &Def = t.d();
+            if d.krate.is_std && d.name == "UnsafeCell" {
+                return true;
+            }
+            let mut lay = crate::layout::new_computer(info);
+            let ai = info.adts[&d.id];
+            let n = if ai.is_enum {
+                ai.variants.len() as i64
+            } else {
+                0
+            };
+            let mut v: i64 = if ai.is_enum { 0 } else { -1 };
+            while v < n || (!ai.is_enum && v == -1) {
+                for ft in lay.field_types(t, v).iter() {
+                    if has_cell(info, *ft, seen) {
+                        return true;
+                    }
+                }
+                if !ai.is_enum {
+                    break;
+                }
+                v += 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
