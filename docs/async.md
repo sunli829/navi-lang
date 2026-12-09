@@ -52,3 +52,19 @@ docs/ownership.md 的阶段 F。目标：`async fn`/`async {}`/`.await` 同 Rust
 | F2 | 多线程执行器（工作窃取、`spawn`、`JoinHandle`、`spawn_blocking`）、反应器（epoll/kqueue/IOCP）、计时器 |
 | F3 | 异步 IO：`net`、`process`、`stdin`、`AsyncRead`/`AsyncWrite` 及其工具；异步通道和锁 |
 | F4 | trait 里的 `async fn`；async 闭包（可推后）；`tests/run` 里网络、进程、通道相关的用例按新语义改写；echo 服务端；5 个平台 |
+
+## 6. F1 的实现（进行中）
+
+- 语法和类型：`async fn` 在 resolve 时脱糖成返回 `impl Future<Output = T>` 的普通函数，函数体是 `async move { let 参数模式 = 参数; 原函数体 }`（块的位置记为函数名的位置）；async 块的类型是 `K_CLOSURE`（`int == 2`），签名 `fn() -> T`，内建 `Future`，不 `Copy`/`Clone`/`Unpin`；`impl Trait` 返回类型的约束在检查函数体之前登记（同 rustc 的 item bounds），async 块的 `Output` 由期望类型给出（函数体内的 `impl Future<Output = T>`、`dyn Future`、或待定变量上的 `Future` 约束）。
+- 建 MIR（`mir/coroutine.navi`）：async 块的体是一个闭包函数（参数 1 环境按值、参数 2 `&mut Context`），值是 `(状态, 环境)`；`.await` 降成 poll 循环，`Pending` 时调用 `intrinsics::coroutine_yield`。借用检查、移动检查、drop 细化照常。
+- 变换（drop 细化之后，`build::finish_func`）：先按局部变量规划落地垫（`movecheck::plan_unwinds`），再做活性分析：在挂起点之后还要用的、挂起时被借用且未 `StorageDead` 的、挂起时 drop future 要 drop 的（该挂起点落地垫上的位置和标志），放进 future（状态、环境之后）；它们的位置改写成 `(*self.pointer).k`，落地垫的位置也一样改写（后端的落地垫支持"字段再解引用"的位置），所以 poll 里 panic 时原地 drop。挂起点存状态返回 `Pending`，返回处存"已完成"返回 `Ready`；入口按状态跳转，运行期间状态是"已中毒"，再 poll 已完成或已中毒的 future 时 panic（"`async fn`/`async block` resumed after completion/panicking"，同 Rust）。另生成 drop 函数（`Func::coroutine_drop`）：未开始时 drop 环境，挂起点 k 时执行该点落地垫的 drop。`simplify` 保留预先规划的落地垫（块号随之重排，带落地垫的块不再合并）。
+- 调用：`Future::poll` 的内建实现和 drop glue 都经由 `mono::own_closure_call` 直接调用 poll 函数和 drop 函数（泛型宿主的实例里各有一份）。
+- `Send`/`Sync`：类型检查时闭包和 async 块的内容未知，先认为满足（`impl Trait` 看背后的类型，同 rustc 的 auto trait 泄漏）；这类选择不进缓存；生成代码时（mono）对具体函数里的调用、以及泛型实例里本函数创建的闭包，按已知内容重查 where 子句里的 `Send`/`Sync`，不满足时在调用处报错（"future cannot be sent between threads safely: it holds a Rc<i32>, which is not Send"）。测试在 `tests/own/builderr`。
+- `task::block_on`：单线程，waker 唤醒时 unpark。
+- 诊断：`-d asyncdump=name` 打印每个 async 块存进 future 的变量。
+
+- 布局（同 rustc）：状态（u8，挂起点多于 253 个时 u32）、环境、在多个挂起点保存的变量（或与别的挂起点的变量存储冲突的：按 MaybeRequiresStorage，写入或借用起、整体移走/drop/StorageDead 止；两者冲突时冲突多的进前缀，同 rustc 的贪心），按对齐从大到小排；然后每个挂起点独有的变量组成一个元组，各挂起点的元组放在同一偏移（`Ctx::tuple_overlap`：元组类型的末尾 n 个元素共用存储）。`.await` 的值先放进临时变量，被等待的 future 结束后才移进目标，所以目标不与它冲突（同 rustc 的 `match into_future(x) { mut __awaitee => loop {..} }`）。`tests/own/run/async_sizes` 对照 rustc 1.100：add 48/40、twice 88/80、seq 64/56、nested 80/64、big 112/112、after_big 120/128、f 136/152——rustc 把各挂起点的变量摊平、按对齐填进前缀之后的空隙，我们每个挂起点一个元组，多出一个字以内。
+
+- `std::future`：`join`、`join3`、`join_all`、`select`（返回 `Either`，同 futures crate）。`select` 在 navi 里原是关键字（旧语义的 channel select），现在只有表达式位置的 `select {` 是 select 表达式，别处是普通名字（`token::keyword`、parser 的 `at_select`）。
+
+- `pin::pin(v)`（Rust 的 `pin!`）：std2 里的 `#[intrinsic]`，建 MIR 时造成 `Pin { pointer: &mut 临时值 }`；它的参数按“延长的 `&` 的操作数”处理（`Builder::extending`），所以 `let f = pin::pin(fut);` 的临时值活到块结束，语句里的活到语句结束（`mir::coroutine::pin_call`）。

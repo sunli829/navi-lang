@@ -490,7 +490,7 @@ fn main() -> std::io::Result<()> {
   - `task::spawn(fut)`：在执行器的工作线程上并发运行（`fut: Future + Send + 'static`），返回 `JoinHandle`（它本身也是 Future）；`task::spawn_blocking(f)` 把阻塞的调用放到单独的线程池
   - 多线程的工作窃取调度，工作线程数默认是 CPU 数（`NAVI_WORKERS` 可改）；反应器用 epoll（Linux）、kqueue（macOS）、IOCP（Windows）
   - 异步 IO（docs/async.md）：`std::net`（`TcpListener`、`TcpStream`、`UdpSocket`，同 tokio::net）、`std::process`（`Command`，同 tokio::process）、`io::stdin()` 只有异步的；`std::time` 的 `sleep`、`timeout`、`interval` 是异步的；`std::fs` 和标准输出、错误是同步的（同 Rust）；`AsyncRead`/`AsyncWrite` 同 tokio
-  - 组合：`future::join(a, b)`、`future::select(a, b)`（先完成的那个，另一个被 drop）
+  - 组合（同 futures crate 的函数）：`future::join(a, b)`、`join3`、`join_all(iter)`；`future::select(a, b)`（`a`、`b` 要 `Unpin`）返回 `Either`：先完成的那个的值和另一个 future
 - `async` 的 trait 方法：trait 里可以写 `async fn`（同 Rust 1.75）
 
 ## 1.12 错误处理与 panic

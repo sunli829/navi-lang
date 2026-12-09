@@ -411,11 +411,8 @@ impl FnCtx {
                 ..
             } => self.closure(x.id, x.pos(), params, *result, *body, h),
             ExprKind::Select { pos, arms } => self.select_expr(*pos, arms, hint),
-            // (Phase D of docs/ownership.md.)
-            ExprKind::Async { pos, .. } | ExprKind::Await { pos, .. } => {
-                self.errorf(*pos, "async is not implemented yet".to_string());
-                self.ctx().err
-            }
+            ExprKind::Async { pos, body, .. } => self.async_block(x.id, *pos, *body, h),
+            ExprKind::Await { x: inner, pos } => self.await_expr(*inner, *pos),
             ExprKind::Bad(_) => self.ctx().err,
         }
     }
@@ -1725,6 +1722,144 @@ impl FnCtx {
         self.loops.pop();
     }
 
+    // async { body } (docs/async.md): a future, of a type of its own (as a
+    // closure's), whose Output is the body's type; return in it returns
+    // from it.
+    fn async_block(&mut self, id: u32, at: Pos, body: &Expr, h: Option<&Type>) -> &Type {
+        if !self.owner.krate.ownership {
+            self.errorf(at, "async needs ownership semantics".to_string());
+            return self.ctx().err;
+        }
+        // (The Output the expected type says: impl Future<Output = T>, an
+        // async fn's.)
+        let ret = match h {
+            Some(ht) => match self.future_output_of(ht) {
+                Some(t) => t,
+                None => self.inf.fresh(),
+            },
+            None => self.inf.fresh(),
+        };
+        let old_ret = self.ret;
+        let old_loops = self.loops;
+        self.ret = Some(ret);
+        self.loops = Vec::new();
+        self.closures.push((id, false));
+        self.in_async.push(true);
+        let bt = self.infer(body, Some(ret));
+        // (A mismatch is the innermost tail's: an async fn's body is in a
+        // block of generated code.)
+        let mut at_x = body;
+        while let ExprKind::Block(b) = &at_x.kind {
+            match b.tail {
+                Some(t) => at_x = t,
+                None => break,
+            }
+        }
+        self.coerce_to(body, bt, ret, at_x.pos());
+        self.in_async.pop();
+        self.closures.pop();
+        self.ret = old_ret;
+        self.loops = old_loops;
+        let sig = self.ctx().func(Vec::new(), ret, "");
+        let caps = self.captures_anything(id, body);
+        self.closure_caps.insert(id, caps);
+        let owner = self.owner;
+        let mut args: Vec<&Type> = Vec::new();
+        for tp in self.c.generics_of(owner).all().iter() {
+            args.push(tp.ty);
+        }
+        if let Some(p) = owner.parent {
+            if p.kind == resolve::DEF_TRAIT {
+                args.push(self.ctx().self_param(p));
+            }
+        }
+        let (line, col) = match self.file {
+            Some(f) => f.line_col(at),
+            None => (0, 0),
+        };
+        let key = (line as i32) * 4096 + col as i32;
+        self.ctx().async_block(owner, id, key, sig, args)
+    }
+
+    // The Output a Future bound on expected type h says (an impl or dyn
+    // Future, or a variable with a pending Future obligation).
+    fn future_output_of(&mut self, h: &Type) -> Option<&Type> {
+        let t = self.inf.shallow(h);
+        let mut bounds: Vec<&TraitRef> = Vec::new();
+        if t.kind == K_OPAQUE || t.kind == K_DYN {
+            for b in t.bounds.iter() {
+                bounds.push(*b);
+            }
+        } else if t.kind == K_INFER {
+            for o in self.pending.iter() {
+                if o.proj.is_some() {
+                    continue;
+                }
+                if let Some(st) = o.tr.self_ty {
+                    if same(self.inf.shallow(st), t) {
+                        bounds.push(o.tr);
+                    }
+                }
+            }
+        }
+        for b in bounds.iter() {
+            if self.lang_name(b.trait_def()) != "Future" {
+                continue;
+            }
+            for bd in b.bindings.iter() {
+                if bd.name == "Output" {
+                    return Some(self.normalize(bd.ty));
+                }
+            }
+        }
+        None
+    }
+
+    // x.await: x's IntoFuture::Output (in an async body only).
+    fn await_expr(&mut self, x: &Expr, pos: Pos) -> &Type {
+        let t = self.infer(x, None);
+        let in_async = match self.in_async.last() {
+            Some(a) => *a,
+            None => false,
+        };
+        if !in_async {
+            self.errorf(
+                pos,
+                "`await` is only allowed inside `async` functions and blocks".to_string(),
+            );
+            return self.ctx().err;
+        }
+        let into = match self.lang("IntoFuture") {
+            Some(d) => d,
+            None => {
+                self.missing_lang("IntoFuture", pos);
+                return self.ctx().err;
+            }
+        };
+        let tr = &TraitRef {
+            tdef: Some(into),
+            self_ty: Some(t),
+            args: Vec::new(),
+            bindings: Vec::new(),
+        };
+        let r = self.inf.resolve(t);
+        if r.kind != K_ERROR && !has_infer(r) && self.holds(tr) == SEL_NO {
+            self.errorf(
+                x.pos(),
+                `${r} is not a future (it does not implement IntoFuture)`.to_string(),
+            );
+            return self.ctx().err;
+        }
+        self.require(tr, x.pos());
+        match self.c.find_own_assoc_type(into, "Output") {
+            Some(a) => {
+                let p = self.ctx().proj(a, tr);
+                self.normalize(p)
+            }
+            None => self.ctx().err,
+        }
+    }
+
     fn closure(
         &mut self,
         id: u32,
@@ -1809,8 +1944,20 @@ impl FnCtx {
         self.ret = Some(ret);
         self.loops = Vec::new();
         self.closures.push((id, false));
+        // (.await in a closure is not in the async block around it.)
+        self.in_async.push(false);
         let bt = self.infer(body, Some(ret));
-        self.coerce_to(body, bt, ret, body.pos());
+        // (A mismatch is the innermost tail's: an async fn's body is in a
+        // block of generated code.)
+        let mut at_x = body;
+        while let ExprKind::Block(b) = &at_x.kind {
+            match b.tail {
+                Some(t) => at_x = t,
+                None => break,
+            }
+        }
+        self.coerce_to(body, bt, ret, at_x.pos());
+        self.in_async.pop();
         let (_, writes) = self.closures.pop().unwrap();
         self.ret = old_ret;
         self.loops = old_loops;

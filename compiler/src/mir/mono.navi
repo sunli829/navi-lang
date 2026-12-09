@@ -19,7 +19,11 @@ use std::collections::HashMap;
 use crate::{
     mir::{build::Program, inline::concrete, visit::Rewriter, *},
     resolve::{self, Def},
-    types::{Type, collect::has_attr, lower::ParamMap},
+    types::{
+        Generics, Type,
+        collect::{Info, has_attr},
+        lower::{ParamMap, subst},
+    },
 };
 
 // Instances deeper than this (an instance made for one made for one ...)
@@ -246,6 +250,7 @@ struct Mono {
 impl Mono {
     fn func(&mut self, f: &mut Func, depth: usize) {
         if self.p.own {
+            self.closure_auto_bounds(f);
             own_split_checks(f);
             self.own_unwinds(f, depth);
             self.own_drops(f, depth);
@@ -545,6 +550,117 @@ impl Mono {
         // (The drops of the closures moved into their calls: own_drops'.)
         if dropped {
             self.own_drops(f, depth);
+        }
+    }
+
+    // Ownership semantics: the Send and Sync bounds of what f calls on
+    // closures and async blocks, checked now that what each holds is known
+    // (the type checker took them to have them: types::builtin's
+    // auto_parts); an error at the call for one that does not.
+    fn closure_auto_bounds(&mut self, f: &Func) {
+        let info = self.p.info;
+        let host = match f.def {
+            Some(d) => d,
+            None => match f.owner {
+                Some(o) => o,
+                None => return,
+            },
+        };
+        let ctx = info.ctx;
+        let mut bi = 0;
+        while bi < f.blocks.len() {
+            let b = f.blocks[bi];
+            bi += 1;
+            let (fn_op, pos) = match &b.term {
+                Term::Call { fn_op, pos, .. } => (fn_op, *pos),
+                _ => continue,
+            };
+            if fn_op.is_place() || fn_op.constant().kind != C_FN {
+                continue;
+            }
+            let r = match fn_op.constant().fn_ref {
+                Some(r) => r,
+                None => continue,
+            };
+            let d = match r.def {
+                Some(d) => d,
+                None => continue,
+            };
+            let on_self = match r.self_ty {
+                Some(t) => has_closure(t),
+                None => false,
+            };
+            if !on_self && !r.args.iter().any(|a| has_closure(*a)) {
+                continue;
+            }
+            let g = info.generics_of(d);
+            let all = g.all();
+            let mut m: ParamMap = HashMap::new();
+            let mut i = 0;
+            while i < all.len() && i < r.args.len() {
+                m.insert(all[i].def.id, r.args[i]);
+                i += 1;
+            }
+            let mut gg: Option<&Generics> = Some(g);
+            while let Some(gen) = gg {
+                for pr in gen.preds.iter() {
+                    let td = pr.trait_ref.trait_def();
+                    let n = info.lang_name(td);
+                    if n != "Send" && n != "Sync" {
+                        continue;
+                    }
+                    let st = match pr.trait_ref.self_ty {
+                        Some(t) => info.reveal_all(subst(ctx, t, &m, r.self_ty)),
+                        None => continue,
+                    };
+                    // (In an instance only closures made in it: others' types
+                    // are its parameters', whose bounds the type checker
+                    // checked where it was called.)
+                    let mine = if f.mono {
+                        has_closure_of(st, host)
+                    } else {
+                        has_closure(st)
+                    };
+                    if !mine || info.implements(st, td) {
+                        continue;
+                    }
+                    let (file, at) = f.file_pos(pos);
+                    let fname = match file {
+                        Some(x) => x.name.clone(),
+                        None => String::new(),
+                    };
+                    let key = `${fname}:${at}:${n}`.to_string();
+                    if self.p.auto_errs.contains_key(&key) {
+                        continue;
+                    }
+                    self.p.auto_errs.insert(key, true);
+                    let (subject, verb) = if st.kind == crate::types::K_CLOSURE {
+                        if st.int == 2 {
+                            ("future".to_string(), "holds")
+                        } else {
+                            ("closure".to_string(), "captures")
+                        }
+                    } else {
+                        (`${st}`.to_string(), "holds")
+                    };
+                    let why = match auto_culprit(info, st, td) {
+                        Some(c) => `: it ${verb} a ${c}, which is not ${n}`.to_string(),
+                        None => String::new(),
+                    };
+                    let what = if n == "Send" {
+                        "cannot be sent between threads safely"
+                    } else {
+                        "cannot be shared between threads safely"
+                    };
+                    if let Some(col) = info.c {
+                        col.errorf(file, at, `${subject} ${what}${why}`.to_string());
+                    }
+                }
+                gg = match gen.parent {
+                    Some(p) => Some(p),
+                    None => None,
+                };
+            }
         }
     }
 
@@ -1221,6 +1337,42 @@ fn own_closure_call(
         None => return false,
     };
     let b = f.blocks[bi];
+    // An async block's future polled (Future::poll's shim: the Pin and the
+    // Context) or dropped (its drop glue: &mut to it): its poll function or
+    // the function dropping it (crate::mir::coroutine).
+    if cf.coroutine.is_some() {
+        if let Term::Call {
+            args,
+            dest,
+            target,
+            pos,
+            ..
+        } = &b.term
+        {
+            let callee = if args.len() == 1 {
+                cf.coroutine_drop.unwrap()
+            } else {
+                cf
+            };
+            let c = cnst(C_FN, None);
+            c.fn_ref = Some(&FnRef {
+                def: Some(host),
+                args: Vec::new(),
+                self_ty: None,
+                closure: None,
+                ctor: false,
+                inst: Some(callee),
+            });
+            b.term = Term::Call {
+                fn_op: const_op(c),
+                args: args.clone(),
+                dest: dest.clone(),
+                target: *target,
+                pos: *pos,
+            };
+        }
+        return false;
+    }
     let pt = cf.locals[1].ty;
     let env = if pt.kind == crate::types::K_REF {
         let rt = p.info.ctx.reference(pt.is_mut, t);
@@ -1296,7 +1448,7 @@ fn own_closure_call(
 // Ownership semantics: each statement that may panic (checked arithmetic)
 // ends its block (the rest goes on in a new one), so that it is a point
 // with a landing pad of its own (movecheck::plan_unwinds).
-fn own_split_checks(f: &mut Func) {
+pub fn own_split_checks(f: &mut Func) {
     f.fill_pos();
     let mut b = 0;
     while b < f.blocks.len() {
@@ -1348,4 +1500,58 @@ fn closure_in(f: &Func, id: u32) -> Option<&mut Func> {
         }
     }
     None
+}
+
+// Whether t has a closure's or async block's own type in it (or may have:
+// impl Trait).
+fn has_closure(t: &Type) -> bool {
+    if t.kind == crate::types::K_CLOSURE && !t.is_self || t.kind == crate::types::K_OPAQUE {
+        return true;
+    }
+    if let Some(e) = t.elem {
+        if has_closure(e) {
+            return true;
+        }
+    }
+    t.args.iter().any(|a| has_closure(*a)) || t.elems.iter().any(|a| has_closure(*a))
+}
+
+// Whether t has the own type of a closure or async block made in host.
+fn has_closure_of(t: &Type, host: &Def) -> bool {
+    if t.kind == crate::types::K_CLOSURE && !t.is_self && t.d().id == host.id {
+        return true;
+    }
+    if let Some(e) = t.elem {
+        if has_closure_of(e, host) {
+            return true;
+        }
+    }
+    t.args.iter().any(|a| has_closure_of(*a, host))
+        || t.elems.iter().any(|a| has_closure_of(*a, host))
+}
+
+// The innermost part of t (through what closures and async blocks hold, and
+// structure) that does not have auto trait td: what to name in the error.
+fn auto_culprit(info: &mut Info, t: &Type, td: &mut Def) -> Option<&Type> {
+    if info.implements(t, td) {
+        return None;
+    }
+    let mut parts: Vec<&Type> = Vec::new();
+    if t.kind == crate::types::K_CLOSURE && !t.is_self {
+        if let Some(e) = info.closure_env(t) {
+            for x in e.elems.iter() {
+                parts.push(*x);
+            }
+        }
+    } else if t.kind == crate::types::K_TUPLE {
+        for x in t.elems.iter() {
+            parts.push(*x);
+        }
+    }
+    for x in parts.iter() {
+        if let Some(c) = auto_culprit(info, *x, td) {
+            return Some(c);
+        }
+    }
+    Some(t)
 }

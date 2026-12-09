@@ -6,3 +6,5 @@ errors and those of err/ exactly the errors annotated with
 says what an item's signature (with its regions) is.
 In mir/, x.navi's MIR (navi mir-dump: moves, drops, the ends of storage;
 docs/borrowck.md) is x.out.
+In builderr/, x.navi's build fails with the errors in x.out (those found
+when the code is made: Send of closures and futures, docs/async.md).

@@ -309,6 +309,14 @@ for f in tests/own/run/*.navi; do
 		echo "FAIL $f (exit status $st)"; head -20 "$tmp/own.out"; fail=1
 	elif cmp -s "$tmp/own.out" "${f%.navi}.out"; then echo "ok   $f"; else echo "FAIL $f"; diff "${f%.navi}.out" "$tmp/own.out" | head -20; fail=1; fi
 done
+# tests/own/builderr: programs whose build fails with the errors found
+# when the code is made (Send of what closures and async blocks hold:
+# docs/async.md); x.navi's are x.out.
+for f in tests/own/builderr/*.navi; do
+	if "$navi" build -o "$tmp/own_run$exe" "$f" > "$tmp/own.out" 2>&1; then
+		echo "FAIL $f (built)"; fail=1
+	elif cmp -s "$tmp/own.out" "${f%.navi}.out"; then echo "ok   $f"; else echo "FAIL $f"; diff "${f%.navi}.out" "$tmp/own.out" | head -20; fail=1; fi
+done
 # tests/own/abort: [profile] panic = "abort": the message, then the process
 # ends abnormally (SIGABRT; not 101).
 st=0

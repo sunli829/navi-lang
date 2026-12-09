@@ -504,6 +504,118 @@ impl Resolver {
     /// NAME is a std::thread::LocalKey<T> whose values init makes, the
     /// static `LocalKey::new(|| -> T init)` (as Rust's thread_local!).
     /// (The attribute is taken off: export data's trees are expanded.)
+    /// async fn f(p: A) -> T { body } becomes, as Rust's,
+    /// fn f(arg0: A) -> impl Future<Output = T> { async move { let p = arg0;
+    /// body } }: the arguments are moved into the future (dropped with it),
+    /// their patterns matched when it first runs.
+    pub fn desugar_async_fn(&mut self, file: &File, fd: &mut FnDecl) {
+        if !fd.is_async {
+            return;
+        }
+        let ret = match fd.result {
+            Some(t) => print::ty(t),
+            None => "()".to_string(),
+        };
+        // (A trait's required async fn: only its result changes.)
+        let body = match fd.body {
+            Some(b) => b,
+            None => {
+                let code = `fn __navi_async() -> impl ::std::future::Future<Output = ${ret}>;\n`
+                    .to_string();
+                let origin = &Origin {
+                    file,
+                    at: fd.name.pos,
+                    spans: Vec::new(),
+                    what: `async fn ${fd.name.value}`.to_string(),
+                };
+                let name = `${file.name}[async fn ${fd.name.value}@${fd.name.pos}]`.to_string();
+                let (sf, _) = parser::parse_file(File::generated(name.as_str(), code, origin));
+                if let Some(Item::Fn(g)) = sf.items.first() {
+                    fd.result = g.result;
+                }
+                fd.is_async = false;
+                return;
+            }
+        };
+        let mut params: Vec<String> = Vec::new();
+        let mut lets: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < fd.params.len() {
+            params.push(`__navi_arg${i}: _`.to_string());
+            lets.push(`let __navi_pat${i} = __navi_arg${i};`.to_string());
+            i += 1;
+        }
+        let code = `fn __navi_async(${params.join(", ")}) -> impl ::std::future::Future<Output = ${ret}> { async move { ${lets.join(" ")} __navi_body } }\n`.to_string();
+        let what = `async fn ${fd.name.value}`.to_string();
+        let name = `${file.name}[${what}@${fd.name.pos}]`.to_string();
+        let origin = &Origin {
+            file,
+            at: fd.name.pos,
+            spans: Vec::new(),
+            what,
+        };
+        let f = File::generated(name.as_str(), code, origin);
+        let (sf, errs) = parser::parse_file(f);
+        for d in errs.diags.iter() {
+            self.errorf(Some(sf.file), d.pos, d.msg.clone());
+        }
+        let g = match sf.items.first() {
+            Some(Item::Fn(g)) => *g,
+            _ => return,
+        };
+        // The new parameters, of the old types.
+        let mut ps: Vec<&Param> = Vec::new();
+        i = 0;
+        while i < fd.params.len() {
+            ps.push(&Param {
+                pat: g.params[i].pat,
+                ty: fd.params[i].ty,
+            });
+            i += 1;
+        }
+        // The lets' patterns are the old parameters'; the block ends with
+        // the old body.
+        let outer = match &g.body.unwrap().kind {
+            ExprKind::Block(b) => *b,
+            _ => return,
+        };
+        let tail = outer.tail.unwrap();
+        let (ab, ab_x, is_move) = match &tail.kind {
+            ExprKind::Async { body, is_move, .. } => match &body.kind {
+                ExprKind::Block(b) => (*b, *body, *is_move),
+                _ => return,
+            },
+            _ => return,
+        };
+        // (The block is where the function is, for what is said of it.)
+        outer.tail = Some(&Expr {
+            id: tail.id,
+            kind: ExprKind::Async {
+                pos: fd.name.pos,
+                body: ab_x,
+                is_move,
+            },
+        });
+        i = 0;
+        while i < fd.params.len() {
+            if let Stmt::Let(l) = ab.stmts[i] {
+                ab.stmts[i] = &Stmt::Let(&LetStmt {
+                    pos: l.pos,
+                    pat: fd.params[i].pat,
+                    ty: l.ty,
+                    init: l.init,
+                    els: l.els,
+                });
+            }
+            i += 1;
+        }
+        ab.tail = Some(body);
+        fd.params = ps;
+        fd.result = g.result;
+        fd.body = g.body;
+        fd.is_async = false;
+    }
+
     pub fn expand_thread_local(&mut self, file: &File, it: &Item) {
         // (A copy of the item: its declaration, which it points to,
         // changed in place.)

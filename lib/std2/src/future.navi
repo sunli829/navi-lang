@@ -1,6 +1,8 @@
 //! Asynchronous values, as Rust's std::future: Future (what async blocks
 //! and functions are, polled to completion), IntoFuture (what .await
-//! takes), ready, pending and poll_fn.
+//! takes), ready, pending and poll_fn; and, as functions (Rust's are
+//! macros, or the futures crate's), join, join3, join_all and select
+//! (docs/async.md).
 
 use crate::{
     fmt,
@@ -151,5 +153,185 @@ impl<T, F: FnMut(&mut Context) -> Poll<T>> Future for PollFn<F> {
 impl<F> fmt::Debug for PollFn<F> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("PollFn").finish()
+    }
+}
+
+// A future, then its value once it is ready, then nothing (taken): join's
+// parts.
+enum MaybeDone<F: Future> {
+    Future(F),
+    Done(F::Output),
+    Gone,
+}
+
+impl<F: Future> MaybeDone<F> {
+    // Polls the future if it is not done yet; whether it is done. (Unsafe:
+    // self must be pinned, the future not moved.)
+    unsafe fn poll_done(&mut self, cx: &mut Context) -> bool {
+        let v = match self {
+            MaybeDone::Future(f) => match unsafe { Pin::new_unchecked(f) }.poll(cx) {
+                Poll::Ready(v) => v,
+                Poll::Pending => return false,
+            },
+            MaybeDone::Done(_) => return true,
+            MaybeDone::Gone => crate::panic::panic("`join` polled after completion"),
+        };
+        *self = MaybeDone::Done(v);
+        true
+    }
+
+    // The value (it is done).
+    fn take(&mut self) -> F::Output {
+        match crate::mem::replace(self, MaybeDone::Gone) {
+            MaybeDone::Done(v) => v,
+            _ => crate::panic::panic("`join` polled after completion"),
+        }
+    }
+}
+
+/// A future running a and b at once: ready with both their values when
+/// both are (Rust's join! of two).
+pub fn join<A: Future, B: Future>(a: A, b: B) -> Join<A, B> {
+    Join {
+        a: MaybeDone::Future(a),
+        b: MaybeDone::Future(b),
+    }
+}
+
+/// join's.
+#[must_use]
+pub struct Join<A: Future, B: Future> {
+    a: MaybeDone<A>,
+    b: MaybeDone<B>,
+}
+
+impl<A: Future, B: Future> Future for Join<A, B> {
+    type Output = (A::Output, B::Output);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<(A::Output, B::Output)> {
+        // (The parts stay where they are: pinned with it.)
+        let this = unsafe { self.get_unchecked_mut() };
+        let a = unsafe { this.a.poll_done(cx) };
+        let b = unsafe { this.b.poll_done(cx) };
+        if a && b {
+            Poll::Ready((this.a.take(), this.b.take()))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// join of three.
+pub fn join3<A: Future, B: Future, C: Future>(a: A, b: B, c: C) -> Join3<A, B, C> {
+    Join3 {
+        a: MaybeDone::Future(a),
+        b: MaybeDone::Future(b),
+        c: MaybeDone::Future(c),
+    }
+}
+
+/// join3's.
+#[must_use]
+pub struct Join3<A: Future, B: Future, C: Future> {
+    a: MaybeDone<A>,
+    b: MaybeDone<B>,
+    c: MaybeDone<C>,
+}
+
+impl<A: Future, B: Future, C: Future> Future for Join3<A, B, C> {
+    type Output = (A::Output, B::Output, C::Output);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<(A::Output, B::Output, C::Output)> {
+        let this = unsafe { self.get_unchecked_mut() };
+        let a = unsafe { this.a.poll_done(cx) };
+        let b = unsafe { this.b.poll_done(cx) };
+        let c = unsafe { this.c.poll_done(cx) };
+        if a && b && c {
+            Poll::Ready((this.a.take(), this.b.take(), this.c.take()))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// A future running every future of iter at once: ready with their values
+/// in order when all are (the futures crate's join_all).
+pub fn join_all<I: crate::iter::IntoIterator>(iter: I) -> JoinAll<I::Item>
+where
+    I::Item: Future,
+{
+    let mut elems = crate::vec::Vec::new();
+    for f in iter {
+        elems.push(MaybeDone::Future(f));
+    }
+    JoinAll { elems }
+}
+
+/// join_all's (its futures on the heap, never moved: it may be).
+#[must_use]
+pub struct JoinAll<F: Future> {
+    elems: crate::vec::Vec<MaybeDone<F>>,
+}
+
+impl<F: Future> Unpin for JoinAll<F> {}
+
+impl<F: Future> Future for JoinAll<F> {
+    type Output = crate::vec::Vec<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<crate::vec::Vec<F::Output>> {
+        let this = Pin::get_mut(self);
+        let mut all = true;
+        for e in this.elems.iter_mut() {
+            if !unsafe { e.poll_done(cx) } {
+                all = false;
+            }
+        }
+        if !all {
+            return Poll::Pending;
+        }
+        let mut out = crate::vec::Vec::with_capacity(this.elems.len());
+        for e in this.elems.iter_mut() {
+            out.push(e.take());
+        }
+        Poll::Ready(out)
+    }
+}
+
+/// One of two values (the futures crate's, select's result).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+/// A future ready when the first of a and b is: Left with a's value and
+/// b, or Right with b's value and a (the futures crate's select; both
+/// polled in order, a first).
+pub fn select<A: Future + Unpin, B: Future + Unpin>(a: A, b: B) -> Select<A, B> {
+    Select {
+        inner: Some((a, b)),
+    }
+}
+
+/// select's.
+#[must_use]
+pub struct Select<A, B> {
+    inner: Option<(A, B)>,
+}
+
+impl<A: Future + Unpin, B: Future + Unpin> Future for Select<A, B> {
+    type Output = Either<(A::Output, B), (B::Output, A)>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        let this = Pin::get_mut(self);
+        let (mut a, mut b) = this.inner.take().expect("cannot poll Select twice");
+        if let Poll::Ready(v) = Pin::new(&mut a).poll(cx) {
+            return Poll::Ready(Either::Left((v, b)));
+        }
+        if let Poll::Ready(v) = Pin::new(&mut b).poll(cx) {
+            return Poll::Ready(Either::Right((v, a)));
+        }
+        this.inner = Some((a, b));
+        Poll::Pending
     }
 }
