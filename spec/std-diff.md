@@ -19,7 +19,7 @@ navi 的标准库照搬 Rust std：模块路径、类型名、trait 名、方法
 | `std::panic::{panic, assert, assert_msg, assert_eq, assert_ne, assert_eq_msg, assert_ne_msg, todo, unimplemented, unreachable}`（都在 prelude 里） | 代替对应的宏，带 `#[track_caller]`；`assert(cond)` 失败时的消息是 `assertion failed: 条件的原文`（同 Rust；由 `#[caller_args]` 传入）；自定义消息用 `assert_msg(cond, msg)`（Rust 的 `assert!(cond, "...")`，msg 同 `panic` 的参数）、`assert_eq_msg(a, b, `...`)`、`assert_ne_msg`；没有 `debug_assert!` 系列：只有一种构建模式，断言一直生效；`assert_eq<A: PartialEq<B> + Debug, B: Debug>(left: A, right: B)` 和宏一样允许两边类型不同；参数按值传，非 `Copy` 的会被 move（宏是借用），之后还要用时传引用：`assert_eq(&v, &expected)` |
 | `include_str(path)`、`include_bytes(path)` | Rust 的 `include_str!`、`include_bytes!`，做成编译器认识的函数（prelude 里）：参数是字符串字面量，路径相对于调用所在的文件；`include_bytes` 返回 `&'static [u8]`（Rust 是 `&'static [u8; N]`） |
 | `std::pin::pin(v)` | Rust 的 `pin!` |
-| 异步执行器（`std::task::{block_on, spawn, spawn_blocking, JoinHandle}`）和异步 IO（`std::net::aio`、`std::time::aio`）、`std::future::{join, select}` | Rust 的 std 不带执行器（language.md 1.11）；API 照 tokio 的常用部分（`spawn`、`spawn_blocking`、`JoinHandle`、`net::TcpListener`/`TcpStream`/`UdpSocket`、`time::sleep`/`timeout`/`interval`），细节在阶段 F 定 |
+| 异步执行器（`std::task::{block_on, spawn, spawn_blocking, JoinHandle}`）和异步 IO（`std::net`、`std::process`、`io::stdin`、`std::time` 的计时器；docs/async.md）、`std::future::{join, select}` | Rust 的 std 不带执行器（language.md 1.11）；API 照 tokio 的常用部分（`spawn`、`spawn_blocking`、`JoinHandle`、`net::TcpListener`/`TcpStream`/`UdpSocket`、`time::sleep`/`timeout`/`interval`），细节在阶段 F 定 |
 | `Location::args()` | 调用处参数的原文：调用的是带 `#[caller_args]` 的函数时才有，否则是 `""` |
 | `thread::cpu_count() -> usize` | CPU 数（同 Go 的 `runtime.NumCPU`） |
 | `std::bench::Bencher` | `navi bench` 用（Rust 里是不稳定的 `test::Bencher`）：`iter(f)` |

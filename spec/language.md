@@ -463,7 +463,7 @@ thread::scope(|s| {                         // 作用域线程：可以借用外
 **异步**（同 Rust 的 `async`/`.await`）：
 
 ```rust
-use std::{future::Future, task, time::Duration, net::aio::TcpListener};
+use std::{future::Future, task, time::Duration, net::TcpListener};
 
 async fn handle(mut s: TcpStream) -> std::io::Result<()> {
     let mut buf = [0u8; 1024];
