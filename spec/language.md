@@ -489,7 +489,7 @@ fn main() -> std::io::Result<()> {
   - `task::block_on(fut)`：在当前线程上运行 fut 直到完成，返回它的结果；第一次调用时启动执行器
   - `task::spawn(fut)`：在执行器的工作线程上并发运行（`fut: Future + Send + 'static`），返回 `JoinHandle`（它本身也是 Future）；`task::spawn_blocking(f)` 把阻塞的调用放到单独的线程池
   - 多线程的工作窃取调度，工作线程数默认是 CPU 数（`NAVI_WORKERS` 可改）；反应器用 epoll（Linux）、kqueue（macOS）、IOCP（Windows）
-  - 异步 IO 在 `std::net::aio`（`TcpListener`、`TcpStream`、`UdpSocket`）、`std::time::aio`（`sleep`、`timeout`、`interval`），同步的阻塞 API（`std::net`、`std::io`、`std::fs`）照样有
+  - 异步 IO（docs/async.md）：`std::net`（`TcpListener`、`TcpStream`、`UdpSocket`，同 tokio::net）、`std::process`（`Command`，同 tokio::process）、`io::stdin()` 只有异步的；`std::time` 的 `sleep`、`timeout`、`interval` 是异步的；`std::fs` 和标准输出、错误是同步的（同 Rust）；`AsyncRead`/`AsyncWrite` 同 tokio
   - 组合：`future::join(a, b)`、`future::select(a, b)`（先完成的那个，另一个被 drop）
 - `async` 的 trait 方法：trait 里可以写 `async fn`（同 Rust 1.75）
 
