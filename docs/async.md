@@ -68,3 +68,13 @@ docs/ownership.md 的阶段 F。目标：`async fn`/`async {}`/`.await` 同 Rust
 - `std::future`：`join`、`join3`、`join_all`、`select`（返回 `Either`，同 futures crate）。`select` 在 navi 里原是关键字（旧语义的 channel select），现在只有表达式位置的 `select {` 是 select 表达式，别处是普通名字（`token::keyword`、parser 的 `at_select`）。
 
 - `pin::pin(v)`（Rust 的 `pin!`）：std2 里的 `#[intrinsic]`，建 MIR 时造成 `Pin { pointer: &mut 临时值 }`；它的参数按“延长的 `&` 的操作数”处理（`Builder::extending`），所以 `let f = pin::pin(fut);` 的临时值活到块结束，语句里的活到语句结束（`mir::coroutine::pin_call`）。
+
+## 7. F2 的实现
+
+- 运行时（`lib/std2/src/task/executor.navi`，同 tokio 的多线程运行时和 Go 的调度器）：第一次用到时启动 `NAVI_WORKERS`（默认 CPU 数）个工作线程（都叫 `async-worker`，同 tokio 的 `tokio-runtime-worker`），活到进程结束。每个工作线程一个本地队列和一个“下一个运行”槽（运行中的任务唤醒的任务放这里；连续用 3 次后让给队列，同 tokio），外加全局注入队列（非工作线程调度的任务）；每 61 个任务先看一次全局队列和计时器（同 Go/tokio）；没活时从别的工作线程的队列尾部偷一半。空闲时：一个工作线程阻塞在轮询器上（超时为下一个计时器），其余睡在条件变量上；新工作先唤醒睡着的，没有就唤醒轮询器；轮询器返回时若有睡着的就唤醒一个接班轮询。本地队列现在是带锁的 `VecDeque`（以后可换成 tokio 的无锁环形队列）。
+- 任务：`Arc<Task>`，状态字（已排队/运行中/运行中被唤醒/完成/已取消）+ 类型擦除的 `Pin<Box<dyn Future<Output = ()> + Send>>`。用户的 future 包在 `TaskFuture` 里：poll 时 `catch_unwind`，结果（或 panic）写进 `JoinHandle` 共享的 `JoinState`；被 drop 时还没结果就写 `Cancelled`，所以 `abort`（置取消位并调度，工作线程 drop 它的 future）得到 `JoinError::Cancelled`。`JoinHandle`（`abort`、`is_finished`、`abort_handle`、`id`）、`AbortHandle`、`JoinError`（`is_cancelled`、`is_panic`、`into_panic`、`try_into_panic`，Display 同 tokio）、`Id`。
+- `spawn_blocking`：线程池（最多 512 个，空闲 10 秒退出，同 tokio），任务以 `Box<dyn Job + Send>`（`fn run(self: Box<Self>)`）排队。`block_on` 在工作线程上调用会 panic（同 tokio）。`yield_now`。
+- 轮询器（`sys/poller.navi`）：kqueue（`EVFILT_USER` 唤醒）、epoll + eventfd、IOCP（`PostQueuedCompletionStatus` 唤醒）；fd 注册（边沿触发）的接口留给 F3。
+- 计时器（`task/timer.navi`）：tokio 的分层时间轮（6 层 × 64 槽，1 ms 一格，每层一个占用位图）；`time::sleep`、`sleep_until`、`Sleep::reset`、`timeout`/`timeout_at`（`Elapsed`）、`interval`/`interval_at`（错过的 tick 立即补上，同 tokio 默认的 Burst）。计时器早于轮询器当前的超时时唤醒轮询器。
+- 编译器为此补的：dyn 方法支持 `self: Pin<&mut Self>`、`Pin<&Self>`、`Box<Self>` 接收者（`coherence::dyn_receiver`；mono 的 `dyn_receivers` 把包装里的胖指针拿出来传，被调实现拿到数据指针）；闭包里 `&mut` 接收者和传给 `&mut` 形参的实参是重借用（FnMut，同 Rust），不是移动；单独编译的 crate 里返回 `impl Trait` 的函数（async fn 都是）在用户单元里也从导出的函数体构建（它的 async 块、闭包的布局和代码在这里才知道），合并目标文件时同名符号只留一份；async fn 的函数体总是导出。
+- 测试：`tests/own/run/async_runtime`、`async_runtime_load`（NAVI_WORKERS 取 1、2、3、8 各跑数十次无挂起）、`tests/own/builderr/spawn_send`。

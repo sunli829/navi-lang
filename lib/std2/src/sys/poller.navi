@@ -1,0 +1,542 @@
+//! The operating system's readiness poller, the async runtime's reactor
+//! (docs/async.md: polled by an idle worker, as Go's netpoll): kqueue on
+//! macOS, epoll on Linux, an I/O completion port on Windows. A wait
+//! returns the events of what was registered (F3: sockets, pipes) or when
+//! another thread notifies it, or at its timeout.
+
+use crate::{
+    io,
+    option::Option::{self, None, Some},
+    result::Result::{Err, Ok},
+    time::Duration,
+    vec::Vec,
+};
+
+/// A readiness event: the registration's token and what it is ready for.
+#[derive(Clone, Copy, Debug)]
+pub struct Event {
+    pub token: usize,
+    pub readable: bool,
+    pub writable: bool,
+    /// The other end is closed (or an error): reads and writes will say.
+    pub closed: bool,
+}
+
+// How many events one wait takes at most.
+const EVENTS: usize = 256;
+
+// The timeout in milliseconds, rounded up (a timer is never early).
+#[cfg(not(target_os = "macos"))]
+fn millis(timeout: Option<Duration>) -> i32 {
+    match timeout {
+        None => -1,
+        Some(d) => {
+            let ns = d.as_nanos();
+            let ms = (ns + 999_999) / 1_000_000;
+            if ms > 0x7fff_ffff {
+                0x7fff_ffff
+            } else {
+                ms as i32
+            }
+        }
+    }
+}
+
+// --- macOS: kqueue
+// -------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Kevent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: usize,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn kqueue() -> i32;
+    fn kevent(
+        kq: i32,
+        changes: *const Kevent,
+        nchanges: i32,
+        events: *mut Kevent,
+        nevents: i32,
+        timeout: *const i64,
+    ) -> i32;
+    #[link_name = "close"]
+    fn kq_close(fd: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+const EVFILT_READ: i16 = -1;
+#[cfg(target_os = "macos")]
+const EVFILT_WRITE: i16 = -2;
+#[cfg(target_os = "macos")]
+const EVFILT_USER: i16 = -10;
+#[cfg(target_os = "macos")]
+const EV_ADD: u16 = 0x1;
+#[cfg(target_os = "macos")]
+const EV_DELETE: u16 = 0x2;
+#[cfg(target_os = "macos")]
+const EV_CLEAR: u16 = 0x20;
+#[cfg(target_os = "macos")]
+const EV_RECEIPT: u16 = 0x40;
+#[cfg(target_os = "macos")]
+const EV_ERROR: u16 = 0x4000;
+#[cfg(target_os = "macos")]
+const EV_EOF: u16 = 0x8000;
+#[cfg(target_os = "macos")]
+const NOTE_TRIGGER: u32 = 0x0100_0000;
+// The user event's identifier (registrations' are file descriptors).
+#[cfg(target_os = "macos")]
+const NOTIFY: usize = usize::MAX;
+
+/// The reactor's poller.
+#[cfg(target_os = "macos")]
+pub struct Poller {
+    kq: i32,
+}
+
+#[cfg(target_os = "macos")]
+fn kev(ident: usize, filter: i16, flags: u16, fflags: u32, udata: usize) -> Kevent {
+    Kevent {
+        ident,
+        filter,
+        flags,
+        fflags,
+        data: 0,
+        udata,
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Poller {
+    pub fn new() -> io::Result<Poller> {
+        let kq = unsafe { kqueue() };
+        if kq < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let p = Poller { kq };
+        p.change(&[kev(NOTIFY, EVFILT_USER, EV_ADD | EV_CLEAR, 0, NOTIFY)])?;
+        Ok(p)
+    }
+
+    // Applies changes, each one's error reported (EV_RECEIPT).
+    fn change(&self, cs: &[Kevent]) -> io::Result<()> {
+        let mut out: Vec<Kevent> = Vec::with_capacity(cs.len());
+        let mut changes: Vec<Kevent> = Vec::with_capacity(cs.len());
+        for c in cs.iter() {
+            let mut k = *c;
+            k.flags |= EV_RECEIPT;
+            changes.push(k);
+            out.push(kev(0, 0, 0, 0, 0));
+        }
+        let n = unsafe {
+            kevent(
+                self.kq,
+                changes.as_ptr(),
+                changes.len() as i32,
+                out.as_mut_ptr(),
+                out.len() as i32,
+                0usize as *const i64,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut i = 0;
+        while i < n as usize {
+            let e = out[i];
+            // (Deleting what was not added, ENOENT: not an error.)
+            if e.flags & EV_ERROR != 0 && e.data != 0 && e.data != 2 {
+                return Err(io::Error::from_raw_os_error(e.data as i32));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Registers fd (edge-triggered: an event when it becomes ready) with
+    /// token.
+    pub fn add(&self, fd: i32, token: usize, read: bool, write: bool) -> io::Result<()> {
+        let mut cs: Vec<Kevent> = Vec::new();
+        if read {
+            cs.push(kev(fd as usize, EVFILT_READ, EV_ADD | EV_CLEAR, 0, token));
+        }
+        if write {
+            cs.push(kev(fd as usize, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, token));
+        }
+        self.change(&cs)
+    }
+
+    /// Stops polling fd.
+    pub fn delete(&self, fd: i32) -> io::Result<()> {
+        self.change(&[
+            kev(fd as usize, EVFILT_READ, EV_DELETE, 0, 0),
+            kev(fd as usize, EVFILT_WRITE, EV_DELETE, 0, 0),
+        ])
+    }
+
+    /// Waits for events (at most until timeout; None: for ever) into
+    /// events; a notify ends the wait with none.
+    pub fn wait(&self, events: &mut Vec<Event>, timeout: Option<Duration>) -> io::Result<()> {
+        events.clear();
+        let mut buf: Vec<Kevent> = Vec::with_capacity(EVENTS);
+        let mut i = 0;
+        while i < EVENTS {
+            buf.push(kev(0, 0, 0, 0, 0));
+            i += 1;
+        }
+        let ts: [i64; 2] = match timeout {
+            Some(d) => [d.as_secs() as i64, d.subsec_nanos() as i64],
+            None => [0, 0],
+        };
+        let tp = match timeout {
+            Some(_) => &ts as *const [i64; 2] as *const i64,
+            None => 0usize as *const i64,
+        };
+        let n = unsafe {
+            kevent(
+                self.kq,
+                0usize as *const Kevent,
+                0,
+                buf.as_mut_ptr(),
+                EVENTS as i32,
+                tp,
+            )
+        };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        let mut i = 0;
+        while i < n as usize {
+            let k = buf[i];
+            i += 1;
+            if k.filter == EVFILT_USER {
+                continue;
+            }
+            let closed = k.flags & (EV_EOF | EV_ERROR) != 0;
+            events.push(Event {
+                token: k.udata,
+                readable: k.filter == EVFILT_READ,
+                writable: k.filter == EVFILT_WRITE,
+                closed,
+            });
+        }
+        Ok(())
+    }
+
+    /// Ends a wait (now or the next one).
+    pub fn notify(&self) -> io::Result<()> {
+        self.change(&[kev(NOTIFY, EVFILT_USER, 0, NOTE_TRIGGER, NOTIFY)])
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::ops::Drop for Poller {
+    fn drop(&mut self) {
+        unsafe { kq_close(self.kq) };
+    }
+}
+
+// --- Linux: epoll and an eventfd -------------------------------------------
+
+// struct epoll_event: packed on x86-64 (12 bytes), not on arm64 (16).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut EpollEvent) -> i32;
+    fn epoll_wait(ep: i32, evs: *mut EpollEvent, n: i32, ms: i32) -> i32;
+    fn eventfd(init: u32, flags: i32) -> i32;
+    #[link_name = "close"]
+    fn ep_close(fd: i32) -> i32;
+    #[link_name = "read"]
+    fn ep_read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    #[link_name = "write"]
+    fn ep_write(fd: i32, buf: *const u8, n: usize) -> isize;
+}
+
+#[cfg(target_os = "linux")]
+const EPOLLIN: u32 = 0x1;
+#[cfg(target_os = "linux")]
+const EPOLLOUT: u32 = 0x4;
+#[cfg(target_os = "linux")]
+const EPOLLERR: u32 = 0x8;
+#[cfg(target_os = "linux")]
+const EPOLLHUP: u32 = 0x10;
+#[cfg(target_os = "linux")]
+const EPOLLRDHUP: u32 = 0x2000;
+#[cfg(target_os = "linux")]
+const EPOLLET: u32 = 0x8000_0000;
+#[cfg(target_os = "linux")]
+const NOTIFY: u64 = u64::MAX;
+
+/// The reactor's poller.
+#[cfg(target_os = "linux")]
+pub struct Poller {
+    ep: i32,
+    efd: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl Poller {
+    pub fn new() -> io::Result<Poller> {
+        // EPOLL_CLOEXEC; EFD_CLOEXEC | EFD_NONBLOCK.
+        let ep = unsafe { epoll_create1(0x80000) };
+        if ep < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let efd = unsafe { eventfd(0, 0x80000 | 0x800) };
+        if efd < 0 {
+            let e = io::Error::last_os_error();
+            unsafe { ep_close(ep) };
+            return Err(e);
+        }
+        let p = Poller { ep, efd };
+        let mut ev = EpollEvent {
+            events: EPOLLIN | EPOLLET,
+            data: NOTIFY,
+        };
+        // EPOLL_CTL_ADD
+        if unsafe { epoll_ctl(ep, 1, efd, &mut ev as *mut EpollEvent) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(p)
+    }
+
+    /// Registers fd (edge-triggered) with token.
+    pub fn add(&self, fd: i32, token: usize, read: bool, write: bool) -> io::Result<()> {
+        let mut flags = EPOLLET;
+        if read {
+            flags |= EPOLLIN | EPOLLRDHUP;
+        }
+        if write {
+            flags |= EPOLLOUT;
+        }
+        let mut ev = EpollEvent {
+            events: flags,
+            data: token as u64,
+        };
+        if unsafe { epoll_ctl(self.ep, 1, fd, &mut ev as *mut EpollEvent) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Stops polling fd.
+    pub fn delete(&self, fd: i32) -> io::Result<()> {
+        let mut ev = EpollEvent { events: 0, data: 0 };
+        // EPOLL_CTL_DEL
+        if unsafe { epoll_ctl(self.ep, 2, fd, &mut ev as *mut EpollEvent) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Waits for events (at most until timeout; None: for ever) into
+    /// events; a notify ends the wait with none.
+    pub fn wait(&self, events: &mut Vec<Event>, timeout: Option<Duration>) -> io::Result<()> {
+        events.clear();
+        let mut buf: Vec<EpollEvent> = Vec::with_capacity(EVENTS);
+        let mut i = 0;
+        while i < EVENTS {
+            buf.push(EpollEvent { events: 0, data: 0 });
+            i += 1;
+        }
+        let n = unsafe { epoll_wait(self.ep, buf.as_mut_ptr(), EVENTS as i32, millis(timeout)) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        let mut i = 0;
+        while i < n as usize {
+            let ev = buf[i];
+            i += 1;
+            let data = ev.data;
+            let bits = ev.events;
+            if data == NOTIFY {
+                // (Reset: the next notify is an event again.)
+                let mut v: u64 = 0;
+                unsafe { ep_read(self.efd, &mut v as *mut u64 as *mut u8, 8) };
+                continue;
+            }
+            events.push(Event {
+                token: data as usize,
+                readable: bits & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0,
+                writable: bits & (EPOLLOUT | EPOLLHUP | EPOLLERR) != 0,
+                closed: bits & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Ends a wait (now or the next one).
+    pub fn notify(&self) -> io::Result<()> {
+        let v: u64 = 1;
+        if unsafe { ep_write(self.efd, &v as *const u64 as *const u8, 8) } < 0 {
+            let e = io::Error::last_os_error();
+            // (The counter full: a wake is pending anyway.)
+            if e.kind() != io::ErrorKind::WouldBlock {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl crate::ops::Drop for Poller {
+    fn drop(&mut self) {
+        unsafe {
+            ep_close(self.efd);
+            ep_close(self.ep);
+        }
+    }
+}
+
+// --- Windows: an I/O completion port ---------------------------------------
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OverlappedEntry {
+    key: usize,
+    overlapped: usize,
+    internal: usize,
+    bytes: u32,
+}
+
+#[cfg(target_os = "windows")]
+extern "C" {
+    fn CreateIoCompletionPort(file: usize, port: usize, key: usize, threads: u32) -> usize;
+    fn GetQueuedCompletionStatusEx(
+        port: usize,
+        entries: *mut OverlappedEntry,
+        count: u32,
+        removed: *mut u32,
+        ms: u32,
+        alertable: i32,
+    ) -> i32;
+    fn PostQueuedCompletionStatus(port: usize, bytes: u32, key: usize, overlapped: usize) -> i32;
+    #[link_name = "CloseHandle"]
+    fn port_close(h: usize) -> i32;
+    #[link_name = "GetLastError"]
+    fn port_error() -> u32;
+}
+
+#[cfg(target_os = "windows")]
+const NOTIFY: usize = usize::MAX;
+
+/// The reactor's poller.
+#[cfg(target_os = "windows")]
+pub struct Poller {
+    port: usize,
+}
+
+#[cfg(target_os = "windows")]
+impl Poller {
+    pub fn new() -> io::Result<Poller> {
+        let port = unsafe { CreateIoCompletionPort(usize::MAX, 0, 0, 0) };
+        if port == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Poller { port })
+    }
+
+    /// Waits for events (at most until timeout; None: for ever) into
+    /// events; a notify ends the wait with none.
+    pub fn wait(&self, events: &mut Vec<Event>, timeout: Option<Duration>) -> io::Result<()> {
+        events.clear();
+        let mut buf: Vec<OverlappedEntry> = Vec::with_capacity(EVENTS);
+        let mut i = 0;
+        while i < EVENTS {
+            buf.push(OverlappedEntry {
+                key: 0,
+                overlapped: 0,
+                internal: 0,
+                bytes: 0,
+            });
+            i += 1;
+        }
+        let mut n: u32 = 0;
+        let ms = millis(timeout);
+        let ok = unsafe {
+            GetQueuedCompletionStatusEx(
+                self.port,
+                buf.as_mut_ptr(),
+                EVENTS as u32,
+                &mut n as *mut u32,
+                if ms < 0 { 0xffff_ffff } else { ms as u32 },
+                0,
+            )
+        };
+        if ok == 0 {
+            // WAIT_TIMEOUT
+            if unsafe { port_error() } == 258 {
+                return Ok(());
+            }
+            return Err(io::Error::last_os_error());
+        }
+        let mut i = 0;
+        while i < n as usize {
+            let e = buf[i];
+            i += 1;
+            if e.key == NOTIFY {
+                continue;
+            }
+            events.push(Event {
+                token: e.key,
+                readable: true,
+                writable: true,
+                closed: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Ends a wait (now or the next one).
+    pub fn notify(&self) -> io::Result<()> {
+        if unsafe { PostQueuedCompletionStatus(self.port, 0, NOTIFY, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl crate::ops::Drop for Poller {
+    fn drop(&mut self) {
+        unsafe { port_close(self.port) };
+    }
+}
+
+unsafe impl crate::marker::Send for Poller {}
+unsafe impl crate::marker::Sync for Poller {}

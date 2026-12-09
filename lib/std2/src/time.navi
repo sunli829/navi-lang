@@ -4,6 +4,7 @@
 use crate::{
     cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
     fmt,
+    future::Future,
     ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Sub, SubAssign},
     option::Option::{self, None, Some},
     result::Result::{self, Err, Ok},
@@ -601,5 +602,231 @@ impl fmt::Debug for SystemTime {
             .field("tv_sec", &(s as i64))
             .field("tv_nsec", &(ns as i64))
             .finish()
+    }
+}
+
+// --- Async timers (docs/async.md, as tokio::time)
+// --------------------------------
+
+/// A future ready at its deadline (sleep, sleep_until), on the async
+/// runtime's timers.
+#[must_use]
+pub struct Sleep {
+    deadline: Instant,
+    entry: Option<crate::sync::Arc<crate::task::timer::Entry>>,
+}
+
+/// A future ready after duration.
+pub fn sleep(duration: Duration) -> Sleep {
+    let deadline = match Instant::now().checked_add(duration) {
+        Some(d) => d,
+        // (Far enough: the timers' farthest.)
+        None => Instant::now() + Duration::from_secs(86400 * 365 * 30),
+    };
+    sleep_until(deadline)
+}
+
+/// A future ready at deadline.
+pub fn sleep_until(deadline: Instant) -> Sleep {
+    Sleep {
+        deadline,
+        entry: None,
+    }
+}
+
+impl Sleep {
+    /// Its deadline.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Whether its deadline has passed.
+    pub fn is_elapsed(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// A new deadline (pending again until then).
+    pub fn reset(self: crate::pin::Pin<&mut Self>, deadline: Instant) {
+        let this = crate::pin::Pin::get_mut(self);
+        if let Some(e) = this.entry.take() {
+            e.cancel();
+        }
+        this.deadline = deadline;
+    }
+}
+
+impl crate::future::Future for Sleep {
+    type Output = ();
+
+    fn poll(
+        self: crate::pin::Pin<&mut Self>,
+        cx: &mut crate::task::Context,
+    ) -> crate::task::Poll<()> {
+        let this = crate::pin::Pin::get_mut(self);
+        if Instant::now() >= this.deadline {
+            return crate::task::Poll::Ready(());
+        }
+        if this.entry.is_none() {
+            let rt = crate::task::executor_runtime();
+            let e =
+                crate::sync::Arc::new(crate::task::timer::Entry::new(rt.tick_of(this.deadline)));
+            e.set_waker(cx.waker());
+            if !rt.add_timer(e.clone()) {
+                return crate::task::Poll::Ready(());
+            }
+            this.entry = Some(e);
+            return crate::task::Poll::Pending;
+        }
+        let e = this.entry.as_ref().unwrap();
+        e.set_waker(cx.waker());
+        if e.fired() {
+            return crate::task::Poll::Ready(());
+        }
+        crate::task::Poll::Pending
+    }
+}
+
+impl crate::ops::Drop for Sleep {
+    fn drop(&mut self) {
+        if let Some(e) = &self.entry {
+            e.cancel();
+        }
+    }
+}
+
+impl fmt::Debug for Sleep {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Sleep")
+            .field("deadline", &self.deadline)
+            .finish()
+    }
+}
+
+/// timeout's error: the deadline passed first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Elapsed(());
+
+impl fmt::Display for Elapsed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("deadline has elapsed")
+    }
+}
+
+impl crate::error::Error for Elapsed {}
+
+/// future, unless duration passes first: Err(Elapsed) then (the future is
+/// dropped). As tokio::time::timeout.
+pub fn timeout<F: crate::future::IntoFuture>(
+    duration: Duration,
+    future: F,
+) -> Timeout<F::IntoFuture> {
+    Timeout {
+        future: future.into_future(),
+        sleep: sleep(duration),
+    }
+}
+
+/// timeout, until deadline.
+pub fn timeout_at<F: crate::future::IntoFuture>(
+    deadline: Instant,
+    future: F,
+) -> Timeout<F::IntoFuture> {
+    Timeout {
+        future: future.into_future(),
+        sleep: sleep_until(deadline),
+    }
+}
+
+/// timeout's.
+#[must_use]
+pub struct Timeout<F> {
+    future: F,
+    sleep: Sleep,
+}
+
+impl<F> Timeout<F> {
+    /// The future.
+    pub fn into_inner(self) -> F {
+        self.future
+    }
+
+    pub fn get_ref(&self) -> &F {
+        &self.future
+    }
+}
+
+impl<F: crate::future::Future> crate::future::Future for Timeout<F> {
+    type Output = Result<F::Output, Elapsed>;
+
+    fn poll(
+        self: crate::pin::Pin<&mut Self>,
+        cx: &mut crate::task::Context,
+    ) -> crate::task::Poll<Result<F::Output, Elapsed>> {
+        // (future stays where it is: pinned with this.)
+        let this = unsafe { self.get_unchecked_mut() };
+        let fut = unsafe { crate::pin::Pin::new_unchecked(&mut this.future) };
+        if let crate::task::Poll::Ready(v) = fut.poll(cx) {
+            return crate::task::Poll::Ready(Ok(v));
+        }
+        match crate::pin::Pin::new(&mut this.sleep).poll(cx) {
+            crate::task::Poll::Ready(()) => crate::task::Poll::Ready(Err(Elapsed(()))),
+            crate::task::Poll::Pending => crate::task::Poll::Pending,
+        }
+    }
+}
+
+/// Ticks every period, the first at once (as tokio::time::interval; ticks
+/// missed while the task was late come at once, tokio's
+/// MissedTickBehavior::Burst).
+pub fn interval(period: Duration) -> Interval {
+    interval_at(Instant::now(), period)
+}
+
+/// interval, the first tick at start.
+pub fn interval_at(start: Instant, period: Duration) -> Interval {
+    if period.is_zero() {
+        crate::panic::panic("`period` must be non-zero.");
+    }
+    Interval {
+        next: start,
+        period,
+        sleep: sleep_until(start),
+    }
+}
+
+/// interval's.
+#[derive(Debug)]
+pub struct Interval {
+    next: Instant,
+    period: Duration,
+    sleep: Sleep,
+}
+
+impl Interval {
+    /// The next tick: when it was due.
+    pub async fn tick(&mut self) -> Instant {
+        crate::future::poll_fn(|cx: &mut crate::task::Context| self.poll_tick(cx)).await
+    }
+
+    /// tick's poll.
+    pub fn poll_tick(&mut self, cx: &mut crate::task::Context) -> crate::task::Poll<Instant> {
+        if let crate::task::Poll::Pending = crate::pin::Pin::new(&mut self.sleep).poll(cx) {
+            return crate::task::Poll::Pending;
+        }
+        let at = self.next;
+        self.next = at + self.period;
+        crate::pin::Pin::new(&mut self.sleep).reset(self.next);
+        crate::task::Poll::Ready(at)
+    }
+
+    /// The next tick from now on (the next is a period away).
+    pub fn reset(&mut self) {
+        self.next = Instant::now() + self.period;
+        crate::pin::Pin::new(&mut self.sleep).reset(self.next);
+    }
+
+    /// Its period.
+    pub fn period(&self) -> Duration {
+        self.period
     }
 }

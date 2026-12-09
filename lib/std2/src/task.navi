@@ -1,7 +1,13 @@
-//! Asynchronous tasks' plumbing, as Rust's std::task: Poll, Context, Waker
-//! (a RawWaker and its vtable), and Wake for wakers made from an Arc. (The
-//! executor, block_on and spawn, comes with phase F2: docs/async.md.)
+//! Asynchronous tasks, as Rust's std::task: Poll, Context, Waker (a
+//! RawWaker and its vtable), and Wake for wakers made from an Arc; and,
+//! as tokio's (docs/async.md: navi's std runs them), the runtime: spawn,
+//! spawn_blocking, JoinHandle, yield_now and block_on.
 
+mod executor;
+pub(crate) mod timer;
+
+pub(crate) use self::executor::runtime as executor_runtime;
+pub use self::executor::{AbortHandle, Id, JoinError, JoinHandle};
 use crate::{
     fmt,
     marker::{Send, Sync, Unpin},
@@ -320,9 +326,16 @@ impl Wake for ThreadWaker {
 }
 
 /// Runs fut to completion on the current thread: polls it, and parks the
-/// thread while it is pending until its waker is woken (as the futures
-/// crate's executor::block_on; docs/async.md).
+/// thread while it is pending until its waker is woken (spawned tasks,
+/// timers and I/O run on the runtime's workers meanwhile). Panics on one
+/// of the workers (it would hold the worker: await the future instead), as
+/// tokio's.
 pub fn block_on<F: crate::future::Future>(fut: F) -> F::Output {
+    if executor::on_worker() {
+        crate::panic::panic(
+            "Cannot start a runtime from within a runtime. This happens because a function (like `block_on`) attempted to block the current thread while the thread is being used to drive asynchronous tasks.",
+        );
+    }
     let mut fut = fut;
     // (fut is not moved again: pinned where it is.)
     let mut fut = unsafe { crate::pin::Pin::new_unchecked(&mut fut) };
@@ -334,4 +347,39 @@ pub fn block_on<F: crate::future::Future>(fut: F) -> F::Output {
             Poll::Pending => crate::thread::park(),
         }
     }
+}
+
+/// Runs future on the runtime's worker threads, concurrently with the
+/// caller: its handle (a future of its result; dropping it lets the task
+/// run on). As tokio::spawn.
+pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: crate::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    executor::spawn(future)
+}
+
+/// Runs f, which blocks (file I/O, a long computation), on a pool of
+/// threads of its own, not the workers: its handle. As tokio's.
+pub fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
+where
+    F: crate::ops::FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    executor::spawn_blocking(f)
+}
+
+/// Lets the other tasks run: pending once (waking itself), then ready.
+pub async fn yield_now() {
+    let mut yielded = false;
+    crate::future::poll_fn(|cx: &mut Context| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }
