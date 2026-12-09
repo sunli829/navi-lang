@@ -124,11 +124,74 @@ impl ExitStatus {
 }
 
 impl crate::fmt::Display for ExitStatus {
+    // (As Rust's: "exit status: 3", "signal: 9 (SIGKILL)"; Windows "exit
+    // code: 3".)
+    #[cfg(not(target_os = "windows"))]
     fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-        match self.code() {
-            Some(c) => f.write_fmt(`exit status: ${c}`),
-            None => f.write_fmt(`signal: ${self.raw & 0x7f}`),
+        if let Some(c) = self.code() {
+            return f.write_fmt(`exit status: ${c}`);
         }
+        let s = self.raw & 0x7f;
+        let core = if self.raw & 0x80 != 0 {
+            " (core dumped)"
+        } else {
+            ""
+        };
+        match signal_name(s) {
+            Some(n) => f.write_fmt(`signal: ${s} (${n})${core}`),
+            None => f.write_fmt(`signal: ${s}${core}`),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        if (self.raw as u32) & 0x8000_0000 != 0 {
+            f.write_fmt(`exit code: ${self.raw as u32:#x}`)
+        } else {
+            f.write_fmt(`exit code: ${self.raw}`)
+        }
+    }
+}
+
+// A signal's name (the ones POSIX numbers alike, and the platform's).
+#[cfg(not(target_os = "windows"))]
+fn signal_name(s: i32) -> Option<&'static str> {
+    match s {
+        1 => Some("SIGHUP"),
+        2 => Some("SIGINT"),
+        3 => Some("SIGQUIT"),
+        4 => Some("SIGILL"),
+        5 => Some("SIGTRAP"),
+        6 => Some("SIGABRT"),
+        8 => Some("SIGFPE"),
+        9 => Some("SIGKILL"),
+        11 => Some("SIGSEGV"),
+        13 => Some("SIGPIPE"),
+        14 => Some("SIGALRM"),
+        15 => Some("SIGTERM"),
+        _ => platform_signal_name(s),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_signal_name(s: i32) -> Option<&'static str> {
+    match s {
+        10 => Some("SIGBUS"),
+        12 => Some("SIGSYS"),
+        30 => Some("SIGUSR1"),
+        31 => Some("SIGUSR2"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn platform_signal_name(s: i32) -> Option<&'static str> {
+    match s {
+        7 => Some("SIGBUS"),
+        10 => Some("SIGUSR1"),
+        12 => Some("SIGUSR2"),
+        31 => Some("SIGSYS"),
+        _ => None,
     }
 }
 
@@ -140,25 +203,80 @@ pub struct Output {
     pub stderr: Vec<u8>,
 }
 
-/// What a child's standard stream is: this process's, nothing, or a pipe.
-#[derive(Debug)]
-pub struct Stdio(u8);
+/// What a child's standard stream is: this process's, nothing, a pipe, or
+/// another child's piped stream (ChildStdout::try_into, as tokio's).
+pub struct Stdio {
+    kind: u8,
+    fd: Option<crate::sys::FileDesc>,
+}
 
 const INHERIT: u8 = 0;
 const NULL: u8 = 1;
 const PIPED: u8 = 2;
+const GIVEN: u8 = 3;
 
 impl Stdio {
     pub fn inherit() -> Stdio {
-        Stdio(INHERIT)
+        Stdio {
+            kind: INHERIT,
+            fd: None,
+        }
     }
 
     pub fn null() -> Stdio {
-        Stdio(NULL)
+        Stdio {
+            kind: NULL,
+            fd: None,
+        }
     }
 
     pub fn piped() -> Stdio {
-        Stdio(PIPED)
+        Stdio {
+            kind: PIPED,
+            fd: None,
+        }
+    }
+
+    fn given(fd: crate::sys::FileDesc) -> Stdio {
+        Stdio {
+            kind: GIVEN,
+            fd: Some(fd),
+        }
+    }
+}
+
+impl crate::fmt::Debug for Stdio {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str(match self.kind {
+            INHERIT => "Inherit",
+            NULL => "Null",
+            PIPED => "MakePipe",
+            _ => "Fd(..)",
+        })
+    }
+}
+
+impl crate::convert::TryFrom<ChildStdin> for Stdio {
+    type Error = io::Error;
+
+    fn try_from(s: ChildStdin) -> io::Result<Stdio> {
+        Ok(Stdio::given(s.p.into_fd()?))
+    }
+}
+
+impl crate::convert::TryFrom<ChildStdout> for Stdio {
+    type Error = io::Error;
+
+    fn try_from(s: ChildStdout) -> io::Result<Stdio> {
+        Ok(Stdio::given(s.p.into_fd()?))
+    }
+}
+
+impl crate::convert::TryFrom<ChildStderr> for Stdio {
+    type Error = io::Error;
+
+    fn try_from(s: ChildStderr) -> io::Result<Stdio> {
+        Ok(Stdio::given(s.p.into_fd()?))
     }
 }
 
@@ -173,6 +291,8 @@ pub struct Command {
     env: Vec<(OsString, Option<OsString>)>,
     cwd: Option<PathBuf>,
     stdio: [Option<u8>; 3],
+    // (Another child's streams given: GIVEN.)
+    given: [Option<crate::sys::FileDesc>; 3],
     kill_on_drop: bool,
 }
 
@@ -185,6 +305,7 @@ impl Command {
             env: Vec::new(),
             cwd: None,
             stdio: [None, None, None],
+            given: [None, None, None],
             kill_on_drop: false,
         }
     }
@@ -247,17 +368,20 @@ impl Command {
     }
 
     pub fn stdin(&mut self, s: Stdio) -> &mut Command {
-        self.stdio[0] = Some(s.0);
+        self.stdio[0] = Some(s.kind);
+        self.given[0] = s.fd;
         self
     }
 
     pub fn stdout(&mut self, s: Stdio) -> &mut Command {
-        self.stdio[1] = Some(s.0);
+        self.stdio[1] = Some(s.kind);
+        self.given[1] = s.fd;
         self
     }
 
     pub fn stderr(&mut self, s: Stdio) -> &mut Command {
-        self.stdio[2] = Some(s.0);
+        self.stdio[2] = Some(s.kind);
+        self.given[2] = s.fd;
         self
     }
 
@@ -312,6 +436,12 @@ impl Command {
                 kinds[i] = crate::sys::STDIO_INHERIT;
             } else if k == NULL {
                 kinds[i] = crate::sys::STDIO_NULL;
+            } else if k == GIVEN {
+                kinds[i] = crate::sys::STDIO_FD;
+                fds[i] = match &self.given[i] {
+                    Some(fd) => fd.raw(),
+                    None => -1,
+                };
             } else {
                 let (r, w) = crate::sys::pipe_pair()?;
                 let (child, parent) = if i == 0 { (r, w) } else { (w, r) };
@@ -582,6 +712,14 @@ impl Pipe {
     fn poll_flush(&mut self, _cx: &mut Context) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+
+    // The descriptor, no longer polled, blocking again (for a child).
+    fn into_fd(self) -> io::Result<crate::sys::FileDesc> {
+        let Pipe { reg, fd } = self;
+        drop(reg);
+        crate::sys::set_blocking(fd.raw())?;
+        Ok(fd)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -632,6 +770,14 @@ impl Pipe {
 
     fn poll_flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         Pin::new(&mut self.b).poll_flush(cx)
+    }
+
+    // The handle (none while a read or write of it is going on).
+    fn into_fd(self) -> io::Result<crate::sys::FileDesc> {
+        match self.b.into_inner() {
+            Some(PipeFile(fd)) => Ok(fd),
+            None => Err(io::Error::new(io::ErrorKind::Other, "the pipe is in use")),
+        }
     }
 }
 

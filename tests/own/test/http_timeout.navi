@@ -1,0 +1,386 @@
+// A client's timeout on a whole HTTP/1.1 request (connecting, sending,
+// the response's head and its body; Go's Client.Timeout, reqwest's total
+// timeout), over fresh and kept-alive connections: a body that keeps
+// coming slowly times out too, a late head, a server that accepts and
+// says nothing, one that never accepts. And a server's read timeout that
+// is a deadline: a client sending its request a byte at a time does not
+// extend it.
+//
+// (From tests/run/http_timeout.navi, whose std::http std2 does not have:
+// a small HTTP/1.1 client and server over raw TCP here, the timeouts
+// std::time::timeout. Left out: HTTP/2 and https (no HTTP/2 or TLS in
+// std2; kept-alive connections stand for HTTP/2's one connection), and
+// the client's separate connect timeout bounding a TLS handshake.)
+use std::{
+    io::{self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, aio::BufReader},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::aio::mpsc,
+    task::{self, JoinHandle, block_on},
+    time::{self, Duration, Instant},
+};
+
+// --- The server
+
+// "/" answers "ok"; "/slow" a body of 50 bytes, one every 20 ms (a second
+// in all); "/late" "ok" after 600 ms. head_deadline: how long a request's
+// head may take to come, from the connection or the previous response.
+// Each connection's end goes to report: "served N" or "timed out after N".
+async fn serve(
+    head_deadline: Option<Duration>,
+    report: mpsc::UnboundedSender<String>,
+) -> (SocketAddr, JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = task::spawn(async move {
+        loop {
+            let (s, _) = match l.accept().await {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let rep = report.clone();
+            task::spawn(async move {
+                let end = connection(BufReader::new(s), head_deadline).await;
+                let _ = rep.send(end);
+            });
+        }
+    });
+    (addr, h)
+}
+
+async fn connection(mut s: BufReader<TcpStream>, head_deadline: Option<Duration>) -> String {
+    let mut served = 0;
+    loop {
+        let t0 = Instant::now();
+        let head = match head_deadline {
+            Some(d) => match time::timeout(d, read_request(&mut s)).await {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = s
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let ms = t0.elapsed().as_millis();
+                    return `timed out after ${ms} ms`.to_string();
+                }
+            },
+            None => read_request(&mut s).await,
+        };
+        let path = match head {
+            Ok(Some(p)) => p,
+            // The end, or an error.
+            _ => return `served ${served}`.to_string(),
+        };
+        if respond(s.get_mut(), path.as_str()).await.is_err() {
+            return `served ${served}`.to_string();
+        }
+        served += 1;
+    }
+}
+
+// A request's head: its path (None at the end of the stream).
+async fn read_request(s: &mut BufReader<TcpStream>) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    if s.read_line(&mut line).await? == 0 {
+        return Ok(None);
+    }
+    let path = match line.split(' ').nth(1) {
+        Some(p) => p.to_string(),
+        None => return Err(io::Error::new(io::ErrorKind::InvalidData, "request line")),
+    };
+    loop {
+        let mut h = String::new();
+        if s.read_line(&mut h).await? == 0 {
+            return Ok(None);
+        }
+        if h == "\r\n" {
+            return Ok(Some(path));
+        }
+    }
+}
+
+async fn respond(w: &mut TcpStream, path: &str) -> io::Result<()> {
+    if path == "/slow" {
+        w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n")
+            .await?;
+        for _ in 0..50 {
+            time::sleep(Duration::from_millis(20)).await;
+            w.write_all(b"x").await?;
+        }
+        return Ok(());
+    }
+    if path == "/late" {
+        time::sleep(Duration::from_millis(600)).await;
+    }
+    w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+}
+
+// --- The client
+
+#[derive(Debug)]
+enum GetError {
+    Timeout,
+    Io(io::Error),
+}
+
+struct Client {
+    addr: SocketAddr,
+    timeout: Option<Duration>,
+    keep_alive: bool,
+    conn: Option<BufReader<TcpStream>>,
+    connects: usize,
+}
+
+impl Client {
+    fn new(addr: SocketAddr, timeout: Option<Duration>, keep_alive: bool) -> Client {
+        Client {
+            addr,
+            timeout,
+            keep_alive,
+            conn: None,
+            connects: 0,
+        }
+    }
+
+    // GET path within the client's timeout: the body.
+    async fn get(&mut self, path: &str) -> Result<String, GetError> {
+        let t = self.timeout;
+        self.get_within(path, t).await
+    }
+
+    // GET path within t (a request's own timeout). A connection is kept
+    // for the next request only when the exchange ended well.
+    async fn get_within(&mut self, path: &str, t: Option<Duration>) -> Result<String, GetError> {
+        let conn = self.conn.take();
+        if conn.is_none() {
+            self.connects += 1;
+        }
+        let r = match t {
+            Some(d) => time::timeout(d, request(conn, self.addr, path)).await,
+            None => Ok(request(conn, self.addr, path).await),
+        };
+        match r {
+            Err(_) => Err(GetError::Timeout),
+            Ok(Ok((c, body))) => {
+                if self.keep_alive {
+                    self.conn = Some(c);
+                }
+                Ok(body)
+            }
+            Ok(Err(e)) => Err(GetError::Io(e)),
+        }
+    }
+}
+
+// One exchange, on conn or a new connection to addr.
+async fn request(
+    conn: Option<BufReader<TcpStream>>,
+    addr: SocketAddr,
+    path: &str,
+) -> io::Result<(BufReader<TcpStream>, String)> {
+    let mut c = match conn {
+        Some(c) => c,
+        None => BufReader::new(TcpStream::connect(addr).await?),
+    };
+    let req = `GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`.to_string();
+    c.get_mut().write_all(req.as_bytes()).await?;
+    let mut status = String::new();
+    c.read_line(&mut status).await?;
+    if !status.starts_with("HTTP/1.1 200") {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, status));
+    }
+    let mut len = 0;
+    loop {
+        let mut h = String::new();
+        if c.read_line(&mut h).await? == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "head"));
+        }
+        if h == "\r\n" {
+            break;
+        }
+        if let Some(v) = h.strip_prefix("Content-Length: ") {
+            len = v.trim().parse::<usize>().unwrap();
+        }
+    }
+    let mut body = Vec::new();
+    body.resize(len, 0);
+    c.read_exact(&mut body).await?;
+    Ok((c, String::from_utf8(body).unwrap()))
+}
+
+fn is_timeout(r: &Result<String, GetError>) -> bool {
+    match r {
+        Err(GetError::Timeout) => true,
+        _ => false,
+    }
+}
+
+// --- The tests
+
+fn total_timeout(keep_alive: bool) {
+    block_on(async {
+        let (rep, _ends) = mpsc::unbounded_channel::<String>();
+        let (addr, srv) = serve(None, rep).await;
+        let mut c = Client::new(addr, Some(Duration::from_millis(300)), keep_alive);
+        // Fast: fine, and a kept-alive connection is used again. (Their own
+        // timeout: a slow machine may take more than 300 ms.)
+        let big = Some(Duration::from_secs(20));
+        assert_eq(c.get_within("/", big).await.unwrap(), "ok");
+        assert_eq(c.get_within("/", big).await.unwrap(), "ok");
+        assert_eq(c.connects, if keep_alive { 1 } else { 2 });
+        // The head comes at once, the body over a second: the request
+        // fails at its deadline, though each byte comes within 20 ms.
+        let t0 = Instant::now();
+        let r = c.get("/slow").await;
+        let took = t0.elapsed();
+        assert(is_timeout(&r));
+        assert(took >= Duration::from_millis(300) && took < Duration::from_secs(10));
+        // A late head.
+        assert(is_timeout(&c.get("/late").await));
+        // The client goes on (a connection that timed out is not used
+        // again), and a request's own timeout replaces the client's.
+        let before = c.connects;
+        assert_eq(c.get_within("/", big).await.unwrap(), "ok");
+        assert_eq(c.connects, before + 1);
+        assert_eq(c.get_within("/slow", big).await.unwrap().len(), 50);
+        // Without a timeout the slow body is read whole.
+        let mut c2 = Client::new(addr, None, keep_alive);
+        assert_eq(c2.get("/slow").await.unwrap(), "x".repeat(50));
+        srv.abort();
+    });
+}
+
+#[test]
+fn fresh_connections_total_timeout() {
+    total_timeout(false);
+}
+
+#[test]
+fn kept_alive_total_timeout() {
+    total_timeout(true);
+}
+
+// A per-read timeout (each read anew) is not a whole request's: the slow
+// body's bytes each come in time, so it is read whole.
+#[test]
+fn a_timeout_per_read_lets_a_slow_body_through() {
+    block_on(async {
+        let (rep, _ends) = mpsc::unbounded_channel::<String>();
+        let (addr, srv) = serve(None, rep).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        // The head and 50 bytes.
+        while got.len() < 39 + 50 {
+            let n = time::timeout(Duration::from_secs(2), s.read(&mut buf))
+                .await
+                .expect("a read timed out")
+                .unwrap();
+            assert(n > 0);
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq(got.len(), 39 + 50);
+        assert(got.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert(got.ends_with(b"x".repeat(50).as_slice()));
+        srv.abort();
+    });
+}
+
+// A listener that accepts and never answers (nor reads), and one that
+// never accepts: the client's timeout ends the request.
+#[test]
+fn a_silent_server_times_out() {
+    block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = l.local_addr().unwrap();
+        let holder = task::spawn(async move {
+            let mut held: Vec<TcpStream> = Vec::new();
+            loop {
+                match l.accept().await {
+                    Ok((s, _)) => held.push(s),
+                    Err(_) => break,
+                }
+            }
+        });
+        let never = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let never_addr = never.local_addr().unwrap();
+        for addr in [silent, never_addr] {
+            for keep_alive in [false, true] {
+                let mut c = Client::new(addr, Some(Duration::from_millis(200)), keep_alive);
+                let t0 = Instant::now();
+                assert(is_timeout(&c.get("/").await));
+                let took = t0.elapsed();
+                assert(took >= Duration::from_millis(200) && took < Duration::from_secs(10));
+            }
+        }
+        // A greeting that never comes (as a TLS server's hello): connecting
+        // and the first line, within 200 ms.
+        let t0 = Instant::now();
+        let r = time::timeout(Duration::from_millis(200), async {
+            let mut s = BufReader::new(TcpStream::connect(silent).await.unwrap());
+            let mut line = String::new();
+            s.read_line(&mut line).await.unwrap();
+            line
+        })
+        .await;
+        assert(r.is_err());
+        assert(t0.elapsed() < Duration::from_secs(10));
+        holder.abort();
+        drop(never);
+    });
+}
+
+// The server's read timeout is a deadline for the request's head: a client
+// sending its request a byte at a time (20 ms apart, 3 s in all) does not
+// extend it. The same request sent at once is served.
+#[test]
+fn server_read_timeout_is_a_deadline() {
+    block_on(async {
+        let (rep, mut ends) = mpsc::unbounded_channel::<String>();
+        let (addr, srv) = serve(Some(Duration::from_secs(1)), rep).await;
+        let pad = "a".repeat(120);
+        let req = `GET / HTTP/1.1\r\nHost: x\r\nX-Pad: ${pad}\r\n\r\n`.to_string();
+        let req = req.as_bytes();
+        assert(req.len() >= 150);
+
+        // At once: served, then the client's end.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req).await.unwrap();
+        let mut head = [0u8; 15];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq(&head, b"HTTP/1.1 200 OK");
+        drop(s);
+        let end = time::timeout(Duration::from_secs(20), ends.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq(end, "served 1");
+
+        // A byte at a time: closed (or answered 408) before the request was
+        // all sent.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let t0 = Instant::now();
+        let mut sent = 0;
+        while sent < req.len() {
+            if s.write_all(&req[sent..sent + 1]).await.is_err() {
+                break;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+            sent += 1;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let _ = time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(out.as_slice()).to_string();
+        assert(!text.starts_with("HTTP/1.1 200"));
+        assert(t0.elapsed() < Duration::from_secs(20));
+        let end = time::timeout(Duration::from_secs(20), ends.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert(end.starts_with("timed out after "));
+        srv.abort();
+    });
+}

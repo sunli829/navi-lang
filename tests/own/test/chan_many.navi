@@ -1,0 +1,124 @@
+// 10000 async tasks wait on one source of values: each value (or permit, or
+// notification) wakes exactly one of them, not all of them.
+//
+// (The old test had 10000 green threads receiving from one cloned mpmc
+// channel. With ownership semantics an mpsc channel has one receiver and
+// std::thread::spawn starts OS threads, so the waiters are async tasks and
+// share the receiver behind a std::sync::aio::Mutex; the semaphore and
+// Notify tests are the same idea with tokio's other wakers. Some tasks
+// still recurse deeply, as the old green threads did to grow their stacks.)
+use std::sync::{
+    Arc,
+    aio::{Mutex, Notify, Semaphore, mpsc},
+};
+use std::task::{self, block_on};
+
+const N: u64 = 10000;
+
+fn rec(d: u64) -> u64 {
+    if d == 0 { 0 } else { rec(d - 1) + 1 }
+}
+
+#[test]
+fn many_receivers_on_one_channel() {
+    block_on(async {
+        let (start_tx, start_rx) = mpsc::channel::<u64>(1);
+        let start_rx = Arc::new(Mutex::new(start_rx));
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(u64, u64)>();
+        for id in 0..N {
+            let rx = start_rx.clone();
+            let tx = done_tx.clone();
+            task::spawn(async move {
+                // One value each: the lock is held only while receiving.
+                let v = rx.lock().await.recv().await.unwrap();
+                let d = if id % 1000 == 0 { 5000 } else { 10 };
+                tx.send((id, v + rec(d))).unwrap();
+            });
+        }
+        drop(done_tx);
+        for i in 0..N {
+            start_tx.send(i).await.unwrap();
+        }
+        let mut by_task = Vec::from_iter((0..N).map(|_| 0u64));
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        while let Some((id, v)) = done_rx.recv().await {
+            by_task[id as usize] += 1;
+            sum += v;
+            count += 1;
+        }
+        // Every task finished (the senders are gone) after one value each.
+        assert_eq(count, N);
+        assert(by_task.iter().all(|k| *k == 1));
+        // The values 0..N, 10 added by most and 5000 by every 1000th.
+        assert_eq(sum, N * (N - 1) / 2 + (N - 10) * 10 + 10 * 5000);
+        // Nothing is left in the channel.
+        assert(start_rx.lock().await.try_recv().is_err());
+    });
+}
+
+// The permits are added one at a time: each wakes exactly one waiter (in
+// the order they started waiting, the semaphore being fair).
+#[test]
+fn many_waiters_on_one_semaphore() {
+    block_on(async {
+        let sem = Arc::new(Semaphore::new(0));
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u64>();
+        let mut hs = Vec::new();
+        for id in 0..N {
+            let sem = sem.clone();
+            let tx = done_tx.clone();
+            hs.push(task::spawn(async move {
+                sem.acquire().await.unwrap().forget();
+                tx.send(id).unwrap();
+            }));
+        }
+        drop(done_tx);
+        let mut seen = Vec::from_iter((0..N).map(|_| false));
+        for _ in 0..N {
+            sem.add_permits(1);
+            let id = done_rx.recv().await.unwrap();
+            assert(!seen[id as usize]);
+            seen[id as usize] = true;
+            // No other waiter got that permit.
+            assert(done_rx.try_recv().is_err());
+        }
+        for h in hs {
+            h.await.unwrap();
+        }
+        assert(done_rx.recv().await.is_none());
+        assert_eq(sem.available_permits(), 0);
+    });
+}
+
+// notify_one wakes one waiting task (or, with none waiting yet, leaves one
+// permit for the next): each of N notifications ends exactly one task.
+#[test]
+fn many_waiters_on_one_notify() {
+    block_on(async {
+        let n = Arc::new(Notify::new());
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u64>();
+        let mut hs = Vec::new();
+        for id in 0..N {
+            let n = n.clone();
+            let tx = done_tx.clone();
+            hs.push(task::spawn(async move {
+                n.notified().await;
+                tx.send(id).unwrap();
+            }));
+        }
+        drop(done_tx);
+        let mut seen = Vec::from_iter((0..N).map(|_| false));
+        for _ in 0..N {
+            n.notify_one();
+            let id = done_rx.recv().await.unwrap();
+            assert(!seen[id as usize]);
+            seen[id as usize] = true;
+            assert(done_rx.try_recv().is_err());
+        }
+        for h in hs {
+            h.await.unwrap();
+        }
+        assert(done_rx.recv().await.is_none());
+    });
+}

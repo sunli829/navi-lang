@@ -91,3 +91,9 @@ docs/ownership.md 的阶段 F。目标：`async fn`/`async {}`/`.await` 同 Rust
 - `std::sync::aio`：`Semaphore`（公平，按顺序分配；acquire、acquire_many、try_acquire、acquire_owned、close）、`Mutex`/`MutexGuard`/`OwnedMutexGuard`、`RwLock`（基于信号量，同 tokio）、`Notify`（notify_one 无人等时留一个许可，notified 被唤醒却被丢弃时转给下一个）、`oneshot`、`mpsc`（`channel(n)` 有界：发送等空位；`unbounded_channel`）。
 - 编译器为此修的：闭包里方法调用的 `&mut` 实参是重借用（上次只改了函数调用）；类型参数自己的 auto trait 不走内建规则（以前把同一个义务推回去，类型检查死循环）；`impl Trait` 的隐藏类型按全部泛型参数替换（impl 的参数没被替换）；返回类型里带生命周期的 `impl Trait`（`async fn f(&self) -> G<'_>`）在检查函数体时去掉区域再比较和登记约束；mono 里闭包/async 块的宿主实例按需创建（drop glue 可能先于宿主的调用被处理）；Send 报错会追到 `impl Trait` 背后和结构体字段里的具体类型。
 - 测试：`tests/own/run/async_net`、`async_process`（以自身为子进程，各平台可跑）、`async_sync`、`async_lifetimes`。
+
+## 9. F4
+
+- trait 里的 `async fn`（同 Rust 1.75）：必需方法和默认实现都可以（默认实现的 `impl Future` 背后的类型是 trait 方法自己的函数体给的，按 Self 和泛型参数替换：`query::trait_hidden`）；静态分发；返回 `impl Trait` 的方法不能经 `dyn` 调用（类型检查时报错，剥掉引用后看接收者）。测试 `tests/own/run/async_traits`、`tests/own/types/err/async_dyn`。
+- async 闭包（`async |x| ..`、`AsyncFn` 系列）：用户 2026-12-09 定，等有了 GAT（泛型关联类型）再做——它的调用返回借用闭包自己的 future（`CallRefFuture<'a>`）。在那之前写 `|x| async move { .. }`。
+- `tests/run` 里属于 F 的五个文件改写进 `tests/own/test`：`net`、`net_deadline`、`http_timeout`（std2 没有 http：用 TCP 和 `time::timeout` 写同样的行为）、`chan_many`（mpsc 只有一个接收端：一万个任务共用加锁的接收端、信号量、Notify）、`env_process`（以测试程序自己为子进程，各平台可跑）。改写中发现并修了：同一 socket 同方向多个等待者（驱动改为每个方向一个 waker 列表，同 tokio）；`?` 作用在还没推断出的类型上时先求解待定义务（`match timeout(..).await { Ok(x) => x?, .. }`）；`Stdio` 可由 `ChildStdin`/`ChildStdout`/`ChildStderr` `try_into` 得到（tokio 的；管道从反应器上摘下、改回阻塞）；`ExitStatus` 的显示同 Rust（`signal: 9 (SIGKILL)`，Windows `exit code: N`）；movecheck 预先收集函数里出现的所有位置（以前漏了借用、drop 等处的位置，检查时越界）；`&M`（单元结构体、变体）不再当作位置表达式，能被提升或延长；`let d: &dyn T = &M;` 因此可用。
