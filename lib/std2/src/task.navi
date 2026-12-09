@@ -1,0 +1,307 @@
+//! Asynchronous tasks' plumbing, as Rust's std::task: Poll, Context, Waker
+//! (a RawWaker and its vtable), and Wake for wakers made from an Arc. (The
+//! executor, block_on and spawn, comes with phase F2: docs/async.md.)
+
+use crate::{
+    fmt,
+    marker::{Send, Sync, Unpin},
+    mem::ManuallyDrop,
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    sync::Arc,
+};
+
+/// Whether a future is done: its value, or not yet (it will wake its waker
+/// when it can go on).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Poll<T> {
+    Ready(T),
+    Pending,
+}
+
+impl<T> Poll<T> {
+    pub fn map<U, F: crate::ops::FnOnce(T) -> U>(self, f: F) -> Poll<U> {
+        match self {
+            Poll::Ready(t) => Poll::Ready(f(t)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        match self {
+            Poll::Ready(_) => true,
+            Poll::Pending => false,
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        !self.is_ready()
+    }
+}
+
+impl<T, E> Poll<Result<T, E>> {
+    pub fn map_ok<U, F: crate::ops::FnOnce(T) -> U>(self, f: F) -> Poll<Result<U, E>> {
+        match self {
+            Poll::Ready(Ok(t)) => Poll::Ready(Ok(f(t))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    pub fn map_err<U, F: crate::ops::FnOnce(E) -> U>(self, f: F) -> Poll<Result<T, U>> {
+        match self {
+            Poll::Ready(Ok(t)) => Poll::Ready(Ok(t)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(f(e))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T> crate::convert::From<T> for Poll<T> {
+    fn from(t: T) -> Poll<T> {
+        Poll::Ready(t)
+    }
+}
+
+/// A waker's functions: clone, wake (consuming), wake_by_ref, drop; each
+/// takes the RawWaker's data.
+#[derive(PartialEq, Copy, Clone, Debug)]
+pub struct RawWakerVTable {
+    clone: fn(*const ()) -> RawWaker,
+    wake: fn(*const ()),
+    wake_by_ref: fn(*const ()),
+    drop: fn(*const ()),
+}
+
+impl RawWakerVTable {
+    pub const fn new(
+        clone: fn(*const ()) -> RawWaker,
+        wake: fn(*const ()),
+        wake_by_ref: fn(*const ()),
+        drop: fn(*const ()),
+    ) -> RawWakerVTable {
+        RawWakerVTable {
+            clone,
+            wake,
+            wake_by_ref,
+            drop,
+        }
+    }
+}
+
+/// A waker's data and functions.
+#[derive(PartialEq, Debug)]
+pub struct RawWaker {
+    data: *const (),
+    vtable: &'static RawWakerVTable,
+}
+
+impl RawWaker {
+    pub const fn new(data: *const (), vtable: &'static RawWakerVTable) -> RawWaker {
+        RawWaker { data, vtable }
+    }
+
+    pub fn data(&self) -> *const () {
+        self.data
+    }
+
+    pub fn vtable(&self) -> &'static RawWakerVTable {
+        self.vtable
+    }
+}
+
+/// What wakes a task: wake() tells its executor to poll it again.
+pub struct Waker {
+    waker: RawWaker,
+}
+
+unsafe impl Send for Waker {}
+
+unsafe impl Sync for Waker {}
+
+impl Unpin for Waker {}
+
+impl Waker {
+    /// The waker of raw.
+    ///
+    /// # Safety
+    ///
+    /// raw's vtable must keep the contract of RawWakerVTable's functions
+    /// (thread-safe: a Waker is Send and Sync).
+    pub const unsafe fn from_raw(waker: RawWaker) -> Waker {
+        Waker { waker }
+    }
+
+    pub const unsafe fn new(data: *const (), vtable: &'static RawWakerVTable) -> Waker {
+        Waker {
+            waker: RawWaker { data, vtable },
+        }
+    }
+
+    /// Wakes the task (the waker consumed).
+    pub fn wake(self) {
+        let this = ManuallyDrop::new(self);
+        unsafe { (this.waker.vtable.wake)(this.waker.data) };
+    }
+
+    /// Wakes the task (the waker kept).
+    pub fn wake_by_ref(&self) {
+        unsafe { (self.waker.vtable.wake_by_ref)(self.waker.data) };
+    }
+
+    /// Whether both would wake the same task (as far as can be told: the
+    /// same data and vtable).
+    pub fn will_wake(&self, other: &Waker) -> bool {
+        self.waker == other.waker
+    }
+
+    /// A waker that does nothing.
+    pub fn noop() -> &'static Waker {
+        &NOOP_WAKER
+    }
+
+    pub fn data(&self) -> *const () {
+        self.waker.data
+    }
+
+    pub fn vtable(&self) -> &'static RawWakerVTable {
+        self.waker.vtable
+    }
+}
+
+unsafe fn noop_clone(_p: *const ()) -> RawWaker {
+    RawWaker::new(0usize as *const (), &NOOP_VTABLE)
+}
+
+unsafe fn noop(_p: *const ()) {}
+
+static NOOP_VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
+
+static NOOP_WAKER: Waker = Waker {
+    waker: RawWaker {
+        data: 0usize as *const (),
+        vtable: &NOOP_VTABLE,
+    },
+};
+
+impl Clone for Waker {
+    fn clone(&self) -> Waker {
+        Waker {
+            waker: unsafe { (self.waker.vtable.clone)(self.waker.data) },
+        }
+    }
+}
+
+impl crate::ops::Drop for Waker {
+    fn drop(&mut self) {
+        unsafe { (self.waker.vtable.drop)(self.waker.data) };
+    }
+}
+
+impl fmt::Debug for Waker {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Waker")
+            .field("data", &self.waker.data)
+            .field("vtable", &(self.waker.vtable as *const RawWakerVTable))
+            .finish()
+    }
+}
+
+/// What a future's poll is given: the waker of its task.
+pub struct Context<'a> {
+    waker: &'a Waker,
+}
+
+impl<'a> Context<'a> {
+    pub const fn from_waker(waker: &'a Waker) -> Context<'a> {
+        Context { waker }
+    }
+
+    pub const fn waker(&self) -> &'a Waker {
+        self.waker
+    }
+}
+
+impl<'a> fmt::Debug for Context<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Context")
+            .field("waker", self.waker)
+            .finish()
+    }
+}
+
+/// A task's wake as a method of an Arc'd value: Waker::from(arc).
+pub trait Wake {
+    fn wake(self: Arc<Self>);
+
+    // (Self: Sized: std2's Arc is of sized values, Arc<dyn Trait> not yet.)
+    fn wake_by_ref(self: &Arc<Self>)
+    where
+        Self: Sized,
+    {
+        self.clone().wake();
+    }
+}
+
+impl<W: Wake + Send + Sync + 'static> crate::convert::From<Arc<W>> for Waker {
+    fn from(w: Arc<W>) -> Waker {
+        unsafe { Waker::from_raw(arc_raw_waker(w)) }
+    }
+}
+
+impl<W: Wake + Send + Sync + 'static> crate::convert::From<Arc<W>> for RawWaker {
+    fn from(w: Arc<W>) -> RawWaker {
+        arc_raw_waker(w)
+    }
+}
+
+// The RawWaker of an Arc<W> (its pointer the data; a vtable per W).
+fn arc_raw_waker<W: Wake + Send + Sync + 'static>(w: Arc<W>) -> RawWaker {
+    RawWaker::new(Arc::into_raw(w) as *const (), arc_vtable::<W>())
+}
+
+fn arc_vtable<W: Wake + Send + Sync + 'static>() -> &'static RawWakerVTable {
+    &ArcVTable::<W>::VTABLE
+}
+
+struct ArcVTable<W> {
+    _w: crate::marker::PhantomData<W>,
+}
+
+impl<W: Wake + Send + Sync + 'static> ArcVTable<W> {
+    const VTABLE: RawWakerVTable = RawWakerVTable::new(
+        arc_clone::<W>,
+        arc_wake::<W>,
+        arc_wake_by_ref::<W>,
+        arc_drop::<W>,
+    );
+}
+
+unsafe fn arc_clone<W: Wake + Send + Sync + 'static>(p: *const ()) -> RawWaker {
+    Arc::increment_strong_count(p as *const W);
+    RawWaker::new(p, arc_vtable::<W>())
+}
+
+unsafe fn arc_wake<W: Wake + Send + Sync + 'static>(p: *const ()) {
+    let w = Arc::from_raw(p as *const W);
+    w.wake();
+}
+
+unsafe fn arc_wake_by_ref<W: Wake + Send + Sync + 'static>(p: *const ()) {
+    let w = ManuallyDrop::new(Arc::from_raw(p as *const W));
+    W::wake_by_ref(&*w);
+}
+
+unsafe fn arc_drop<W: Wake + Send + Sync + 'static>(p: *const ()) {
+    drop(Arc::from_raw(p as *const W));
+}
+
+/// Its own value, or a return of Pending from the enclosing poll (Rust's
+/// ready! macro: `let v = match ready(p) { Some(v) => v, None => return
+/// Poll::Pending }`).
+pub fn ready<T>(p: Poll<T>) -> Option<T> {
+    match p {
+        Poll::Ready(t) => Some(t),
+        Poll::Pending => None,
+    }
+}
