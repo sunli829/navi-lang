@@ -36,7 +36,7 @@ navi 的标准库照搬 Rust std：模块路径、类型名、trait 名、方法
 | `char` 的分类和大小写映射 | 随 Rust 版本更新的 Unicode 版本 | 规则相同，表固定为 Unicode 15.0 | 表来自 Go 的 unicode 包 |
 | `env::home_dir` | 没有 `HOME` 时查 `getpwuid_r` | 只看 `HOME`（Windows：`USERPROFILE`） | 简化 |
 | `thread::Builder::spawn` | 创建 OS 线程失败时返回 `Err` | 同 Rust | — |
-| 阻塞 I/O | `std::fs`、`std::process::Command`、`io::stdin`、`std::net` 都是阻塞的 | 只有异步的（阶段 F，用户 2026-12-08）；`Path` 没有访问文件系统的方法（`exists`、`is_dir`、`metadata`、`read_dir`、`canonicalize` 等）；`process` 只有 `exit`、`abort`、`id`、`ExitCode`；标准输出和错误照旧是同步的 | 语言的 I/O 只做异步 |
+| 阻塞 I/O | `std::process::Command`、`io::stdin`、`std::net` 是阻塞的 | 只有异步的（阶段 F，用户 2026-12-08）；`process` 只有 `exit`、`abort`、`id`、`ExitCode`；`std::fs` 和标准输出、错误照旧是同步的，同 Rust（用户 2026-12-09） | 网络和进程的 I/O 只做异步 |
 | `sync::atomic` 的内存序 | 按参数的 `Ordering` | 所有操作都按 `SeqCst` 做（比要求的强，结果相同） | 先求正确 |
 | 线程局部变量的个数 | 不限 | 每个 `LocalKey` 一个 OS 键：macOS 至多约 512 个，Windows（FLS）128 个 | crate 分开编译，统一布局要链接时做 |
 | `panic = "abort"` | `Cargo.toml` 的 `[profile.*]` | `navi.toml` 的 `[profile]`（只有一种构建模式） | 只有一种构建模式 |

@@ -1,0 +1,814 @@
+//! The file system, as Rust's std::fs: File (closed when dropped),
+//! OpenOptions, Metadata, FileType, Permissions, directories (ReadDir reads
+//! an entry at a time) and the whole-file and path functions. Blocking, as
+//! Rust's (an async runtime runs these on a thread of its own, as tokio's
+//! fs does).
+
+use crate::{
+    convert::AsRef,
+    ffi::OsString,
+    fmt::{self, Debug, Formatter},
+    io::{self, Error, ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write},
+    option::Option::{self, None, Some},
+    path::{Path, PathBuf},
+    result::Result::{Err, Ok},
+    string::String,
+    sys,
+    time::SystemTime,
+    vec::Vec,
+};
+
+#[cfg(target_os = "windows")]
+const WINDOWS: bool = true;
+#[cfg(not(target_os = "windows"))]
+const WINDOWS: bool = false;
+
+// --- File --------------------------------------------------------------------
+
+/// An open file; closed when dropped (an error closing it is ignored:
+/// sync_all first to see one).
+pub struct File {
+    inner: sys::FileDesc,
+}
+
+impl Debug for File {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("File")
+            .field("fd", &self.inner.raw())
+            .finish()
+    }
+}
+
+impl File {
+    /// Opens path to read.
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<File> {
+        OpenOptions::new().read(true).open(path)
+    }
+
+    /// Opens path to write, created if missing and truncated if not.
+    pub fn create<P: AsRef<Path>>(path: P) -> io::Result<File> {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+    }
+
+    /// Creates path to read and write (an error if it exists).
+    pub fn create_new<P: AsRef<Path>>(path: P) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+
+    pub fn options() -> OpenOptions {
+        OpenOptions::new()
+    }
+
+    /// Waits until the data and metadata are on the device.
+    pub fn sync_all(&self) -> io::Result<()> {
+        sys::sync(self.inner.raw())
+    }
+
+    /// Waits until the data is on the device.
+    pub fn sync_data(&self) -> io::Result<()> {
+        sys::sync(self.inner.raw())
+    }
+
+    /// Truncates or extends (with zeros) the file to size bytes.
+    pub fn set_len(&self, size: u64) -> io::Result<()> {
+        sys::truncate(self.inner.raw(), size)
+    }
+
+    pub fn metadata(&self) -> io::Result<Metadata> {
+        Ok(Metadata {
+            attr: sys::fstat(self.inner.raw())?,
+        })
+    }
+
+    /// A second File for the same open file (and position).
+    pub fn try_clone(&self) -> io::Result<File> {
+        Ok(File {
+            inner: self.inner.duplicate()?,
+        })
+    }
+
+    pub fn set_permissions(&self, perm: Permissions) -> io::Result<()> {
+        sys::fchmod(self.inner.raw(), perm.mode)
+    }
+
+    pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
+        sys::set_times(
+            self.inner.raw(),
+            times.accessed.map(|t| t.unix_nanos()),
+            times.modified.map(|t| t.unix_nanos()),
+        )
+    }
+
+    pub fn set_modified(&self, time: SystemTime) -> io::Result<()> {
+        self.set_times(FileTimes::new().set_modified(time))
+    }
+
+    pub(crate) fn as_inner(&self) -> &sys::FileDesc {
+        &self.inner
+    }
+
+    pub(crate) fn from_inner(inner: sys::FileDesc) -> File {
+        File { inner }
+    }
+
+    pub(crate) fn into_inner(self) -> sys::FileDesc {
+        self.inner
+    }
+}
+
+// (The size and position, for read_to_end's and read_to_string's first
+// allocation.)
+fn buffer_capacity(f: &File) -> Option<usize> {
+    let size = f.metadata().map(|m| m.len()).ok()?;
+    let pos = sys::seek(f.inner.raw(), 0, 1).ok()?;
+    Some(size.saturating_sub(pos) as usize)
+}
+
+impl Read for File {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self).read(buf)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        (&*self).read_to_end(buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+        (&*self).read_to_string(buf)
+    }
+}
+
+impl<'a> Read for &'a File {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        if let Some(n) = buffer_capacity(*self) {
+            buf.reserve(n);
+        }
+        io::default_read_to_end(self, buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+        if let Some(n) = buffer_capacity(*self) {
+            buf.reserve(n);
+        }
+        io::default_read_to_string(self, buf)
+    }
+}
+
+impl Write for File {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> Write for &'a File {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn seek(f: &File, pos: SeekFrom) -> io::Result<u64> {
+    match pos {
+        SeekFrom::Start(n) => sys::seek(f.inner.raw(), n as i64, 0),
+        SeekFrom::Current(n) => sys::seek(f.inner.raw(), n, 1),
+        SeekFrom::End(n) => sys::seek(f.inner.raw(), n, 2),
+    }
+}
+
+impl Seek for File {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        seek(self, pos)
+    }
+}
+
+impl<'a> Seek for &'a File {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        seek(*self, pos)
+    }
+}
+
+impl IsTerminal for File {
+    fn is_terminal(&self) -> bool {
+        sys::isatty(self.inner.raw())
+    }
+}
+
+/// The times File::set_times sets (unset: left as they are).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileTimes {
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
+
+impl FileTimes {
+    pub fn new() -> FileTimes {
+        FileTimes {
+            accessed: None,
+            modified: None,
+        }
+    }
+
+    pub fn set_accessed(mut self, t: SystemTime) -> FileTimes {
+        self.accessed = Some(t);
+        self
+    }
+
+    pub fn set_modified(mut self, t: SystemTime) -> FileTimes {
+        self.modified = Some(t);
+        self
+    }
+}
+
+// --- OpenOptions -------------------------------------------------------------
+
+/// How File opens a file: to read, write or append, and whether it creates
+/// or truncates it.
+#[derive(Clone, Debug)]
+pub struct OpenOptions {
+    read: bool,
+    write: bool,
+    append: bool,
+    truncate: bool,
+    create: bool,
+    create_new: bool,
+    // Unix: a new file's permission bits (before the umask).
+    pub(crate) mode: u32,
+    // Windows (os::windows::fs::OpenOptionsExt): CreateFileW's access mode
+    // (when has_access), share mode, flags, attributes and security QoS
+    // flags.
+    pub(crate) has_access: bool,
+    pub(crate) access_mode: u32,
+    pub(crate) share_mode: u32,
+    pub(crate) custom_flags: u32,
+    pub(crate) attributes: u32,
+    pub(crate) security_qos_flags: u32,
+}
+
+impl OpenOptions {
+    /// No options: read, write or append must be set.
+    pub fn new() -> OpenOptions {
+        OpenOptions {
+            read: false,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false,
+            mode: 0o666,
+            has_access: false,
+            access_mode: 0,
+            share_mode: 7,
+            custom_flags: 0,
+            attributes: 0,
+            security_qos_flags: 0,
+        }
+    }
+
+    pub fn read(&mut self, read: bool) -> &mut OpenOptions {
+        self.read = read;
+        self
+    }
+
+    pub fn write(&mut self, write: bool) -> &mut OpenOptions {
+        self.write = write;
+        self
+    }
+
+    /// Writes go to the end (and imply write).
+    pub fn append(&mut self, append: bool) -> &mut OpenOptions {
+        self.append = append;
+        self
+    }
+
+    pub fn truncate(&mut self, truncate: bool) -> &mut OpenOptions {
+        self.truncate = truncate;
+        self
+    }
+
+    /// Creates the file if it is missing.
+    pub fn create(&mut self, create: bool) -> &mut OpenOptions {
+        self.create = create;
+        self
+    }
+
+    /// Creates the file, an error if it exists (create and truncate are
+    /// then ignored).
+    pub fn create_new(&mut self, create_new: bool) -> &mut OpenOptions {
+        self.create_new = create_new;
+        self
+    }
+
+    pub fn open<P: AsRef<Path>>(&self, path: P) -> io::Result<File> {
+        let access: u8 = if self.append || self.write {
+            if self.read { 2 } else { 1 }
+        } else if self.read {
+            0
+        } else {
+            return Err(einval());
+        };
+        if !self.write && !self.append {
+            if self.truncate || self.create || self.create_new {
+                return Err(einval());
+            }
+        } else if self.append && self.truncate && !self.create_new {
+            return Err(einval());
+        }
+        let creation = if self.create_new {
+            sys::OPEN_CREATE_NEW
+        } else if self.create && self.truncate {
+            sys::OPEN_CREATE_TRUNCATE
+        } else if self.create {
+            sys::OPEN_CREATE
+        } else if self.truncate {
+            sys::OPEN_TRUNCATE
+        } else {
+            sys::OPEN_EXISTING
+        };
+        let fd = self.sys_open(path.as_ref(), access, creation)?;
+        Ok(File {
+            inner: sys::FileDesc::new(fd),
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn sys_open(&self, path: &Path, access: u8, creation: u8) -> io::Result<i64> {
+        sys::open_ext(
+            path.as_os_str(),
+            access,
+            self.append,
+            creation,
+            self.mode,
+            if self.has_access {
+                Some(self.access_mode)
+            } else {
+                None
+            },
+            self.share_mode,
+            self.custom_flags,
+            self.attributes,
+            self.security_qos_flags,
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn sys_open(&self, path: &Path, access: u8, creation: u8) -> io::Result<i64> {
+        sys::open(path.as_os_str(), access, self.append, creation, self.mode)
+    }
+}
+
+fn einval() -> Error {
+    Error::from_raw_os_error(sys::EINVAL_CODE)
+}
+
+// --- Metadata ----------------------------------------------------------------
+
+/// What the system says about a file: its type, size, permissions and
+/// times.
+#[derive(Clone)]
+pub struct Metadata {
+    pub(crate) attr: sys::FileAttr,
+}
+
+impl Metadata {
+    pub fn file_type(&self) -> FileType {
+        FileType {
+            mode: self.attr.mode & sys::S_IFMT,
+            attrib: self.attr.attrib,
+        }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.file_type().is_dir()
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.file_type().is_file()
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.file_type().is_symlink()
+    }
+
+    /// The size in bytes.
+    pub fn len(&self) -> u64 {
+        self.attr.size
+    }
+
+    pub fn permissions(&self) -> Permissions {
+        Permissions {
+            mode: self.attr.mode & 0o7777,
+        }
+    }
+
+    pub fn modified(&self) -> io::Result<SystemTime> {
+        Ok(SystemTime::from_unix_nanos(self.attr.mtime))
+    }
+
+    pub fn accessed(&self) -> io::Result<SystemTime> {
+        Ok(SystemTime::from_unix_nanos(self.attr.atime))
+    }
+
+    /// When it was created (an error where the system does not say).
+    pub fn created(&self) -> io::Result<SystemTime> {
+        if !self.attr.has_btime {
+            return Err(Error::from_static(
+                ErrorKind::Unsupported,
+                "creation time is not available for the filesystem",
+            ));
+        }
+        Ok(SystemTime::from_unix_nanos(self.attr.btime))
+    }
+}
+
+impl Debug for Metadata {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let mut d = f.debug_struct("Metadata");
+        d.field("file_type", &self.file_type());
+        d.field("permissions", &self.permissions());
+        d.field("len", &self.len());
+        if let Ok(t) = self.modified() {
+            d.field("modified", &t);
+        }
+        if let Ok(t) = self.accessed() {
+            d.field("accessed", &t);
+        }
+        if let Ok(t) = self.created() {
+            d.field("created", &t);
+        }
+        d.finish_non_exhaustive()
+    }
+}
+
+/// A file's type: a directory, a regular file, a symbolic link or another
+/// kind.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileType {
+    // The S_IF* bits.
+    mode: u32,
+    // Windows: the file attributes (a link to a directory is not a file).
+    attrib: u32,
+}
+
+impl FileType {
+    pub fn is_dir(&self) -> bool {
+        self.mode == sys::S_IFDIR
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.mode == sys::S_IFREG
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.mode == sys::S_IFLNK
+    }
+
+    pub(crate) fn mode(&self) -> u32 {
+        self.mode
+    }
+}
+
+impl Debug for FileType {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("FileType")
+            .field("is_file", &self.is_file())
+            .field("is_dir", &self.is_dir())
+            .field("is_symlink", &self.is_symlink())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A file's permissions: the mode bits on Unix, read-only or not on
+/// Windows.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Permissions {
+    pub(crate) mode: u32,
+}
+
+impl Permissions {
+    /// Whether nobody may write it.
+    pub fn readonly(&self) -> bool {
+        self.mode & 0o222 == 0
+    }
+
+    /// Makes everybody's write bit unset (readonly) or set: on Unix,
+    /// set_readonly(false) lets everybody write.
+    pub fn set_readonly(&mut self, readonly: bool) {
+        if readonly {
+            self.mode = self.mode & !0o222;
+        } else {
+            self.mode = self.mode | 0o222;
+        }
+    }
+}
+
+// --- Directories -------------------------------------------------------------
+
+/// The entries of a directory (without . and ..), read as iterated.
+pub struct ReadDir {
+    root: PathBuf,
+    dir: sys::Dir,
+}
+
+impl Iterator for ReadDir {
+    type Item = io::Result<DirEntry>;
+
+    fn next(&mut self) -> Option<io::Result<DirEntry>> {
+        Some(self.dir.next()?.map(|e| DirEntry {
+            path: self.root.join(&e.name),
+            name: e.name,
+            typ: e.typ,
+        }))
+    }
+}
+
+impl Debug for ReadDir {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_tuple("ReadDir").field(&self.root).finish()
+    }
+}
+
+/// An entry ReadDir gives.
+pub struct DirEntry {
+    path: PathBuf,
+    name: OsString,
+    // The type, when the directory says (0: unknown).
+    typ: u32,
+}
+
+impl DirEntry {
+    /// The directory read_dir was given joined with the name.
+    pub fn path(&self) -> PathBuf {
+        self.path.clone()
+    }
+
+    pub fn file_name(&self) -> OsString {
+        self.name.clone()
+    }
+
+    /// Its metadata (a symbolic link's own).
+    pub fn metadata(&self) -> io::Result<Metadata> {
+        symlink_metadata(&self.path)
+    }
+
+    pub fn file_type(&self) -> io::Result<FileType> {
+        // (Windows: a link's attributes say whether it is a directory's.)
+        if self.typ != 0 && !(WINDOWS && self.typ == sys::S_IFLNK) {
+            return Ok(FileType {
+                mode: self.typ,
+                attrib: 0,
+            });
+        }
+        Ok(self.metadata()?.file_type())
+    }
+}
+
+impl Debug for DirEntry {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_tuple("DirEntry").field(&self.path).finish()
+    }
+}
+
+/// Creates directories, with their parents if recursive.
+#[derive(Debug)]
+pub struct DirBuilder {
+    recursive: bool,
+    pub(crate) mode: u32,
+}
+
+impl DirBuilder {
+    pub fn new() -> DirBuilder {
+        DirBuilder {
+            recursive: false,
+            mode: 0o777,
+        }
+    }
+
+    /// Whether missing parents are created too (and an existing directory
+    /// is no error).
+    pub fn recursive(&mut self, recursive: bool) -> &mut DirBuilder {
+        self.recursive = recursive;
+        self
+    }
+
+    pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
+        let p = path.as_ref();
+        if self.recursive {
+            create_dir_all_mode(p, self.mode)
+        } else {
+            sys::mkdir(p.as_os_str(), self.mode)
+        }
+    }
+}
+
+// --- Functions ---------------------------------------------------------------
+
+/// The metadata of path (of what a symbolic link points to).
+pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+    Ok(Metadata {
+        attr: sys::stat(path.as_ref().as_os_str(), true)?,
+    })
+}
+
+/// The metadata of path (a symbolic link's own).
+pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+    Ok(Metadata {
+        attr: sys::stat(path.as_ref().as_os_str(), false)?,
+    })
+}
+
+/// The entries of the directory path.
+pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
+    let p = path.as_ref();
+    Ok(ReadDir {
+        dir: sys::Dir::open(p.as_os_str())?,
+        root: p.to_path_buf(),
+    })
+}
+
+/// The whole file.
+pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    let mut v = Vec::new();
+    f.read_to_end(&mut v)?;
+    Ok(v)
+}
+
+/// The whole file, which must be UTF-8 (InvalidData if not).
+pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
+    let mut f = File::open(path)?;
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// Makes the file at path hold contents (created or truncated).
+pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
+    File::create(path)?.write_all(contents.as_ref())
+}
+
+/// Copies the contents and permissions of from to to (created or
+/// truncated): the number of bytes.
+pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
+    let mut src = File::open(from)?;
+    let m = src.metadata()?;
+    if !m.is_file() {
+        return Err(Error::from_static(
+            ErrorKind::InvalidInput,
+            "the source path is neither a regular file nor a symlink to a regular file",
+        ));
+    }
+    let perm = m.permissions();
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    opts.mode = perm.mode;
+    let mut dst = opts.open(to)?;
+    let n = io::copy(&mut src, &mut dst)?;
+    dst.set_permissions(perm)?;
+    Ok(n)
+}
+
+/// Renames from to to (replacing a file there).
+pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
+    sys::rename(from.as_ref().as_os_str(), to.as_ref().as_os_str())
+}
+
+pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    sys::unlink(path.as_ref().as_os_str())
+}
+
+/// Removes an empty directory.
+pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    sys::rmdir(path.as_ref().as_os_str())
+}
+
+/// Removes a directory and everything in it (a symbolic link is removed,
+/// not followed).
+pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    let p = path.as_ref();
+    let m = symlink_metadata(p)?;
+    if m.is_symlink() {
+        return sys::unlink_link(p.as_os_str(), &m.attr);
+    }
+    remove_tree(p)
+}
+
+fn remove_tree(p: &Path) -> io::Result<()> {
+    for e in read_dir(p)? {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_dir() {
+            remove_tree(&e.path)?;
+        } else if t.is_symlink() {
+            let m = e.metadata()?;
+            sys::unlink_link(e.path.as_os_str(), &m.attr)?;
+        } else {
+            sys::unlink(e.path.as_os_str())?;
+        }
+    }
+    sys::rmdir(p.as_os_str())
+}
+
+pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    sys::mkdir(path.as_ref().as_os_str(), 0o777)
+}
+
+/// Creates a directory and its missing parents (no error if it exists).
+pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    create_dir_all_mode(path.as_ref(), 0o777)
+}
+
+fn create_dir_all_mode(p: &Path, mode: u32) -> io::Result<()> {
+    if p.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match sys::mkdir(p.as_os_str(), mode) {
+        Ok(()) => return Ok(()),
+        Err(e) => {
+            if e.kind() != ErrorKind::NotFound {
+                if p.is_dir() {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+        }
+    }
+    match p.parent() {
+        Some(parent) => create_dir_all_mode(parent, mode)?,
+        None => {
+            return Err(Error::from_static(
+                ErrorKind::Uncategorized,
+                "failed to create whole tree",
+            ));
+        }
+    }
+    match sys::mkdir(p.as_os_str(), mode) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if p.is_dir() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The absolute path with every symbolic link, . and .. resolved.
+pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+    Ok(PathBuf::from(sys::realpath(path.as_ref().as_os_str())?))
+}
+
+/// What the symbolic link at path points to.
+pub fn read_link<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+    Ok(PathBuf::from(sys::readlink(path.as_ref().as_os_str())?))
+}
+
+/// Makes link a hard link to original.
+pub fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Result<()> {
+    sys::link(original.as_ref().as_os_str(), link.as_ref().as_os_str())
+}
+
+/// Makes link a symbolic link to original (deprecated in Rust:
+/// os::unix::fs::symlink).
+pub fn soft_link<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Result<()> {
+    let o = original.as_ref();
+    sys::symlink(o.as_os_str(), link.as_ref().as_os_str(), o.is_dir())
+}
+
+pub fn set_permissions<P: AsRef<Path>>(path: P, perm: Permissions) -> io::Result<()> {
+    sys::chmod(path.as_ref().as_os_str(), perm.mode, perm.readonly())
+}
+
+/// Whether path exists (following symbolic links): an error when that
+/// cannot be told.
+pub fn exists<P: AsRef<Path>>(path: P) -> io::Result<bool> {
+    match metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            if e.kind() == ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
