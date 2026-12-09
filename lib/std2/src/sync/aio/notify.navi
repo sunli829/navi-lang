@@ -1,0 +1,167 @@
+//! Notify (tokio's): a task waits (notified) until another notifies it;
+//! notify_one with no one waiting leaves a permit for the next wait.
+
+use crate::{
+    collections::VecDeque,
+    fmt,
+    future::Future,
+    marker::Unpin,
+    option::Option::{self, None, Some},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
+    vec::Vec,
+};
+
+struct Waiter {
+    notified: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+struct State {
+    permit: bool,
+    waiters: VecDeque<Arc<Waiter>>,
+}
+
+/// Wakes waiting tasks.
+pub struct Notify {
+    state: Mutex<State>,
+}
+
+impl Notify {
+    pub fn new() -> Notify {
+        Notify {
+            state: Mutex::new(State {
+                permit: false,
+                waiters: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// A future ready once notified (by notify_one, notify_waiters, or a
+    /// permit left).
+    pub fn notified(&self) -> Notified {
+        Notified {
+            notify: self,
+            waiter: None,
+            done: false,
+        }
+    }
+
+    /// Wakes the first waiting task, else leaves a permit (at most one).
+    pub fn notify_one(&self) {
+        let w = {
+            let mut s = self.state.lock().unwrap();
+            match s.waiters.pop_front() {
+                Some(w) => {
+                    w.notified.store(true, Ordering::Release);
+                    w.waker.lock().unwrap().take()
+                }
+                None => {
+                    s.permit = true;
+                    None
+                }
+            }
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+
+    /// Wakes every task waiting now (no permit left).
+    pub fn notify_waiters(&self) {
+        let mut wake: Vec<Waker> = Vec::new();
+        {
+            let mut s = self.state.lock().unwrap();
+            while let Some(w) = s.waiters.pop_front() {
+                w.notified.store(true, Ordering::Release);
+                if let Some(k) = w.waker.lock().unwrap().take() {
+                    wake.push(k);
+                }
+            }
+        }
+        for k in wake {
+            k.wake();
+        }
+    }
+}
+
+impl crate::default::Default for Notify {
+    fn default() -> Notify {
+        Notify::new()
+    }
+}
+
+impl fmt::Debug for Notify {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Notify")
+    }
+}
+
+/// Notify::notified's.
+#[must_use]
+pub struct Notified<'a> {
+    notify: &'a Notify,
+    waiter: Option<Arc<Waiter>>,
+    done: bool,
+}
+
+impl<'a> Unpin for Notified<'a> {}
+
+impl<'a> Future for Notified<'a> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
+        let this = Pin::get_mut(self);
+        if this.done {
+            return Poll::Ready(());
+        }
+        let mut s = this.notify.state.lock().unwrap();
+        match &this.waiter {
+            Some(w) => {
+                if w.notified.load(Ordering::Acquire) {
+                    this.done = true;
+                    return Poll::Ready(());
+                }
+                *w.waker.lock().unwrap() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            None => {
+                if s.permit {
+                    s.permit = false;
+                    this.done = true;
+                    return Poll::Ready(());
+                }
+                let w = Arc::new(Waiter {
+                    notified: AtomicBool::new(false),
+                    waker: Mutex::new(Some(cx.waker().clone())),
+                });
+                s.waiters.push_back(w.clone());
+                this.waiter = Some(w);
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<'a> crate::ops::Drop for Notified<'a> {
+    fn drop(&mut self) {
+        let w = match self.waiter.take() {
+            Some(w) => w,
+            None => return,
+        };
+        if self.done {
+            return;
+        }
+        if w.notified.load(Ordering::Acquire) {
+            // (Notified but never taken: passed on, as tokio's.)
+            self.notify.notify_one();
+        } else {
+            let mut s = self.notify.state.lock().unwrap();
+            s.waiters.retain(|x| !Arc::ptr_eq(x, &w));
+        }
+    }
+}

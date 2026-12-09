@@ -1,0 +1,150 @@
+//! A blocking reader or writer made asynchronous, as tokio's
+//! io::blocking::Blocking: each read or write runs on the blocking pool
+//! (crate::task::spawn_blocking) through a buffer of its own; a write is
+//! taken at once and written behind (flush waits for it). For what the
+//! reactor cannot poll: the standard input, Windows' anonymous pipes.
+
+use crate::{
+    future::Future,
+    io::{self, AsyncRead, AsyncWrite, ReadBuf},
+    marker::Send,
+    option::Option::{self, None, Some},
+    pin::Pin,
+    result::Result::{Err, Ok},
+    task::{Context, JoinHandle, Poll},
+    vec::Vec,
+};
+
+// The most a read or write takes at once (tokio's).
+const MAX_BUF: usize = 2 * 1024 * 1024;
+const READ_BUF: usize = 16 * 1024;
+
+pub(crate) struct Blocking<T> {
+    inner: Option<T>,
+    buf: Vec<u8>,
+    pos: usize,
+    busy: Option<JoinHandle<(io::Result<usize>, Vec<u8>, T)>>,
+}
+
+// (inner is moved to the blocking pool and back, never pinned.)
+impl<T> crate::marker::Unpin for Blocking<T> {}
+
+impl<T> Blocking<T> {
+    pub(crate) fn new(inner: T) -> Blocking<T> {
+        Blocking {
+            inner: Some(inner),
+            buf: Vec::new(),
+            pos: 0,
+            busy: None,
+        }
+    }
+
+    // The blocking call going on, ended: its result (the inner one back).
+    fn poll_busy(&mut self, cx: &mut Context) -> Poll<io::Result<usize>> {
+        let h = match &mut self.busy {
+            Some(h) => h,
+            None => return Poll::Ready(Ok(0)),
+        };
+        let (r, buf, inner) = match Pin::new(h).poll(cx) {
+            Poll::Ready(Ok(x)) => x,
+            Poll::Ready(Err(e)) => {
+                self.busy = None;
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    crate::fmt::format(`${e}`),
+                )));
+            }
+            Poll::Pending => return Poll::Pending,
+        };
+        self.busy = None;
+        self.inner = Some(inner);
+        self.buf = buf;
+        Poll::Ready(r)
+    }
+}
+
+impl<T: io::Read + Send + 'static> AsyncRead for Blocking<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        dst: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        let this = Pin::get_mut(self);
+        loop {
+            if this.busy.is_some() {
+                match this.poll_busy(cx) {
+                    Poll::Ready(Ok(_)) => this.pos = 0,
+                    Poll::Ready(Err(e)) => {
+                        this.buf.clear();
+                        this.pos = 0;
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+                // (Nothing read: the end.)
+                if this.buf.len() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            if this.pos < this.buf.len() {
+                let n = crate::cmp::min(this.buf.len() - this.pos, dst.remaining());
+                dst.put_slice(&this.buf[this.pos..this.pos + n]);
+                this.pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            let mut inner = this.inner.take().unwrap();
+            let mut b = crate::mem::take(&mut this.buf);
+            let want = crate::cmp::min(crate::cmp::max(dst.remaining(), READ_BUF), MAX_BUF);
+            this.busy = Some(crate::task::spawn_blocking(move || {
+                b.clear();
+                b.resize(want, 0);
+                let r = inner.read(&mut b);
+                let n = match &r {
+                    Ok(n) => *n,
+                    Err(_) => 0,
+                };
+                b.truncate(n);
+                (r, b, inner)
+            }));
+        }
+    }
+}
+
+impl<T: io::Write + Send + 'static> AsyncWrite for Blocking<T> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, src: &[u8]) -> Poll<io::Result<usize>> {
+        let this = Pin::get_mut(self);
+        if this.busy.is_some() {
+            match this.poll_busy(cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let n = crate::cmp::min(src.len(), MAX_BUF);
+        let mut inner = this.inner.take().unwrap();
+        let mut b = crate::mem::take(&mut this.buf);
+        b.clear();
+        b.extend_from_slice(&src[..n]);
+        this.busy = Some(crate::task::spawn_blocking(move || {
+            let r = inner.write_all(&b).map(|_| b.len());
+            (r, b, inner)
+        }));
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        let this = Pin::get_mut(self);
+        if this.busy.is_some() {
+            match this.poll_busy(cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}

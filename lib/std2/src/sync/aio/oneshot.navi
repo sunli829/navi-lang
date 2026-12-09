@@ -1,0 +1,210 @@
+//! A channel for one value (tokio's oneshot): the Receiver is a future of
+//! it, an error if the Sender is dropped without sending.
+
+use crate::{
+    fmt,
+    future::Future,
+    marker::Unpin,
+    option::Option::{self, None, Some},
+    pin::Pin,
+    result::Result::{self, Err, Ok},
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+};
+
+struct Inner<T> {
+    value: Option<T>,
+    tx_gone: bool,
+    rx_gone: bool,
+    rx_waker: Option<Waker>,
+    tx_waker: Option<Waker>,
+}
+
+/// The sending end.
+pub struct Sender<T> {
+    inner: Arc<Mutex<Inner<T>>>,
+}
+
+/// The receiving end: a future of the value.
+pub struct Receiver<T> {
+    inner: Arc<Mutex<Inner<T>>>,
+    done: bool,
+}
+
+impl<T> Unpin for Receiver<T> {}
+
+/// A channel for one value.
+pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+    let inner = Arc::new(Mutex::new(Inner {
+        value: None,
+        tx_gone: false,
+        rx_gone: false,
+        rx_waker: None,
+        tx_waker: None,
+    }));
+    (
+        Sender {
+            inner: inner.clone(),
+        },
+        Receiver { inner, done: false },
+    )
+}
+
+/// The errors.
+pub mod error {
+    use crate::fmt;
+
+    /// The Sender was dropped without sending.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RecvError(pub(crate) ());
+
+    impl fmt::Display for RecvError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("channel closed")
+        }
+    }
+
+    impl crate::error::Error for RecvError {}
+
+    /// try_recv's error.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TryRecvError {
+        Empty,
+        Closed,
+    }
+
+    impl fmt::Display for TryRecvError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self {
+                TryRecvError::Empty => f.write_str("channel empty"),
+                TryRecvError::Closed => f.write_str("channel closed"),
+            }
+        }
+    }
+
+    impl crate::error::Error for TryRecvError {}
+}
+
+use self::error::{RecvError, TryRecvError};
+
+impl<T> Sender<T> {
+    /// Sends v: Err(v) if the Receiver is gone.
+    pub fn send(self, v: T) -> Result<(), T> {
+        let w = {
+            let mut g = self.inner.lock().unwrap();
+            if g.rx_gone {
+                return Err(v);
+            }
+            g.value = Some(v);
+            g.rx_waker.take()
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+        Ok(())
+    }
+
+    /// Whether the Receiver is gone.
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap().rx_gone
+    }
+
+    /// Ready once the Receiver is gone.
+    pub async fn closed(&mut self) {
+        crate::future::poll_fn(|cx: &mut Context| self.poll_closed(cx)).await
+    }
+
+    pub fn poll_closed(&mut self, cx: &mut Context) -> Poll<()> {
+        let mut g = self.inner.lock().unwrap();
+        if g.rx_gone {
+            return Poll::Ready(());
+        }
+        g.tx_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl<T> crate::ops::Drop for Sender<T> {
+    fn drop(&mut self) {
+        let w = {
+            let mut g = self.inner.lock().unwrap();
+            g.tx_gone = true;
+            g.rx_waker.take()
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+}
+
+impl<T> Receiver<T> {
+    /// The value if it was sent.
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        let mut g = self.inner.lock().unwrap();
+        match g.value.take() {
+            Some(v) => {
+                self.done = true;
+                Ok(v)
+            }
+            None => {
+                if g.tx_gone {
+                    Err(TryRecvError::Closed)
+                } else {
+                    Err(TryRecvError::Empty)
+                }
+            }
+        }
+    }
+
+    /// No value may come now (the Sender's send fails).
+    pub fn close(&mut self) {
+        let w = {
+            let mut g = self.inner.lock().unwrap();
+            g.rx_gone = true;
+            g.tx_waker.take()
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+}
+
+impl<T> Future for Receiver<T> {
+    type Output = Result<T, RecvError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<T, RecvError>> {
+        let this = Pin::get_mut(self);
+        if this.done {
+            crate::panic::panic("`Receiver` polled after completion");
+        }
+        let mut g = this.inner.lock().unwrap();
+        if let Some(v) = g.value.take() {
+            this.done = true;
+            return Poll::Ready(Ok(v));
+        }
+        if g.tx_gone {
+            this.done = true;
+            return Poll::Ready(Err(RecvError(())));
+        }
+        g.rx_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl<T> crate::ops::Drop for Receiver<T> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl<T> fmt::Debug for Sender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Sender { .. }")
+    }
+}
+
+impl<T> fmt::Debug for Receiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Receiver { .. }")
+    }
+}

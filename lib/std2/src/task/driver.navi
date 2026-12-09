@@ -1,0 +1,301 @@
+//! The async runtime's I/O driver (docs/async.md, as tokio's): a socket
+//! or pipe registered with the poller (edge-triggered, for reading and
+//! writing) has a ScheduledIo: what it is ready for, as the poller's
+//! events say, and the wakers of the tasks waiting to read and to write.
+//! An operation tries the descriptor while it is ready; when it would
+//! block, the readiness seen is cleared (unless an event came since: each
+//! event counts a tick) and the task waits for the next event.
+
+use crate::{
+    io,
+    option::Option::{self, None, Some},
+    result::Result::{Err, Ok},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    sys::Event,
+    task::{Context, Poll, Waker, executor_runtime},
+    vec::Vec,
+};
+
+/// Readiness bits.
+pub(crate) const READABLE: usize = 1;
+pub(crate) const WRITABLE: usize = 2;
+pub(crate) const READ_CLOSED: usize = 4;
+pub(crate) const WRITE_CLOSED: usize = 8;
+// (The bits below TICK_SHIFT; the tick above.)
+const TICK_SHIFT: usize = 16;
+const BITS: usize = (1 << TICK_SHIFT) - 1;
+
+/// Which way an operation goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Read,
+    Write,
+}
+
+impl Direction {
+    // The bits that let it go on (closed: it then fails or ends).
+    fn mask(self) -> usize {
+        match self {
+            Direction::Read => READABLE | READ_CLOSED,
+            Direction::Write => WRITABLE | WRITE_CLOSED,
+        }
+    }
+}
+
+/// A registration's state.
+pub(crate) struct ScheduledIo {
+    readiness: AtomicUsize,
+    reader: Mutex<Option<Waker>>,
+    writer: Mutex<Option<Waker>>,
+}
+
+impl ScheduledIo {
+    fn new() -> ScheduledIo {
+        ScheduledIo {
+            readiness: AtomicUsize::new(0),
+            reader: Mutex::new(None),
+            writer: Mutex::new(None),
+        }
+    }
+
+    /// An event: its bits added, a tick counted, the waiters woken.
+    pub(crate) fn set_readiness(&self, bits: usize) {
+        let mut cur = self.readiness.load(Ordering::Acquire);
+        loop {
+            let tick = (cur >> TICK_SHIFT).wrapping_add(1) & (usize::MAX >> TICK_SHIFT);
+            let new = (tick << TICK_SHIFT) | (cur & BITS) | bits;
+            match self
+                .readiness
+                .compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(x) => cur = x,
+            }
+        }
+        if bits & Direction::Read.mask() != 0 {
+            if let Some(w) = self.reader.lock().unwrap().take() {
+                w.wake();
+            }
+        }
+        if bits & Direction::Write.mask() != 0 {
+            if let Some(w) = self.writer.lock().unwrap().take() {
+                w.wake();
+            }
+        }
+    }
+
+    /// Ready for dir: its readiness (the tick seen with it), else the
+    /// task's waker kept for the next event.
+    pub(crate) fn poll_ready(&self, cx: &mut Context, dir: Direction) -> Poll<usize> {
+        let cur = self.readiness.load(Ordering::Acquire);
+        if cur & dir.mask() != 0 {
+            return Poll::Ready(cur);
+        }
+        let slot = match dir {
+            Direction::Read => &self.reader,
+            Direction::Write => &self.writer,
+        };
+        *slot.lock().unwrap() = Some(cx.waker().clone());
+        // (An event between the load and the waker's keeping.)
+        let cur = self.readiness.load(Ordering::Acquire);
+        if cur & dir.mask() != 0 {
+            return Poll::Ready(cur);
+        }
+        Poll::Pending
+    }
+
+    /// The operation would block: what seen (a readiness poll_ready gave)
+    /// said of dir is no longer so, unless an event came since.
+    pub(crate) fn clear_readiness(&self, seen: usize, dir: Direction) {
+        let clear = match dir {
+            Direction::Read => READABLE,
+            Direction::Write => WRITABLE,
+        };
+        let mut cur = self.readiness.load(Ordering::Acquire);
+        loop {
+            if cur >> TICK_SHIFT != seen >> TICK_SHIFT {
+                return;
+            }
+            match self.readiness.compare_exchange(
+                cur,
+                cur & !clear,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(x) => cur = x,
+            }
+        }
+    }
+}
+
+// The registrations, by token: a slot's index and its generation (a token
+// of a slot reused is not its new registration's).
+pub(crate) struct Slab {
+    slots: Vec<Option<Arc<ScheduledIo>>>,
+    gens: Vec<usize>,
+    free: Vec<usize>,
+}
+
+const INDEX_BITS: usize = 24;
+
+impl Slab {
+    pub(crate) fn new() -> Slab {
+        Slab {
+            slots: Vec::new(),
+            gens: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, io: Arc<ScheduledIo>) -> usize {
+        let i = match self.free.pop() {
+            Some(i) => i,
+            None => {
+                self.slots.push(None);
+                self.gens.push(0);
+                self.slots.len() - 1
+            }
+        };
+        self.slots[i] = Some(io);
+        (self.gens[i] << INDEX_BITS) | i
+    }
+
+    fn remove(&mut self, token: usize) {
+        let i = token & ((1 << INDEX_BITS) - 1);
+        if i < self.slots.len() && self.gens[i] == token >> INDEX_BITS {
+            self.slots[i] = None;
+            self.gens[i] = self.gens[i].wrapping_add(1) & 0xff_ffff;
+            self.free.push(i);
+        }
+    }
+
+    fn get(&self, token: usize) -> Option<Arc<ScheduledIo>> {
+        let i = token & ((1 << INDEX_BITS) - 1);
+        if i < self.slots.len() && self.gens[i] == token >> INDEX_BITS {
+            return self.slots[i].clone();
+        }
+        None
+    }
+}
+
+/// The events of a wait: each one's registration told.
+pub(crate) fn dispatch(slab: &Mutex<Slab>, events: &Vec<Event>) {
+    let mut ready: Vec<(Arc<ScheduledIo>, usize)> = Vec::new();
+    {
+        let s = slab.lock().unwrap();
+        for e in events.iter() {
+            if let Some(io) = s.get(e.token) {
+                let mut bits = 0;
+                if e.readable {
+                    bits |= READABLE;
+                }
+                if e.writable {
+                    bits |= WRITABLE;
+                }
+                if e.read_closed {
+                    bits |= READ_CLOSED;
+                }
+                if e.write_closed {
+                    bits |= WRITE_CLOSED;
+                }
+                ready.push((io, bits));
+            }
+        }
+    }
+    for (io, bits) in ready {
+        io.set_readiness(bits);
+    }
+}
+
+/// A descriptor registered with the runtime's poller (deregistered when
+/// dropped, before the descriptor closes).
+pub(crate) struct Registration {
+    pub(crate) io: Arc<ScheduledIo>,
+    token: usize,
+    fd: i64,
+}
+
+impl Registration {
+    /// Registers fd (a socket or pipe, non-blocking).
+    pub(crate) fn new(fd: i64) -> io::Result<Registration> {
+        let rt = executor_runtime();
+        let io = Arc::new(ScheduledIo::new());
+        let token = rt.io.lock().unwrap().insert(io.clone());
+        if let Err(e) = rt.poller.add(fd, token, true, true) {
+            rt.io.lock().unwrap().remove(token);
+            return Err(e);
+        }
+        Ok(Registration { io, token, fd })
+    }
+
+    /// Tries f while the descriptor is ready for dir: its result, unless
+    /// it would block (then the task waits for the next event).
+    pub(crate) fn poll_io<R, F: crate::ops::FnMut() -> io::Result<R>>(
+        &self,
+        cx: &mut Context,
+        dir: Direction,
+        mut f: F,
+    ) -> Poll<io::Result<R>> {
+        loop {
+            let seen = match self.io.poll_ready(cx, dir) {
+                Poll::Ready(s) => s,
+                Poll::Pending => return Poll::Pending,
+            };
+            match f() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.would_block(seen, dir);
+                }
+                r => return Poll::Ready(r),
+            }
+        }
+    }
+
+    /// Ready for dir (or closed).
+    pub(crate) fn poll_ready(&self, cx: &mut Context, dir: Direction) -> Poll<io::Result<()>> {
+        match self.io.poll_ready(cx, dir) {
+            Poll::Ready(_) => Poll::Ready(Ok(())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Tries f once (no waiting): WouldBlock if not ready or it would
+    /// block (the readiness cleared then).
+    pub(crate) fn try_io<R, F: crate::ops::FnOnce() -> io::Result<R>>(
+        &self,
+        dir: Direction,
+        f: F,
+    ) -> io::Result<R> {
+        let seen = self.io.readiness.load(Ordering::Acquire);
+        if seen & dir.mask() == 0 {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        match f() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.would_block(seen, dir);
+                Err(e)
+            }
+            r => r,
+        }
+    }
+
+    // The descriptor would block dir: not ready that way any more (unless
+    // an event came since), and polled for it again (Windows' AFD polls).
+    fn would_block(&self, seen: usize, dir: Direction) {
+        self.io.clear_readiness(seen, dir);
+        executor_runtime()
+            .poller
+            .rearm(self.fd, dir == Direction::Read);
+    }
+}
+
+impl crate::ops::Drop for Registration {
+    fn drop(&mut self) {
+        let rt = executor_runtime();
+        let _ = rt.poller.delete(self.fd);
+        rt.io.lock().unwrap().remove(self.token);
+    }
+}

@@ -1,0 +1,351 @@
+//! A counting semaphore whose acquiring waits (tokio's): permits go to the
+//! waiters in order (a waiter for many holds back those after it), as
+//! tokio's batch semaphore.
+
+use crate::{
+    collections::VecDeque,
+    fmt,
+    future::Future,
+    marker::Unpin,
+    option::Option::{self, None, Some},
+    pin::Pin,
+    result::Result::{self, Err, Ok},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
+};
+
+// A waiter: how many it needs, whether it got them, its waker.
+struct Waiter {
+    need: usize,
+    granted: AtomicBool,
+    waker: StdMutex<Option<Waker>>,
+}
+
+struct State {
+    permits: usize,
+    waiters: VecDeque<Arc<Waiter>>,
+    closed: bool,
+}
+
+/// A count of permits; acquiring waits for enough of them.
+pub struct Semaphore {
+    state: StdMutex<State>,
+}
+
+/// acquire's error: the semaphore is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcquireError(());
+
+impl fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("semaphore closed")
+    }
+}
+
+impl crate::error::Error for AcquireError {}
+
+/// try_acquire's error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TryAcquireError {
+    Closed,
+    NoPermits,
+}
+
+impl fmt::Display for TryAcquireError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            TryAcquireError::Closed => f.write_str("semaphore closed"),
+            TryAcquireError::NoPermits => f.write_str("no permits available"),
+        }
+    }
+}
+
+impl crate::error::Error for TryAcquireError {}
+
+impl Semaphore {
+    /// The most permits it may have (tokio's).
+    pub const MAX_PERMITS: usize = usize::MAX >> 3;
+
+    pub fn new(permits: usize) -> Semaphore {
+        Semaphore {
+            state: StdMutex::new(State {
+                permits,
+                waiters: VecDeque::new(),
+                closed: false,
+            }),
+        }
+    }
+
+    /// How many permits are free.
+    pub fn available_permits(&self) -> usize {
+        self.state.lock().unwrap().permits
+    }
+
+    /// n more permits (to the waiters first).
+    pub fn add_permits(&self, n: usize) {
+        let mut wake: crate::vec::Vec<Waker> = crate::vec::Vec::new();
+        {
+            let mut s = self.state.lock().unwrap();
+            s.permits += n;
+            Semaphore::grant(&mut s, &mut wake);
+        }
+        for w in wake {
+            w.wake();
+        }
+    }
+
+    // Gives the free permits to the waiters in order.
+    fn grant(s: &mut State, wake: &mut crate::vec::Vec<Waker>) {
+        loop {
+            let need = match s.waiters.front() {
+                Some(w) => w.need,
+                None => return,
+            };
+            if need > s.permits {
+                return;
+            }
+            s.permits -= need;
+            let w = s.waiters.pop_front().unwrap();
+            w.granted.store(true, Ordering::Release);
+            if let Some(k) = w.waker.lock().unwrap().take() {
+                wake.push(k);
+            }
+        }
+    }
+
+    /// No more acquiring: the waiters and later acquires fail.
+    pub fn close(&self) {
+        let mut wake: crate::vec::Vec<Waker> = crate::vec::Vec::new();
+        {
+            let mut s = self.state.lock().unwrap();
+            s.closed = true;
+            while let Some(w) = s.waiters.pop_front() {
+                if let Some(k) = w.waker.lock().unwrap().take() {
+                    wake.push(k);
+                }
+            }
+        }
+        for w in wake {
+            w.wake();
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
+
+    pub(crate) fn try_acquire_n(&self, n: usize) -> Result<(), TryAcquireError> {
+        let mut s = self.state.lock().unwrap();
+        if s.closed {
+            return Err(TryAcquireError::Closed);
+        }
+        // (Not before those waiting.)
+        if s.waiters.len() == 0 && s.permits >= n {
+            s.permits -= n;
+            return Ok(());
+        }
+        Err(TryAcquireError::NoPermits)
+    }
+
+    pub(crate) fn acquire_n(&self, n: usize) -> Acquire {
+        Acquire {
+            sem: self,
+            need: n,
+            waiter: None,
+            done: false,
+        }
+    }
+
+    /// A permit, once one is free.
+    pub async fn acquire(&self) -> Result<SemaphorePermit, AcquireError> {
+        self.acquire_n(1).await?;
+        Ok(SemaphorePermit {
+            sem: self,
+            permits: 1,
+        })
+    }
+
+    /// n permits, once they are free.
+    pub async fn acquire_many(&self, n: u32) -> Result<SemaphorePermit, AcquireError> {
+        self.acquire_n(n as usize).await?;
+        Ok(SemaphorePermit {
+            sem: self,
+            permits: n as usize,
+        })
+    }
+
+    /// A permit if one is free now.
+    pub fn try_acquire(&self) -> Result<SemaphorePermit, TryAcquireError> {
+        self.try_acquire_n(1)?;
+        Ok(SemaphorePermit {
+            sem: self,
+            permits: 1,
+        })
+    }
+
+    /// A permit of a shared semaphore (the permit keeps it).
+    pub async fn acquire_owned(self: Arc<Self>) -> Result<OwnedSemaphorePermit, AcquireError> {
+        self.acquire_n(1).await?;
+        Ok(OwnedSemaphorePermit {
+            sem: self,
+            permits: 1,
+        })
+    }
+}
+
+impl fmt::Debug for Semaphore {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Semaphore")
+            .field("permits", &self.available_permits())
+            .finish()
+    }
+}
+
+// Waiting for permits (in line once it waited).
+pub(crate) struct Acquire<'a> {
+    sem: &'a Semaphore,
+    need: usize,
+    waiter: Option<Arc<Waiter>>,
+    done: bool,
+}
+
+impl<'a> Unpin for Acquire<'a> {}
+
+impl<'a> Future for Acquire<'a> {
+    type Output = Result<(), AcquireError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), AcquireError>> {
+        let this = Pin::get_mut(self);
+        if let Some(w) = &this.waiter {
+            if w.granted.load(Ordering::Acquire) {
+                this.done = true;
+                return Poll::Ready(Ok(()));
+            }
+            let s = this.sem.state.lock().unwrap();
+            if w.granted.load(Ordering::Acquire) {
+                this.done = true;
+                return Poll::Ready(Ok(()));
+            }
+            if s.closed {
+                this.done = true;
+                return Poll::Ready(Err(AcquireError(())));
+            }
+            *w.waker.lock().unwrap() = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let mut s = this.sem.state.lock().unwrap();
+        if s.closed {
+            this.done = true;
+            return Poll::Ready(Err(AcquireError(())));
+        }
+        if s.waiters.len() == 0 && s.permits >= this.need {
+            s.permits -= this.need;
+            this.done = true;
+            return Poll::Ready(Ok(()));
+        }
+        let w = Arc::new(Waiter {
+            need: this.need,
+            granted: AtomicBool::new(false),
+            waker: StdMutex::new(Some(cx.waker().clone())),
+        });
+        s.waiters.push_back(w.clone());
+        this.waiter = Some(w);
+        Poll::Pending
+    }
+}
+
+impl<'a> crate::ops::Drop for Acquire<'a> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let w = match self.waiter.take() {
+            Some(w) => w,
+            None => return,
+        };
+        let mut wake: crate::vec::Vec<Waker> = crate::vec::Vec::new();
+        {
+            let mut s = self.sem.state.lock().unwrap();
+            if w.granted.load(Ordering::Acquire) {
+                // (Granted, never taken: given back.)
+                s.permits += w.need;
+            } else {
+                s.waiters.retain(|x| !Arc::ptr_eq(x, &w));
+            }
+            Semaphore::grant(&mut s, &mut wake);
+        }
+        for k in wake {
+            k.wake();
+        }
+    }
+}
+
+/// Permits of a Semaphore, given back when dropped.
+#[must_use]
+pub struct SemaphorePermit<'a> {
+    sem: &'a Semaphore,
+    permits: usize,
+}
+
+impl<'a> SemaphorePermit<'a> {
+    /// Keeps the permits (not given back).
+    pub fn forget(mut self) {
+        self.permits = 0;
+    }
+
+    pub fn num_permits(&self) -> usize {
+        self.permits
+    }
+}
+
+impl<'a> crate::ops::Drop for SemaphorePermit<'a> {
+    fn drop(&mut self) {
+        if self.permits > 0 {
+            self.sem.add_permits(self.permits);
+        }
+    }
+}
+
+impl<'a> fmt::Debug for SemaphorePermit<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("SemaphorePermit")
+            .field("permits", &self.permits)
+            .finish()
+    }
+}
+
+/// A permit of an Arc'd Semaphore.
+#[must_use]
+pub struct OwnedSemaphorePermit {
+    sem: Arc<Semaphore>,
+    permits: usize,
+}
+
+impl OwnedSemaphorePermit {
+    pub fn forget(mut self) {
+        self.permits = 0;
+    }
+
+    pub fn num_permits(&self) -> usize {
+        self.permits
+    }
+}
+
+impl crate::ops::Drop for OwnedSemaphorePermit {
+    fn drop(&mut self) {
+        if self.permits > 0 {
+            self.sem.add_permits(self.permits);
+        }
+    }
+}
+
+impl fmt::Debug for OwnedSemaphorePermit {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("OwnedSemaphorePermit")
+            .field("permits", &self.permits)
+            .finish()
+    }
+}

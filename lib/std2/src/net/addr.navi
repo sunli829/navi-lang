@@ -1,0 +1,215 @@
+//! What names socket addresses (tokio's ToSocketAddrs, async: a host name
+//! is looked up on the blocking pool), and lookup_host.
+
+use crate::{
+    future::Future,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    option::Option::{self, None, Some},
+    pin::Pin,
+    result::Result::{Err, Ok},
+    string::String,
+    task::{Context, JoinHandle, Poll},
+    vec::Vec,
+};
+
+/// Socket addresses, or what names some (a host and a port): what bind,
+/// connect and send_to take.
+pub trait ToSocketAddrs {
+    #[doc(hidden)]
+    fn to_addrs(&self) -> Addrs;
+}
+
+/// The addresses a ToSocketAddrs names: ready, or being looked up.
+#[doc(hidden)]
+pub struct Addrs {
+    ready: Option<io::Result<Vec<SocketAddr>>>,
+    lookup: Option<JoinHandle<io::Result<Vec<SocketAddr>>>>,
+}
+
+impl Addrs {
+    fn ready(v: Vec<SocketAddr>) -> Addrs {
+        Addrs {
+            ready: Some(Ok(v)),
+            lookup: None,
+        }
+    }
+
+    fn one(a: SocketAddr) -> Addrs {
+        let mut v = Vec::new();
+        v.push(a);
+        Addrs::ready(v)
+    }
+
+    fn err(e: io::Error) -> Addrs {
+        Addrs {
+            ready: Some(Err(e)),
+            lookup: None,
+        }
+    }
+
+    // host:port, an address if host is one, else looked up.
+    fn host(host: &str, port: u16) -> Addrs {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Addrs::one(SocketAddr::new(ip, port));
+        }
+        let h = String::from(host);
+        Addrs {
+            ready: None,
+            lookup: Some(crate::task::spawn_blocking(move || {
+                super::sys::resolve(h.as_str(), port)
+            })),
+        }
+    }
+}
+
+impl Future for Addrs {
+    type Output = io::Result<Vec<SocketAddr>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<Vec<SocketAddr>>> {
+        let this = Pin::get_mut(self);
+        if let Some(r) = this.ready.take() {
+            return Poll::Ready(r);
+        }
+        let h = match &mut this.lookup {
+            Some(h) => h,
+            None => crate::panic::panic("`Addrs` polled after completion"),
+        };
+        match Pin::new(h).poll(cx) {
+            Poll::Ready(Ok(r)) => Poll::Ready(r),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Other,
+                crate::fmt::format(`${e}`),
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl ToSocketAddrs for SocketAddr {
+    fn to_addrs(&self) -> Addrs {
+        Addrs::one(*self)
+    }
+}
+
+impl ToSocketAddrs for SocketAddrV4 {
+    fn to_addrs(&self) -> Addrs {
+        Addrs::one(SocketAddr::V4(*self))
+    }
+}
+
+impl ToSocketAddrs for SocketAddrV6 {
+    fn to_addrs(&self) -> Addrs {
+        Addrs::one(SocketAddr::V6(*self))
+    }
+}
+
+impl ToSocketAddrs for (IpAddr, u16) {
+    fn to_addrs(&self) -> Addrs {
+        Addrs::one(SocketAddr::new(self.0, self.1))
+    }
+}
+
+impl ToSocketAddrs for (Ipv4Addr, u16) {
+    fn to_addrs(&self) -> Addrs {
+        Addrs::one(SocketAddr::V4(SocketAddrV4::new(self.0, self.1)))
+    }
+}
+
+impl ToSocketAddrs for (Ipv6Addr, u16) {
+    fn to_addrs(&self) -> Addrs {
+        Addrs::one(SocketAddr::V6(SocketAddrV6::new(self.0, self.1, 0, 0)))
+    }
+}
+
+impl<'a> ToSocketAddrs for (&'a str, u16) {
+    fn to_addrs(&self) -> Addrs {
+        Addrs::host(self.0, self.1)
+    }
+}
+
+impl ToSocketAddrs for (String, u16) {
+    fn to_addrs(&self) -> Addrs {
+        Addrs::host(self.0.as_str(), self.1)
+    }
+}
+
+impl ToSocketAddrs for str {
+    fn to_addrs(&self) -> Addrs {
+        if let Ok(a) = self.parse::<SocketAddr>() {
+            return Addrs::one(a);
+        }
+        // host:port
+        let (host, port) = match self.rsplit_once(':') {
+            Some(x) => x,
+            None => {
+                return Addrs::err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid socket address",
+                ));
+            }
+        };
+        match port.parse::<u16>() {
+            Ok(p) => Addrs::host(host, p),
+            Err(_) => Addrs::err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid port value",
+            )),
+        }
+    }
+}
+
+impl ToSocketAddrs for String {
+    fn to_addrs(&self) -> Addrs {
+        self.as_str().to_addrs()
+    }
+}
+
+impl<'a> ToSocketAddrs for [SocketAddr] {
+    fn to_addrs(&self) -> Addrs {
+        Addrs::ready(Vec::from(self))
+    }
+}
+
+impl<'a, T: ToSocketAddrs + ?crate::marker::Sized> ToSocketAddrs for &'a T {
+    fn to_addrs(&self) -> Addrs {
+        (**self).to_addrs()
+    }
+}
+
+/// The addresses host names (a "host:port", ...): looked up on the
+/// blocking pool, as tokio's.
+pub async fn lookup_host<T: ToSocketAddrs>(
+    host: T,
+) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+    let v = host.to_addrs().await?;
+    Ok(v.into_iter())
+}
+
+// Tries f with each address a names: the first success, else the last
+// error.
+pub(crate) async fn each_addr<
+    A: ToSocketAddrs,
+    T,
+    F: crate::ops::FnMut(SocketAddr) -> R,
+    R: Future<Output = io::Result<T>>,
+>(
+    a: A,
+    mut f: F,
+) -> io::Result<T> {
+    let addrs = a.to_addrs().await?;
+    let mut last: Option<io::Error> = None;
+    for addr in addrs {
+        match f(addr).await {
+            Ok(t) => return Ok(t),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(match last {
+        Some(e) => e,
+        None => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any addresses",
+        ),
+    })
+}

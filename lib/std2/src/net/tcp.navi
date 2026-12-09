@@ -1,0 +1,413 @@
+//! TCP sockets on the async runtime's reactor, as tokio::net's:
+//! TcpListener, TcpStream, and a stream's halves (split, into_split).
+
+use crate::{
+    future::poll_fn,
+    io::{self, AsyncRead, AsyncWrite, ReadBuf},
+    net::{
+        SocketAddr,
+        addr::{ToSocketAddrs, each_addr},
+        sys::{self, Socket},
+    },
+    option::Option::Some,
+    pin::Pin,
+    result::Result::{Err, Ok},
+    sync::Arc,
+    task::{
+        Context, Poll,
+        driver::{Direction, Registration},
+    },
+};
+
+/// A TCP socket listening for connections.
+pub struct TcpListener {
+    // (Deregistered before the socket closes: fields drop in order.)
+    reg: Registration,
+    sock: Socket,
+}
+
+impl TcpListener {
+    /// Listens at addr (the first of its addresses that works).
+    pub async fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
+        each_addr(
+            addr,
+            |a: SocketAddr| async move { TcpListener::bind_addr(a) },
+        )
+        .await
+    }
+
+    fn bind_addr(a: SocketAddr) -> io::Result<TcpListener> {
+        let sock = Socket::new(&a, sys::SOCK_STREAM)?;
+        reuse_addr(&sock)?;
+        sock.bind(&a)?;
+        sock.listen(1024)?;
+        let reg = Registration::new(sock.raw())?;
+        Ok(TcpListener { reg, sock })
+    }
+
+    /// The next connection and its peer's address.
+    pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        poll_fn(|cx: &mut Context| self.poll_accept(cx)).await
+    }
+
+    /// accept's poll.
+    pub fn poll_accept(&self, cx: &mut Context) -> Poll<io::Result<(TcpStream, SocketAddr)>> {
+        match self.reg.poll_io(cx, Direction::Read, || self.sock.accept()) {
+            Poll::Ready(Ok((s, a))) => Poll::Ready(TcpStream::from_socket(s).map(|t| (t, a))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// The address it listens at.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.sock.local_addr()
+    }
+
+    /// IP_TTL.
+    pub fn ttl(&self) -> io::Result<u32> {
+        Ok(self.sock.get_int(sys::IPPROTO_IP, sys::IP_TTL)? as u32)
+    }
+
+    pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+        self.sock.set_int(sys::IPPROTO_IP, sys::IP_TTL, ttl as i32)
+    }
+}
+
+impl crate::fmt::Debug for TcpListener {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.debug_struct("TcpListener")
+            .field("addr", &self.local_addr().ok())
+            .finish()
+    }
+}
+
+// As tokio's and Rust's on Unix: a listening port in TIME_WAIT is reused.
+// (Windows' SO_REUSEADDR would let another bind it too.)
+#[cfg(not(target_os = "windows"))]
+fn reuse_addr(s: &Socket) -> io::Result<()> {
+    s.set_int(sys::SOL_SOCKET, sys::SO_REUSEADDR, 1)
+}
+
+#[cfg(target_os = "windows")]
+fn reuse_addr(_s: &Socket) -> io::Result<()> {
+    Ok(())
+}
+
+/// A TCP connection: AsyncRead and AsyncWrite (shutdown ends the writing
+/// side).
+pub struct TcpStream {
+    reg: Registration,
+    sock: Socket,
+}
+
+impl TcpStream {
+    fn from_socket(sock: Socket) -> io::Result<TcpStream> {
+        let reg = Registration::new(sock.raw())?;
+        Ok(TcpStream { reg, sock })
+    }
+
+    /// Connects to addr (each of its addresses in turn until one works).
+    pub async fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
+        each_addr(addr, |a: SocketAddr| TcpStream::connect_addr(a)).await
+    }
+
+    async fn connect_addr(a: SocketAddr) -> io::Result<TcpStream> {
+        let sock = Socket::new(&a, sys::SOCK_STREAM)?;
+        let done = sock.connect(&a)?;
+        let s = TcpStream::from_socket(sock)?;
+        if !done {
+            // (Writable once connected, or failed: SO_ERROR says.)
+            s.writable().await?;
+            if let Some(e) = s.sock.take_error()? {
+                return Err(e);
+            }
+        }
+        Ok(s)
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.sock.local_addr()
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.sock.peer_addr()
+    }
+
+    /// TCP_NODELAY.
+    pub fn nodelay(&self) -> io::Result<bool> {
+        Ok(self.sock.get_int(sys::IPPROTO_TCP, sys::TCP_NODELAY)? != 0)
+    }
+
+    pub fn set_nodelay(&self, on: bool) -> io::Result<()> {
+        self.sock
+            .set_int(sys::IPPROTO_TCP, sys::TCP_NODELAY, if on { 1 } else { 0 })
+    }
+
+    /// IP_TTL.
+    pub fn ttl(&self) -> io::Result<u32> {
+        Ok(self.sock.get_int(sys::IPPROTO_IP, sys::IP_TTL)? as u32)
+    }
+
+    pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+        self.sock.set_int(sys::IPPROTO_IP, sys::IP_TTL, ttl as i32)
+    }
+
+    /// Ready to read (or closed).
+    pub async fn readable(&self) -> io::Result<()> {
+        poll_fn(|cx: &mut Context| self.reg.poll_ready(cx, Direction::Read)).await
+    }
+
+    /// Ready to write (or closed).
+    pub async fn writable(&self) -> io::Result<()> {
+        poll_fn(|cx: &mut Context| self.reg.poll_ready(cx, Direction::Write)).await
+    }
+
+    /// Reads what is there now (WouldBlock if nothing is).
+    pub fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reg
+            .try_io(Direction::Read, || self.sock.recv(buf, false))
+    }
+
+    /// Writes what fits now (WouldBlock if nothing does).
+    pub fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        self.reg.try_io(Direction::Write, || self.sock.send(buf))
+    }
+
+    /// Reads without taking (the next read reads it again).
+    pub async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        poll_fn(|cx: &mut Context| {
+            self.reg
+                .poll_io(cx, Direction::Read, || self.sock.recv(buf, true))
+        })
+        .await
+    }
+
+    pub(crate) fn poll_read_priv(
+        &self,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        let r = self.reg.poll_io(cx, Direction::Read, || {
+            self.sock.recv(buf.initialize_unfilled(), false)
+        });
+        match r {
+            Poll::Ready(Ok(n)) => {
+                buf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    pub(crate) fn poll_write_priv(&self, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.reg
+            .poll_io(cx, Direction::Write, || self.sock.send(buf))
+    }
+
+    pub(crate) fn shutdown_write(&self) -> io::Result<()> {
+        self.sock.shutdown(1)
+    }
+
+    /// Its reading and writing halves, borrowed (both usable at once).
+    pub fn split<'a>(&'a mut self) -> (ReadHalf<'a>, WriteHalf<'a>) {
+        let s: &'a TcpStream = self;
+        (ReadHalf { s }, WriteHalf { s })
+    }
+
+    /// Its halves, owned (each may go to a task of its own; reunite puts
+    /// them together again). Dropping the writing half ends the writing
+    /// side.
+    pub fn into_split(self) -> (OwnedReadHalf, OwnedWriteHalf) {
+        let a = Arc::new(self);
+        (
+            OwnedReadHalf { s: a.clone() },
+            OwnedWriteHalf {
+                s: a,
+                shutdown_on_drop: true,
+            },
+        )
+    }
+}
+
+impl crate::fmt::Debug for TcpStream {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.debug_struct("TcpStream")
+            .field("addr", &self.local_addr().ok())
+            .field("peer", &self.peer_addr().ok())
+            .finish()
+    }
+}
+
+impl AsyncRead for TcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        self.poll_read_priv(cx, buf)
+    }
+}
+
+impl AsyncWrite for TcpStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_write_priv(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(self.shutdown_write())
+    }
+}
+
+/// TcpStream::split's reading half.
+pub struct ReadHalf<'a> {
+    s: &'a TcpStream,
+}
+
+/// TcpStream::split's writing half.
+pub struct WriteHalf<'a> {
+    s: &'a TcpStream,
+}
+
+impl<'a> AsyncRead for ReadHalf<'a> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        self.s.poll_read_priv(cx, buf)
+    }
+}
+
+impl<'a> AsyncWrite for WriteHalf<'a> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.s.poll_write_priv(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(self.s.shutdown_write())
+    }
+}
+
+/// TcpStream::into_split's reading half.
+#[derive(Debug)]
+pub struct OwnedReadHalf {
+    s: Arc<TcpStream>,
+}
+
+/// TcpStream::into_split's writing half (dropping it ends the writing
+/// side, unless forget).
+#[derive(Debug)]
+pub struct OwnedWriteHalf {
+    s: Arc<TcpStream>,
+    shutdown_on_drop: bool,
+}
+
+/// OwnedReadHalf::reunite's error: the halves were not of one stream.
+#[derive(Debug)]
+pub struct ReuniteError(pub OwnedReadHalf, pub OwnedWriteHalf);
+
+impl crate::fmt::Display for ReuniteError {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("tried to reunite halves that are not from the same socket")
+    }
+}
+
+impl crate::error::Error for ReuniteError {}
+
+impl OwnedReadHalf {
+    /// The stream again.
+    pub fn reunite(self, w: OwnedWriteHalf) -> Result<TcpStream, ReuniteError> {
+        if !Arc::ptr_eq(&self.s, &w.s) {
+            return Err(ReuniteError(self, w));
+        }
+        let mut w = w;
+        w.shutdown_on_drop = false;
+        drop(w);
+        match Arc::try_unwrap(self.s) {
+            Ok(s) => Ok(s),
+            Err(_) => crate::panic::panic("TcpStream: the halves are still shared"),
+        }
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.s.peer_addr()
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.s.local_addr()
+    }
+
+    pub async fn readable(&self) -> io::Result<()> {
+        self.s.readable().await
+    }
+
+    pub fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.s.try_read(buf)
+    }
+}
+
+impl OwnedWriteHalf {
+    /// Drops it without ending the writing side.
+    pub fn forget(mut self) {
+        self.shutdown_on_drop = false;
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.s.peer_addr()
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.s.local_addr()
+    }
+
+    pub async fn writable(&self) -> io::Result<()> {
+        self.s.writable().await
+    }
+
+    pub fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        self.s.try_write(buf)
+    }
+}
+
+impl crate::ops::Drop for OwnedWriteHalf {
+    fn drop(&mut self) {
+        if self.shutdown_on_drop {
+            let _ = self.s.shutdown_write();
+        }
+    }
+}
+
+impl AsyncRead for OwnedReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        self.s.poll_read_priv(cx, buf)
+    }
+}
+
+impl AsyncWrite for OwnedWriteHalf {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.s.poll_write_priv(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        let r = self.s.shutdown_write();
+        Poll::Ready(r)
+    }
+}

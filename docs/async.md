@@ -78,3 +78,16 @@ docs/ownership.md 的阶段 F。目标：`async fn`/`async {}`/`.await` 同 Rust
 - 计时器（`task/timer.navi`）：tokio 的分层时间轮（6 层 × 64 槽，1 ms 一格，每层一个占用位图）；`time::sleep`、`sleep_until`、`Sleep::reset`、`timeout`/`timeout_at`（`Elapsed`）、`interval`/`interval_at`（错过的 tick 立即补上，同 tokio 默认的 Burst）。计时器早于轮询器当前的超时时唤醒轮询器。
 - 编译器为此补的：dyn 方法支持 `self: Pin<&mut Self>`、`Pin<&Self>`、`Box<Self>` 接收者（`coherence::dyn_receiver`；mono 的 `dyn_receivers` 把包装里的胖指针拿出来传，被调实现拿到数据指针）；闭包里 `&mut` 接收者和传给 `&mut` 形参的实参是重借用（FnMut，同 Rust），不是移动；单独编译的 crate 里返回 `impl Trait` 的函数（async fn 都是）在用户单元里也从导出的函数体构建（它的 async 块、闭包的布局和代码在这里才知道），合并目标文件时同名符号只留一份；async fn 的函数体总是导出。
 - 测试：`tests/own/run/async_runtime`、`async_runtime_load`（NAVI_WORKERS 取 1、2、3、8 各跑数十次无挂起）、`tests/own/builderr/spawn_send`。
+
+## 8. F3 的实现
+
+用户 2026-12-09 定：异步的通道和锁放在 `std::sync::aio`（`std::sync` 的名字是阻塞版的）。照此，和同步版撞名的异步 IO 工具放在 `std::io::aio`；不撞名的 trait 在 `std::io`。
+
+- 驱动（`task/driver.navi`，同 tokio 的 ScheduledIo）：注册的描述符（边沿触发，读写都关注）有一个就绪字（可读、可写、读端关闭、写端关闭，加事件计数）和读、写两个 waker；操作在就绪时直接试，遇到 WouldBlock 就清掉看到的就绪（除非其后来了新事件）并等下一次事件。注册表按 token（下标 + 代数）。忙碌的工作线程每 61 个任务非阻塞地看一次轮询器（同 tokio）。关闭按方向区分（kqueue 写过滤器的 EV_EOF 只是写端）。
+- Windows：同 mio，打开 `\Device\Afd` 并挂到 IOCP，每个 socket 的基础 socket 发一个 `IOCTL_AFD_POLL`；报告过的方向不再轮询，直到驱动层遇到 WouldBlock 时 `rearm`；要多轮询一个方向时取消现有的再重发。（只在 CI 上验证。）
+- `std::io`：`ReadBuf`（基于已初始化的字节，没有 MaybeUninit 版本）、`AsyncRead`、`AsyncWrite`、`AsyncBufRead`、`AsyncReadExt`（read、read_exact、read_to_end、read_to_string）、`AsyncWriteExt`（write、write_all、flush、shutdown）、`AsyncBufReadExt`（read_until、read_line、lines），以及 `&[u8]`、`Vec<u8>`、`&mut T`、`Box<T>`、`Pin<P>` 的实现；`io::stdin()` 是异步的（在阻塞线程池上读，同 tokio）。`std::io::aio`：`BufReader`、`BufWriter`、`Lines`（`next_line`）、`copy`、`split`、`empty`、`sink`，扩展方法的 future 类型。
+- `std::net`：地址类型（旧 std 的，改成 Copy）、`ToSocketAddrs`（字面地址直接给，主机名在阻塞线程池上 getaddrinfo）、`lookup_host`、`TcpListener`（bind、accept、local_addr、ttl）、`TcpStream`（connect、读写、`split`、`into_split`（写半边 drop 时关写端）、`readable`/`writable`、`try_read`/`try_write`、`peek`、nodelay、ttl）、`UdpSocket`（bind、connect、send/recv、send_to/recv_from、peek_from、broadcast、ttl）。Unix 用非阻塞 socket（macOS 设 SO_NOSIGPIPE，Linux 发送带 MSG_NOSIGNAL），Windows 用 Winsock（FIONBIO）。
+- `std::process`：`Command`（arg、args、env、envs、env_remove、env_clear、current_dir、stdin/stdout/stderr、kill_on_drop、spawn、status、output）、`Child`（id、wait、try_wait、start_kill、kill、wait_with_output、stdin/stdout/stderr 字段）、`ChildStdin`/`ChildStdout`/`ChildStderr`、`Stdio`、`ExitStatus`、`Output`。等待在阻塞线程池上（同 Go 每个等待占一个线程）；Unix 的管道设成非阻塞挂到反应器上，Windows 的匿名管道不能轮询，经阻塞适配器（`io::blocking::Blocking`，同 tokio：读写在阻塞线程池上，写是后台写、flush 时等）。
+- `std::sync::aio`：`Semaphore`（公平，按顺序分配；acquire、acquire_many、try_acquire、acquire_owned、close）、`Mutex`/`MutexGuard`/`OwnedMutexGuard`、`RwLock`（基于信号量，同 tokio）、`Notify`（notify_one 无人等时留一个许可，notified 被唤醒却被丢弃时转给下一个）、`oneshot`、`mpsc`（`channel(n)` 有界：发送等空位；`unbounded_channel`）。
+- 编译器为此修的：闭包里方法调用的 `&mut` 实参是重借用（上次只改了函数调用）；类型参数自己的 auto trait 不走内建规则（以前把同一个义务推回去，类型检查死循环）；`impl Trait` 的隐藏类型按全部泛型参数替换（impl 的参数没被替换）；返回类型里带生命周期的 `impl Trait`（`async fn f(&self) -> G<'_>`）在检查函数体时去掉区域再比较和登记约束；mono 里闭包/async 块的宿主实例按需创建（drop glue 可能先于宿主的调用被处理）；Send 报错会追到 `impl Trait` 背后和结构体字段里的具体类型。
+- 测试：`tests/own/run/async_net`、`async_process`（以自身为子进程，各平台可跑）、`async_sync`、`async_lifetimes`。

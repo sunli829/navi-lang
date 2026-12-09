@@ -18,8 +18,11 @@ pub struct Event {
     pub token: usize,
     pub readable: bool,
     pub writable: bool,
-    /// The other end is closed (or an error): reads and writes will say.
-    pub closed: bool,
+    /// Reading is over (the peer ended its writing, or an error): a read
+    /// will say.
+    pub read_closed: bool,
+    /// Writing is over (the peer is gone, or an error).
+    pub write_closed: bool,
 }
 
 // How many events one wait takes at most.
@@ -163,7 +166,8 @@ impl Poller {
 
     /// Registers fd (edge-triggered: an event when it becomes ready) with
     /// token.
-    pub fn add(&self, fd: i32, token: usize, read: bool, write: bool) -> io::Result<()> {
+    pub fn add(&self, fd: i64, token: usize, read: bool, write: bool) -> io::Result<()> {
+        let fd = fd as i32;
         let mut cs: Vec<Kevent> = Vec::new();
         if read {
             cs.push(kev(fd as usize, EVFILT_READ, EV_ADD | EV_CLEAR, 0, token));
@@ -175,7 +179,8 @@ impl Poller {
     }
 
     /// Stops polling fd.
-    pub fn delete(&self, fd: i32) -> io::Result<()> {
+    pub fn delete(&self, fd: i64) -> io::Result<()> {
+        let fd = fd as i32;
         self.change(&[
             kev(fd as usize, EVFILT_READ, EV_DELETE, 0, 0),
             kev(fd as usize, EVFILT_WRITE, EV_DELETE, 0, 0),
@@ -229,7 +234,8 @@ impl Poller {
                 token: k.udata,
                 readable: k.filter == EVFILT_READ,
                 writable: k.filter == EVFILT_WRITE,
-                closed,
+                read_closed: closed && k.filter == EVFILT_READ,
+                write_closed: closed && k.filter == EVFILT_WRITE,
             });
         }
         Ok(())
@@ -330,7 +336,8 @@ impl Poller {
     }
 
     /// Registers fd (edge-triggered) with token.
-    pub fn add(&self, fd: i32, token: usize, read: bool, write: bool) -> io::Result<()> {
+    pub fn add(&self, fd: i64, token: usize, read: bool, write: bool) -> io::Result<()> {
+        let fd = fd as i32;
         let mut flags = EPOLLET;
         if read {
             flags |= EPOLLIN | EPOLLRDHUP;
@@ -349,7 +356,8 @@ impl Poller {
     }
 
     /// Stops polling fd.
-    pub fn delete(&self, fd: i32) -> io::Result<()> {
+    pub fn delete(&self, fd: i64) -> io::Result<()> {
+        let fd = fd as i32;
         let mut ev = EpollEvent { events: 0, data: 0 };
         // EPOLL_CTL_DEL
         if unsafe { epoll_ctl(self.ep, 2, fd, &mut ev as *mut EpollEvent) } < 0 {
@@ -392,7 +400,8 @@ impl Poller {
                 token: data as usize,
                 readable: bits & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0,
                 writable: bits & (EPOLLOUT | EPOLLHUP | EPOLLERR) != 0,
-                closed: bits & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0,
+                read_closed: bits & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0,
+                write_closed: bits & (EPOLLHUP | EPOLLERR) != 0,
             });
         }
         Ok(())
@@ -422,7 +431,15 @@ impl crate::ops::Drop for Poller {
     }
 }
 
-// --- Windows: an I/O completion port ---------------------------------------
+// --- Windows: an I/O completion port and AFD polls (as mio's)
+// ------------------
+//
+// A socket's readiness comes from the AFD driver: an IOCTL_AFD_POLL on a
+// handle to \Device\Afd (opened once, attached to the port) for its base
+// socket completes on the port when the socket is ready for what it asks.
+// One poll at a time per socket: what a completion reports is not polled
+// for again until the driver finds the socket would block that way
+// (rearm); a poll for less is cancelled and made again for more.
 
 #[cfg(target_os = "windows")]
 #[repr(C)]
@@ -446,6 +463,7 @@ extern "C" {
         alertable: i32,
     ) -> i32;
     fn PostQueuedCompletionStatus(port: usize, bytes: u32, key: usize, overlapped: usize) -> i32;
+    fn SetFileCompletionNotificationModes(h: usize, flags: u8) -> i32;
     #[link_name = "CloseHandle"]
     fn port_close(h: usize) -> i32;
     #[link_name = "GetLastError"]
@@ -453,12 +471,116 @@ extern "C" {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "ntdll")]
+extern "C" {
+    fn NtCreateFile(
+        h: *mut usize,
+        access: u32,
+        attrs: *const u8,
+        iosb: *mut u8,
+        size: usize,
+        file_attrs: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        ea: usize,
+        ea_len: u32,
+    ) -> i32;
+    fn NtDeviceIoControlFile(
+        h: usize,
+        event: usize,
+        apc: usize,
+        apc_context: usize,
+        iosb: *mut u8,
+        code: u32,
+        input: *const u8,
+        input_len: u32,
+        output: *mut u8,
+        output_len: u32,
+    ) -> i32;
+    fn NtCancelIoFileEx(h: usize, iosb: *mut u8, out: *mut u8) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "ws2_32")]
+extern "C" {
+    fn WSAIoctl(
+        s: usize,
+        code: u32,
+        input: *const u8,
+        input_len: u32,
+        output: *mut u8,
+        output_len: u32,
+        returned: *mut u32,
+        ov: usize,
+        done: usize,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
 const NOTIFY: usize = usize::MAX;
+// The completion key of the AFD handle's completions.
+#[cfg(target_os = "windows")]
+const AFD_KEY: usize = usize::MAX - 1;
+#[cfg(target_os = "windows")]
+const IOCTL_AFD_POLL: u32 = 0x0001_2024;
+#[cfg(target_os = "windows")]
+const STATUS_PENDING: i32 = 0x103;
+#[cfg(target_os = "windows")]
+const STATUS_CANCELLED: i32 = 0xC000_0120_u32 as i32;
+#[cfg(target_os = "windows")]
+const AFD_POLL_RECEIVE: u32 = 0x1;
+#[cfg(target_os = "windows")]
+const AFD_POLL_SEND: u32 = 0x4;
+#[cfg(target_os = "windows")]
+const AFD_POLL_DISCONNECT: u32 = 0x8;
+#[cfg(target_os = "windows")]
+const AFD_POLL_ABORT: u32 = 0x10;
+#[cfg(target_os = "windows")]
+const AFD_POLL_LOCAL_CLOSE: u32 = 0x20;
+#[cfg(target_os = "windows")]
+const AFD_POLL_ACCEPT: u32 = 0x80;
+#[cfg(target_os = "windows")]
+const AFD_POLL_CONNECT_FAIL: u32 = 0x100;
+#[cfg(target_os = "windows")]
+const READ_EVENTS: u32 = AFD_POLL_RECEIVE
+    | AFD_POLL_ACCEPT
+    | AFD_POLL_DISCONNECT
+    | AFD_POLL_ABORT
+    | AFD_POLL_CONNECT_FAIL;
+#[cfg(target_os = "windows")]
+const WRITE_EVENTS: u32 = AFD_POLL_SEND | AFD_POLL_ABORT | AFD_POLL_CONNECT_FAIL;
+
+// A socket's poll: its IO_STATUS_BLOCK first (the completion's
+// overlapped pointer is this), AFD_POLL_INFO with one handle, what is
+// wanted, whether a poll is going, whether the socket was deleted (freed
+// when its last poll completes).
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct AfdState {
+    iosb: [usize; 2],
+    timeout: i64,
+    count: u32,
+    exclusive: u32,
+    handle: usize,
+    events: u32,
+    status: i32,
+    token: usize,
+    base: usize,
+    wanted: u32,
+    polled: u32,
+    active: bool,
+    deleted: bool,
+}
 
 /// The reactor's poller.
 #[cfg(target_os = "windows")]
 pub struct Poller {
     port: usize,
+    afd: usize,
+    // By socket: its AfdState (a Box's pointer).
+    states: crate::sync::Mutex<crate::collections::HashMap<i64, usize>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -468,7 +590,219 @@ impl Poller {
         if port == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Poller { port })
+        // \Device\Afd\Mio, UTF-16.
+        let name: [u16; 15] = [
+            92, 68, 101, 118, 105, 99, 101, 92, 65, 102, 100, 92, 77, 105, 111,
+        ];
+        let us: [usize; 2] = [
+            (30usize) | (30usize << 16),
+            &name as *const [u16; 15] as usize,
+        ];
+        // OBJECT_ATTRIBUTES: Length, RootDirectory, ObjectName, Attributes,
+        // SecurityDescriptor, SecurityQualityOfService.
+        let oa: [usize; 6] = [48, 0, &us as *const [usize; 2] as usize, 0, 0, 0];
+        let mut iosb = [0usize; 2];
+        let mut afd: usize = 0;
+        // SYNCHRONIZE; FILE_SHARE_READ | FILE_SHARE_WRITE; FILE_OPEN.
+        let st = unsafe {
+            NtCreateFile(
+                &mut afd as *mut usize,
+                0x0010_0000,
+                &oa as *const [usize; 6] as *const u8,
+                &mut iosb as *mut [usize; 2] as *mut u8,
+                0,
+                0,
+                3,
+                1,
+                0,
+                0,
+                0,
+            )
+        };
+        if st < 0 {
+            unsafe { port_close(port) };
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(st) } as i32,
+            ));
+        }
+        if unsafe { CreateIoCompletionPort(afd, port, AFD_KEY, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // FILE_SKIP_SET_EVENT_ON_HANDLE
+        unsafe { SetFileCompletionNotificationModes(afd, 2) };
+        Ok(Poller {
+            port,
+            afd,
+            states: crate::sync::Mutex::new(crate::collections::HashMap::new()),
+        })
+    }
+
+    // Starts st's poll for what it wants (it has none going).
+    fn submit(&self, st: &mut AfdState) -> io::Result<()> {
+        st.timeout = i64::MAX;
+        st.count = 1;
+        st.exclusive = 0;
+        st.handle = st.base;
+        st.events = st.wanted | AFD_POLL_LOCAL_CLOSE;
+        st.status = 0;
+        st.iosb = [STATUS_PENDING as usize, 0];
+        st.polled = st.wanted;
+        st.active = true;
+        let p = st as *mut AfdState as *mut u8;
+        let info = unsafe { p.add(16) };
+        let r = unsafe {
+            NtDeviceIoControlFile(
+                self.afd,
+                0,
+                0,
+                p as usize,
+                p,
+                IOCTL_AFD_POLL,
+                info,
+                32,
+                info,
+                32,
+            )
+        };
+        if r != STATUS_PENDING && r < 0 {
+            st.active = false;
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(r) } as i32,
+            ));
+        }
+        Ok(())
+    }
+
+    // Cancels st's poll (its completion comes, as cancelled).
+    fn cancel(&self, st: &mut AfdState) {
+        let mut out = [0usize; 2];
+        let p = st as *mut AfdState as *mut u8;
+        unsafe { NtCancelIoFileEx(self.afd, p, &mut out as *mut [usize; 2] as *mut u8) };
+    }
+
+    /// Registers socket fd with token.
+    pub fn add(&self, fd: i64, token: usize, read: bool, write: bool) -> io::Result<()> {
+        // The base socket (under any layered provider): SIO_BASE_HANDLE.
+        let mut base: usize = 0;
+        let mut n: u32 = 0;
+        let r = unsafe {
+            WSAIoctl(
+                fd as usize,
+                0x4800_0022,
+                0usize as *const u8,
+                0,
+                &mut base as *mut usize as *mut u8,
+                8,
+                &mut n as *mut u32,
+                0,
+                0,
+            )
+        };
+        if r != 0 {
+            base = fd as usize;
+        }
+        let mut wanted = 0;
+        if read {
+            wanted |= READ_EVENTS;
+        }
+        if write {
+            wanted |= WRITE_EVENTS;
+        }
+        let b = crate::boxed::Box::new(AfdState {
+            iosb: [0, 0],
+            timeout: 0,
+            count: 0,
+            exclusive: 0,
+            handle: 0,
+            events: 0,
+            status: 0,
+            token,
+            base,
+            wanted,
+            polled: 0,
+            active: false,
+            deleted: false,
+        });
+        let p = crate::boxed::Box::into_raw(b);
+        let mut m = self.states.lock().unwrap();
+        m.insert(fd, p as usize);
+        self.submit(unsafe { &mut *p })
+    }
+
+    /// The driver found fd would block reading (read) or writing: polls for
+    /// that again.
+    pub fn rearm(&self, fd: i64, read: bool) {
+        let m = self.states.lock().unwrap();
+        let p = match m.get(&fd) {
+            Some(p) => *p as *mut AfdState,
+            None => return,
+        };
+        let st = unsafe { &mut *p };
+        let more = if read { READ_EVENTS } else { WRITE_EVENTS };
+        st.wanted |= more;
+        if !st.active {
+            let _ = self.submit(st);
+        } else if st.polled & more != more {
+            // (Made again with it when the cancelled one completes.)
+            self.cancel(st);
+        }
+    }
+
+    /// Stops polling fd.
+    pub fn delete(&self, fd: i64) -> io::Result<()> {
+        let mut m = self.states.lock().unwrap();
+        if let Some(p) = m.remove(&fd) {
+            let st = unsafe { &mut *(p as *mut AfdState) };
+            if st.active {
+                st.deleted = true;
+                self.cancel(st);
+            } else {
+                drop(unsafe { crate::boxed::Box::from_raw(p as *mut AfdState) });
+            }
+        }
+        Ok(())
+    }
+
+    // A poll's completion: its event, if it reports one.
+    fn completed(&self, p: *mut AfdState, events: &mut Vec<Event>) {
+        let _m = self.states.lock().unwrap();
+        let st = unsafe { &mut *p };
+        st.active = false;
+        if st.deleted {
+            drop(_m);
+            drop(unsafe { crate::boxed::Box::from_raw(p) });
+            return;
+        }
+        let status = st.iosb[0] as i32;
+        let mut got = 0;
+        if status != STATUS_CANCELLED && status >= 0 && st.count > 0 {
+            got = st.events;
+        } else if status < 0 && status != STATUS_CANCELLED {
+            // (The poll failed: as closed.)
+            got = AFD_POLL_ABORT;
+        }
+        if got != 0 {
+            let readable = got & READ_EVENTS != 0;
+            let writable = got & WRITE_EVENTS != 0;
+            let failed = got & (AFD_POLL_ABORT | AFD_POLL_CONNECT_FAIL) != 0;
+            events.push(Event {
+                token: st.token,
+                readable,
+                writable,
+                read_closed: failed || got & AFD_POLL_DISCONNECT != 0,
+                write_closed: failed,
+            });
+            // (Not polled for again until rearmed.)
+            if readable {
+                st.wanted &= !READ_EVENTS;
+            }
+            if writable {
+                st.wanted &= !WRITE_EVENTS;
+            }
+        }
+        if st.wanted != 0 {
+            let _ = self.submit(st);
+        }
     }
 
     /// Waits for events (at most until timeout; None: for ever) into
@@ -509,15 +843,9 @@ impl Poller {
         while i < n as usize {
             let e = buf[i];
             i += 1;
-            if e.key == NOTIFY {
-                continue;
+            if e.key == AFD_KEY && e.overlapped != 0 {
+                self.completed(e.overlapped as *mut AfdState, events);
             }
-            events.push(Event {
-                token: e.key,
-                readable: true,
-                writable: true,
-                closed: false,
-            });
         }
         Ok(())
     }
@@ -534,8 +862,18 @@ impl Poller {
 #[cfg(target_os = "windows")]
 impl crate::ops::Drop for Poller {
     fn drop(&mut self) {
-        unsafe { port_close(self.port) };
+        unsafe {
+            port_close(self.afd);
+            port_close(self.port);
+        }
     }
+}
+
+// (Unix: readiness is edge-triggered, nothing to arm again.)
+#[cfg(not(target_os = "windows"))]
+impl Poller {
+    /// The driver found fd would block one way (Windows: poll for it again).
+    pub fn rearm(&self, _fd: i64, _read: bool) {}
 }
 
 unsafe impl crate::marker::Send for Poller {}

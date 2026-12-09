@@ -33,7 +33,7 @@ use crate::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     sys::{Event, Poller},
-    task::{Context, Poll, Wake, Waker, timer},
+    task::{Context, Poll, Wake, Waker, driver, timer},
     time::{Duration, Instant},
     vec::Vec,
 };
@@ -439,7 +439,9 @@ pub(crate) struct Runtime {
     // (idle.sleepers, read without the lock.)
     sleeping: AtomicUsize,
     wake: Condvar,
-    poller: Poller,
+    pub(crate) poller: Poller,
+    /// The registrations of the poller's descriptors (crate::task::driver).
+    pub(crate) io: Mutex<driver::Slab>,
     origin: Instant,
     wheel: Mutex<timer::Wheel>,
     // The tick the poller waits until (u64::MAX: none, or not waiting).
@@ -530,6 +532,7 @@ impl Runtime {
             sleeping: AtomicUsize::new(0),
             wake: Condvar::new(),
             poller,
+            io: Mutex::new(driver::Slab::new()),
             origin: Instant::now(),
             wheel: Mutex::new(timer::Wheel::new()),
             poll_until: AtomicU64::new(u64::MAX),
@@ -685,6 +688,9 @@ impl Runtime {
                 crate::panic::panic(`the async runtime's poller failed: ${e}`);
             }
             self.poll_until.store(u64::MAX, Ordering::Release);
+            if events.len() > 0 {
+                driver::dispatch(&self.io, events);
+            }
             let mut g = self.idle.lock().unwrap();
             g.polling = false;
             // (Another parked worker waits in the poller now.)
@@ -700,6 +706,24 @@ impl Runtime {
         let mut g = self.wake.wait(g).unwrap();
         g.sleepers -= 1;
         self.sleeping.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    // A look at the poller without waiting, unless a parked worker waits
+    // in it (busy workers would leave I/O events waiting: tokio's
+    // maintenance).
+    fn poll_now(&self, events: &mut Vec<Event>) {
+        {
+            let mut g = self.idle.lock().unwrap();
+            if g.polling {
+                return;
+            }
+            g.polling = true;
+        }
+        let r = self.poller.wait(events, Some(Duration::ZERO));
+        self.idle.lock().unwrap().polling = false;
+        if r.is_ok() && events.len() > 0 {
+            driver::dispatch(&self.io, events);
+        }
     }
 
     // --- Timers --------------------------------------------------------------
@@ -823,6 +847,7 @@ fn worker(rt: &'static Runtime, i: usize) {
         tick += 1;
         if tick % FAIRNESS == 0 {
             rt.fire_timers();
+            rt.poll_now(&mut events);
         }
         match rt.next_task(i, tick) {
             Some(t) => run(t),

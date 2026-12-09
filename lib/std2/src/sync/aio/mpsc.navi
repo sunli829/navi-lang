@@ -1,0 +1,412 @@
+//! Channels of many senders and one receiver whose waits are futures
+//! (tokio's mpsc): channel(n) holds at most n values (sending waits for
+//! room), unbounded_channel any number. Receiving gives None once every
+//! sender is gone and nothing is left; sending fails once the receiver is.
+
+use crate::{
+    collections::VecDeque,
+    fmt,
+    future::poll_fn,
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    sync::{
+        Arc, Mutex,
+        aio::semaphore::Semaphore,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, Waker},
+};
+
+/// The errors.
+pub mod error {
+    use crate::fmt;
+
+    /// send's error: the receiver is gone (the value back).
+    #[derive(PartialEq, Eq, Clone, Copy)]
+    pub struct SendError<T>(pub T);
+
+    impl<T> fmt::Debug for SendError<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("SendError { .. }")
+        }
+    }
+
+    impl<T> fmt::Display for SendError<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("channel closed")
+        }
+    }
+
+    impl<T> crate::error::Error for SendError<T> {}
+
+    /// try_send's error (the value back).
+    #[derive(PartialEq, Eq, Clone, Copy)]
+    pub enum TrySendError<T> {
+        Full(T),
+        Closed(T),
+    }
+
+    impl<T> TrySendError<T> {
+        pub fn into_inner(self) -> T {
+            match self {
+                TrySendError::Full(v) => v,
+                TrySendError::Closed(v) => v,
+            }
+        }
+    }
+
+    impl<T> fmt::Debug for TrySendError<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self {
+                TrySendError::Full(_) => f.write_str("Full(..)"),
+                TrySendError::Closed(_) => f.write_str("Closed(..)"),
+            }
+        }
+    }
+
+    impl<T> fmt::Display for TrySendError<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self {
+                TrySendError::Full(_) => f.write_str("no available capacity"),
+                TrySendError::Closed(_) => f.write_str("channel closed"),
+            }
+        }
+    }
+
+    impl<T> crate::error::Error for TrySendError<T> {}
+
+    /// try_recv's error.
+    #[derive(PartialEq, Eq, Clone, Copy, Debug)]
+    pub enum TryRecvError {
+        Empty,
+        Disconnected,
+    }
+
+    impl fmt::Display for TryRecvError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self {
+                TryRecvError::Empty => f.write_str("receiving on an empty channel"),
+                TryRecvError::Disconnected => f.write_str("receiving on a closed channel"),
+            }
+        }
+    }
+
+    impl crate::error::Error for TryRecvError {}
+}
+
+use self::error::{SendError, TryRecvError, TrySendError};
+
+// What the ends share: the values, the receiver's waker, the senders'
+// count, whether the receiver is gone, and (bounded) the room.
+struct Chan<T> {
+    state: Mutex<ChanState<T>>,
+    senders: AtomicUsize,
+    room: Option<Semaphore>,
+}
+
+struct ChanState<T> {
+    queue: VecDeque<T>,
+    rx_waker: Option<Waker>,
+    rx_gone: bool,
+}
+
+impl<T> Chan<T> {
+    fn new(room: Option<Semaphore>) -> Chan<T> {
+        Chan {
+            state: Mutex::new(ChanState {
+                queue: VecDeque::new(),
+                rx_waker: None,
+                rx_gone: false,
+            }),
+            senders: AtomicUsize::new(1),
+            room,
+        }
+    }
+
+    // Queues v (room taken already): Err(v) if the receiver is gone.
+    fn push(&self, v: T) -> Result<(), T> {
+        let w = {
+            let mut s = self.state.lock().unwrap();
+            if s.rx_gone {
+                return Err(v);
+            }
+            s.queue.push_back(v);
+            s.rx_waker.take()
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+        Ok(())
+    }
+
+    fn poll_recv(&self, cx: &mut Context) -> Poll<Option<T>> {
+        let mut s = self.state.lock().unwrap();
+        if let Some(v) = s.queue.pop_front() {
+            drop(s);
+            if let Some(r) = &self.room {
+                r.add_permits(1);
+            }
+            return Poll::Ready(Some(v));
+        }
+        if self.senders.load(Ordering::Acquire) == 0 {
+            return Poll::Ready(None);
+        }
+        s.rx_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn try_recv(&self) -> Result<T, TryRecvError> {
+        let mut s = self.state.lock().unwrap();
+        if let Some(v) = s.queue.pop_front() {
+            drop(s);
+            if let Some(r) = &self.room {
+                r.add_permits(1);
+            }
+            return Ok(v);
+        }
+        if self.senders.load(Ordering::Acquire) == 0 {
+            return Err(TryRecvError::Disconnected);
+        }
+        Err(TryRecvError::Empty)
+    }
+
+    fn close_rx(&self) {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.rx_gone = true;
+        }
+        // (Senders waiting for room fail.)
+        if let Some(r) = &self.room {
+            r.close();
+        }
+    }
+
+    fn sender_gone(&self) {
+        if self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let w = self.state.lock().unwrap().rx_waker.take();
+            if let Some(w) = w {
+                w.wake();
+            }
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().rx_gone
+    }
+}
+
+/// A channel holding at most buffer values (buffer > 0).
+pub fn channel<T>(buffer: usize) -> (Sender<T>, Receiver<T>) {
+    if buffer == 0 {
+        crate::panic::panic("mpsc bounded channel requires buffer > 0");
+    }
+    let c = Arc::new(Chan::new(Some(Semaphore::new(buffer))));
+    (Sender { chan: c.clone() }, Receiver { chan: c })
+}
+
+/// A channel of any number of values.
+pub fn unbounded_channel<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
+    let c = Arc::new(Chan::new(None));
+    (
+        UnboundedSender { chan: c.clone() },
+        UnboundedReceiver { chan: c },
+    )
+}
+
+/// A bounded channel's sending end (Clone).
+pub struct Sender<T> {
+    chan: Arc<Chan<T>>,
+}
+
+/// A bounded channel's receiving end.
+pub struct Receiver<T> {
+    chan: Arc<Chan<T>>,
+}
+
+impl<T> Sender<T> {
+    /// Sends v once there is room: Err(SendError(v)) if the receiver is
+    /// gone.
+    pub async fn send(&self, v: T) -> Result<(), SendError<T>> {
+        let room = self.chan.room.as_ref().unwrap();
+        if room.acquire_n(1).await.is_err() {
+            return Err(SendError(v));
+        }
+        match self.chan.push(v) {
+            Ok(()) => Ok(()),
+            Err(v) => {
+                room.add_permits(1);
+                Err(SendError(v))
+            }
+        }
+    }
+
+    /// Sends v if there is room now.
+    pub fn try_send(&self, v: T) -> Result<(), TrySendError<T>> {
+        let room = self.chan.room.as_ref().unwrap();
+        match room.try_acquire_n(1) {
+            Ok(()) => {}
+            Err(crate::sync::aio::TryAcquireError::Closed) => return Err(TrySendError::Closed(v)),
+            Err(_) => {
+                if self.chan.is_closed() {
+                    return Err(TrySendError::Closed(v));
+                }
+                return Err(TrySendError::Full(v));
+            }
+        }
+        match self.chan.push(v) {
+            Ok(()) => Ok(()),
+            Err(v) => {
+                room.add_permits(1);
+                Err(TrySendError::Closed(v))
+            }
+        }
+    }
+
+    /// Whether the receiver is gone.
+    pub fn is_closed(&self) -> bool {
+        self.chan.is_closed()
+    }
+
+    /// How much room is left now.
+    pub fn capacity(&self) -> usize {
+        self.chan.room.as_ref().unwrap().available_permits()
+    }
+
+    /// Whether two senders are of one channel.
+    pub fn same_channel(&self, other: &Sender<T>) -> bool {
+        Arc::ptr_eq(&self.chan, &other.chan)
+    }
+}
+
+impl<T> crate::clone::Clone for Sender<T> {
+    fn clone(&self) -> Sender<T> {
+        self.chan.senders.fetch_add(1, Ordering::Relaxed);
+        Sender {
+            chan: self.chan.clone(),
+        }
+    }
+}
+
+impl<T> crate::ops::Drop for Sender<T> {
+    fn drop(&mut self) {
+        self.chan.sender_gone();
+    }
+}
+
+impl<T> Receiver<T> {
+    /// The next value, None once the senders are gone and nothing is
+    /// left.
+    pub async fn recv(&mut self) -> Option<T> {
+        poll_fn(|cx: &mut Context| self.chan.poll_recv(cx)).await
+    }
+
+    pub fn poll_recv(&mut self, cx: &mut Context) -> Poll<Option<T>> {
+        self.chan.poll_recv(cx)
+    }
+
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        self.chan.try_recv()
+    }
+
+    /// No more sending (what is queued may still be received).
+    pub fn close(&mut self) {
+        self.chan.close_rx();
+    }
+}
+
+impl<T> crate::ops::Drop for Receiver<T> {
+    fn drop(&mut self) {
+        self.chan.close_rx();
+    }
+}
+
+/// An unbounded channel's sending end (Clone).
+pub struct UnboundedSender<T> {
+    chan: Arc<Chan<T>>,
+}
+
+/// An unbounded channel's receiving end.
+pub struct UnboundedReceiver<T> {
+    chan: Arc<Chan<T>>,
+}
+
+impl<T> UnboundedSender<T> {
+    /// Sends v (no waiting): Err(SendError(v)) if the receiver is gone.
+    pub fn send(&self, v: T) -> Result<(), SendError<T>> {
+        match self.chan.push(v) {
+            Ok(()) => Ok(()),
+            Err(v) => Err(SendError(v)),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.chan.is_closed()
+    }
+
+    pub fn same_channel(&self, other: &UnboundedSender<T>) -> bool {
+        Arc::ptr_eq(&self.chan, &other.chan)
+    }
+}
+
+impl<T> crate::clone::Clone for UnboundedSender<T> {
+    fn clone(&self) -> UnboundedSender<T> {
+        self.chan.senders.fetch_add(1, Ordering::Relaxed);
+        UnboundedSender {
+            chan: self.chan.clone(),
+        }
+    }
+}
+
+impl<T> crate::ops::Drop for UnboundedSender<T> {
+    fn drop(&mut self) {
+        self.chan.sender_gone();
+    }
+}
+
+impl<T> UnboundedReceiver<T> {
+    pub async fn recv(&mut self) -> Option<T> {
+        poll_fn(|cx: &mut Context| self.chan.poll_recv(cx)).await
+    }
+
+    pub fn poll_recv(&mut self, cx: &mut Context) -> Poll<Option<T>> {
+        self.chan.poll_recv(cx)
+    }
+
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        self.chan.try_recv()
+    }
+
+    pub fn close(&mut self) {
+        self.chan.close_rx();
+    }
+}
+
+impl<T> crate::ops::Drop for UnboundedReceiver<T> {
+    fn drop(&mut self) {
+        self.chan.close_rx();
+    }
+}
+
+impl<T> fmt::Debug for Sender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Sender { .. }")
+    }
+}
+
+impl<T> fmt::Debug for Receiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Receiver { .. }")
+    }
+}
+
+impl<T> fmt::Debug for UnboundedSender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("UnboundedSender { .. }")
+    }
+}
+
+impl<T> fmt::Debug for UnboundedReceiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("UnboundedReceiver { .. }")
+    }
+}
