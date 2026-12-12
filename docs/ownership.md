@@ -127,3 +127,31 @@
   - 还没做：闭包按捕获推 `Copy`/`Clone`/auto trait（类型里还没有捕获的类型：现在闭包不是 `Copy`/`Clone`，auto trait 都算有）；局部变量和参数必须 `Sized` 的检查；派生的 `Clone` 在所有权语义里要改写（现在拆开 `*self` 的副本，阶段 C 会报移出借用）。
 - **B5 测试和最小的 std2**：`lib/std2` 先只有前端测试需要的部分（`Option`、`Result`、`Copy`/`Clone`/`Drop`/`Send`/`Sync`/`Sized`、`Fn` 系列、运算符 trait）；`tests/own/` 放新语义的语法、名字和类型检查的对错用例（`navi types-dump`，同 tests/types）。
   - 已完成（2026-12-07）：`lib/std2` 有 `marker`、`clone`、`cmp`、`mem`、`ops`、`option`、`result`、`prelude`（`-d checkstd` 检查无错）；tests/own/{resolve,types}/{ok,sigs,err}。
+
+## 8. 进度和接手说明（2026-12-12）
+
+**进度**：A–F 已完成，CI 5 个平台全绿（main ee872e6）。下一步是 **阶段 G**，还没有设计：先写 G 的设计文档（范围：http、tls、json、regex、log、cli……哪些照原样移植、哪些改成异步，用到的语言特性），用户确认后再写代码。之后是 H（编译器移植到新语义）、I（自举、删旧语义、发版）。
+
+**各阶段的细节**（每份文档末尾有"已完成""还没做"）：
+
+| 阶段 | 文档 |
+|---|---|
+| A | `spec/`（`spec/language.md`、`spec/std-diff.md`） |
+| B | 本文第 7 节 |
+| C | `docs/borrowck.md` |
+| D | `docs/codegen-own.md` |
+| E | `docs/std2.md`（E1–E7） |
+| F | `docs/async.md`（第 6–9 节是实现） |
+
+**留下没做的**：
+- async 闭包：用户 2026-12-09 定的，等有了 GAT 再做（docs/async.md）。
+- 编译器完全不看 `#[repr(...)]`（`packed`、`u8`、`transparent`、`align` 都被忽略，也不报错）。std2 里唯一受影响的 x86-64 `epoll_event` 已改写成三个 `u32`。H 之前要实现，至少对不支持的报错。
+- 第 7 节 B3、B4 的"还没做"，各阶段文档里的"还没做"。
+
+**怎么做**：
+- 工作树 `~/.navi-wip/nb/mono`（`/Users/sunli/work/navi2` 是 main 的本地检出，由 CI 脚本快进，不在那里改）。每完成一步本地提交一次，提交信息不加 Co-Authored-By。
+- 编译器：`tools/bootstrap.sh /tmp/p16/b` 得到 `/tmp/p16/b/stage2/navi`（从 tools/bootstrap-version 的发行版自举，约 5 分钟；/tmp 重启后会清空）。改了 compiler/ 后用它重编：`NAVI_STD=$PWD/lib/std /tmp/p16/b/stage2/navi build -o /tmp/p16/navd compiler`。
+- 新语义的程序：`NAVI_STD=$PWD/lib/std2 navi build x.navi`。std2 的函数体只在用到时才检查，类型错误会变成 MIR 的崩溃或卡住，所以改了 std2 先跑 `navi build -d checkstd -o /tmp/x tests/own/run/hello.navi`（也加 `--target linux-x64`、`windows-x64` 等，看 cfg 分支）。调试：`-d asyncdump=名字`、`-d mirdump=名字`。
+- 测试：`tools/test.sh <navi>` 是 CI 跑的全部（旧语义的 tests/run 等，加上 tests/own：说明见 tests/own/README.md）；`tools/ci_tests.sh <navi> <mode>...` 按运行时模式跑；`tools/wasm_test.sh <navi>` 是 js-wasm32。tests/own/{resolve,types,borrowck,mir} 里的文件带着行列号的标注，不要对它们跑 `navi fmt`。
+- 一个阶段做完再推（中途不推）：先在本机跑 `tools/bootstrap.sh`（stage2 == stage3）和 `tools/test.sh`，然后 `git push origin HEAD:gc`，再 `~/.navi-wip/ciwatch.sh $(git rev-parse HEAD)`：等 CI，全绿时把 main 快进并推送。CI 失败时用 `gh api repos/sunli829/navi-lang/actions/jobs/<id>/logs` 看日志。本机只有 macOS arm64，Linux 和 Windows 的问题只能在 CI 上看到。
+- 原则：总是选最好的设计，可以重构；编译器和运行时的问题照 Rust、Go、tokio 成熟的做法；设计上的取舍先问用户。
