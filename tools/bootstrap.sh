@@ -52,7 +52,13 @@ if [ -z "$boot" ]; then
 		if command -v sha256sum > /dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
 		(cd "$dir" && grep " $pkg.$ext\$" SHA256SUMS | $sum -c -)
 		if [ $ext = zip ]; then
-			(cd "$dir" && unzip -q "$pkg.$ext")
+			# (Runner images may have no unzip: Windows' own bsdtar
+			# reads zip.)
+			if command -v unzip > /dev/null; then
+				(cd "$dir" && unzip -q "$pkg.$ext")
+			else
+				(cd "$dir" && "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$pkg.$ext")
+			fi
 		else
 			tar xzf "$dir/$pkg.$ext" -C "$dir"
 		fi
